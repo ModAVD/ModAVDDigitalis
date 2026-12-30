@@ -7108,6 +7108,24 @@ TEST_F(Arm64LiteTranslateRegionTest, CselCcFalse_LargeVsSmall) {
   EXPECT_EQ(state_.cpu.x[3], 200ULL);  // CC should be false → X3 = X5 = 200
 }
 
+TEST_F(Arm64LiteTranslateRegionTest, CselWithInterveningFusedMultiplyAdd) {
+  // None of these writes NZCV, so CSEL must still see the result of CMP.
+  // FMADD, FMSUB, FNMADD, FNMSUB D3, D0, D1, D2, then the same with S.
+  for (uint32_t fused : {0x1f410803u, 0x1f418803u, 0x1f610803u, 0x1f618803u,
+                         0x1f010803u, 0x1f018803u, 0x1f210803u, 0x1f218803u}) {
+    for (uint64_t x1 : {5, 6}) {
+      const uint32_t code[] = {CmpRegX(0, 1), fused, CselX(3, 4, 5, kCondEQ)};
+      state_.cpu = {};
+      state_.cpu.x[0] = 5;
+      state_.cpu.x[1] = x1;
+      state_.cpu.x[4] = 100;
+      state_.cpu.x[5] = 200;
+      EXPECT_TRUE(Run(code, ToGuestAddr(code) + sizeof(code)));
+      EXPECT_EQ(state_.cpu.x[3], x1 == 5 ? 100u : 200u) << std::hex << fused;
+    }
+  }
+}
+
 TEST_F(Arm64LiteTranslateRegionTest, CselCcWithInterveningAdd) {
   // Exact pattern from orderfile crash: CMP + non-flag ADD + CSEL CC.
   // X0 = 5, X1 = UINT64_MAX
@@ -8399,9 +8417,9 @@ TEST_F(Arm64LiteTranslateRegionTest, PrePostIndexMatchesInterpreter) {
     if (is_store) {
       opc = 0;  // STR
     } else {
-      // LDR (01), or for byte/half/word a signed load (10=S64, 11=S32).
+      // LDR (01), or a signed load: 10=S64 for byte/half/word, 11=S32 only for byte/half.
       uint32_t pick = next() % 4;
-      opc = (size == 3) ? 1 : (pick == 0 ? 2 : (pick == 1 ? 3 : 1));
+      opc = (size == 3 || pick >= 2) ? 1 : (pick == 1 && size < 2 ? 3 : 2);
     }
     uint32_t enc = LsImmIdx(size, opc, idx, rt, rn, imm9);
     bool writeback = (idx != 0);
@@ -19377,6 +19395,39 @@ TEST_F(Arm64LiteTranslateRegionTest, Frint64zVector2D) {
   EXPECT_DOUBLE_EQ(out[1], -9223372036854775808.0);  // > INT64_MAX -> saturate
 }
 
+// STZ2G zeroes two 16-byte granules from any granule on, not a 32-byte block.
+TEST_F(Arm64LiteTranslateRegionTest, Stz2gNeedsNo32ByteAlignment) {
+  alignas(32) static uint8_t buf[96];
+  memset(buf, 0xA5, sizeof(buf));
+  state_.cpu.x[1] = ToGuestAddr(&buf[16]);
+  static const uint32_t stz2g[] = {0xD9E02820u};  // stz2g x0, [x1, #32]
+  state_.cpu.insn_addr = ToGuestAddr(stz2g);
+  InterpretInsn(&state_);
+  EXPECT_EQ(state_.cpu.insn_addr, ToGuestAddr(stz2g) + 4);
+  EXPECT_EQ(state_.cpu.x[1], ToGuestAddr(&buf[16]));
+  for (size_t i = 0; i < sizeof(buf); ++i) {
+    EXPECT_EQ(buf[i], i >= 48 && i < 80 ? 0 : 0xA5) << i;
+  }
+}
+
+// DC ZVA zeroes the 64-byte block around the address, whatever its low bits and top byte are.
+TEST_F(Arm64LiteTranslateRegionTest, DcZvaZeroesOneBlock) {
+  alignas(64) static uint8_t buf[192];
+  static const uint32_t zva[] = {0xD50B7421u};  // dc zva, x1
+  for (size_t offset : {size_t{64}, size_t{64 + 29}, size_t{127}}) {
+    memset(buf, 0xA5, sizeof(buf));
+    const uint64_t address = ToGuestAddr(&buf[offset]) | (uint64_t{0xB4} << 56);
+    state_.cpu.x[1] = address;
+    state_.cpu.insn_addr = ToGuestAddr(zva);
+    InterpretInsn(&state_);
+    EXPECT_EQ(state_.cpu.insn_addr, ToGuestAddr(zva) + 4);
+    EXPECT_EQ(state_.cpu.x[1], address);
+    for (size_t i = 0; i < sizeof(buf); ++i) {
+      EXPECT_EQ(buf[i], i >= 64 && i < 128 ? 0 : 0xA5) << offset << " " << i;
+    }
+  }
+}
+
 // LDGM/STGM/STZGM (FEAT_MTE tag-block): without MTE
 // backing, LDGM reads tags as zero (Rt=0) and STGM/STZGM are tag NOPs.
 TEST_F(Arm64LiteTranslateRegionTest, LdgmStgmStzgmTagBlock) {
@@ -19830,9 +19881,9 @@ TEST_F(Arm64LiteTranslateRegionTest, SuqaddUsqadd4SMatchesInterpreter) {
   EXPECT_EQ(static_cast<uint64_t>(state_.cpu.v[0] >> 64), 0ULL);
 }
 
-// SM3 (FEAT_SM3): SM3SS1, SM3TT1A/2A, SM3PARTW1/2. Inputs
-// and outputs are validated against the SM3 round/expansion (the full sequence
-// reproduces the published SM3("abc") digest). Interpreter-only.
+// SM3 (FEAT_SM3): SM3SS1, SM3TT1A/2A, SM3PARTW1/2 one at a time, expected
+// values computed from the Arm ARM pseudocode. Arm64InterpreterOnlyTest.Sm3Digest
+// runs the full sequence against the published SM3("abc") digest. Interpreter-only.
 TEST_F(Arm64LiteTranslateRegionTest, Sm3Ops) {
   uint64_t r[2];
   // SM3SS1 v0.4s, v1.4s, v2.4s, v3.4s = 0xCE420C20.
@@ -19855,7 +19906,7 @@ TEST_F(Arm64LiteTranslateRegionTest, Sm3Ops) {
   InterpretInsn(&state_);
   GetV128(state_.cpu, 0, r);
   EXPECT_EQ(r[0], 0x29657292172442D7ULL);
-  EXPECT_EQ(r[1], 0xB52C21697380166FULL);
+  EXPECT_EQ(r[1], 0xB64A6C317380166FULL);
 
   // SM3TT2A v0.4s, v1.4s, v2.s[0] = 0xCE428820.
   SetV128(state_.cpu, 0, 0xE38DEE4DB0FB0E4EULL, 0xA96F30BC163138AAULL);
@@ -19887,8 +19938,8 @@ TEST_F(Arm64LiteTranslateRegionTest, Sm3Ops) {
   state_.cpu.insn_addr = ToGuestAddr(pw2);
   InterpretInsn(&state_);
   GetV128(state_.cpu, 0, r);
-  EXPECT_EQ(r[0], 0x534D5759DA08FD0DULL);
-  EXPECT_EQ(r[1], 0xB13D8224B30A847CULL);
+  EXPECT_EQ(r[0], 0xE6D6A2CA5DF73E85ULL);
+  EXPECT_EQ(r[1], 0x6A0F7DD0DD47AA6FULL);
 }
 
 // SM4 (FEAT_SM4): SM4E (encryption rounds) and SM4EKEY (key
@@ -20051,18 +20102,22 @@ TEST_F(Arm64LiteTranslateRegionTest, MmlaJitMatchesInterpreter) {
   check(usmmla);
 }
 
-// ADDG/SUBG (FEAT_MTE): add/sub a 16-byte-scaled offset to
-// the address and adjust the logical tag in bits[59:56]. Interpreter-only.
-TEST_F(Arm64LiteTranslateRegionTest, AddgSubgTagArithmetic) {
-  state_.cpu.x[1] = 0x0500000000001000ULL;  // tag 5, address 0x1000
+// ADDG/SUBG/IRG (FEAT_MTE): every tag is excluded, so the logical tag in
+// bits[59:56] of the result is 0. The other bits are kept. Interpreter-only.
+TEST_F(Arm64LiteTranslateRegionTest, AddgSubgIrgExcludeAllTags) {
+  state_.cpu.x[1] = 0xA500000000001000ULL;  // tag 5, address 0x1000
   static const uint32_t addg[] = {0x91810820u};  // addg x0, x1, #16, #2
   state_.cpu.insn_addr = ToGuestAddr(addg);
   InterpretInsn(&state_);
-  EXPECT_EQ(state_.cpu.x[0], 0x0700000000001010ULL);  // tag (5+2)=7, addr 0x1010
+  EXPECT_EQ(state_.cpu.x[0], 0xA000000000001010ULL);
   static const uint32_t subg[] = {0xD1820C20u};  // subg x0, x1, #32, #3
   state_.cpu.insn_addr = ToGuestAddr(subg);
   InterpretInsn(&state_);
-  EXPECT_EQ(state_.cpu.x[0], 0x0200000000000FE0ULL);  // tag (5-3)=2, addr 0xFE0
+  EXPECT_EQ(state_.cpu.x[0], 0xA000000000000FE0ULL);
+  static const uint32_t irg[] = {0x9AC21020u};  // irg x0, x1, x2
+  state_.cpu.insn_addr = ToGuestAddr(irg);
+  InterpretInsn(&state_);
+  EXPECT_EQ(state_.cpu.x[0], 0xA000000000001000ULL);
 }
 
 // Pure SUBP/SUBPS semantics (Arm A64): SignExtend address[55:0] individually,
@@ -50376,7 +50431,7 @@ TEST_F(Arm64LiteTranslateRegionTest, StoreExclusivePair32FailsOnConcurrentWrite)
 }
 
 // MRS of the generic-timer counters: CNTFRQ_EL0 is a fixed 19.2 MHz; the
-// CNTVCT_EL0/CNTPCT_EL0 counters are monotonic and share that frequency.
+// CNTVCT_EL0 counter is monotonic and has that frequency.
 TEST_F(Arm64LiteTranslateRegionTest, MrsCounterTimer) {
   Interpret(0xd53be001U);  // mrs x1, cntfrq_el0
   EXPECT_EQ(state_.cpu.x[1], 19200000ULL);
@@ -50386,9 +50441,31 @@ TEST_F(Arm64LiteTranslateRegionTest, MrsCounterTimer) {
   EXPECT_GT(t0, 0ULL);
   Interpret(0xd53be041U);  // mrs x1, cntvct_el0
   EXPECT_GE(state_.cpu.x[1], t0);
+}
 
-  Interpret(0xd53be021U);  // mrs x1, cntpct_el0
-  EXPECT_GE(state_.cpu.x[1], t0);
+// Linux keeps zero there for 64-bit programs.
+TEST_F(Arm64LiteTranslateRegionTest, MrsReadOnlyThreadPointerIsZero) {
+  state_.cpu.x[1] = UINT64_MAX;
+  state_.tls = 0x1234;
+  Interpret(0xd53bd061U);  // mrs x1, tpidrro_el0
+  EXPECT_EQ(state_.cpu.x[1], 0ULL);
+}
+
+// Linux keeps the physical counter from user space.
+TEST_F(Arm64LiteTranslateRegionTest, MrsPhysicalCounterDeliversSigill) {
+  struct sigaction sa = {};
+  struct sigaction old_sa = {};
+  sa.sa_handler = BrkTrapHandler;
+  sigemptyset(&sa.sa_mask);
+  ASSERT_EQ(sigaction(SIGILL, &sa, &old_sa), 0);
+  static const uint32_t code[] = {0xD53BE021u};  // mrs x1, cntpct_el0
+  state_.cpu.insn_addr = ToGuestAddr(code);
+  g_brk_signal = 0;
+  if (sigsetjmp(g_brk_jmp, 1) == 0) {
+    InterpretInsn(&state_);
+  }
+  sigaction(SIGILL, &old_sa, nullptr);
+  EXPECT_EQ(g_brk_signal, SIGILL);
 }
 
 // DUP (general) from the zero register must broadcast zero, not call

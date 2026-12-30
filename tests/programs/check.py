@@ -21,9 +21,28 @@ import time
 
 MODES = ("interpret-only", "lite-translate-or-interpret", "two-gear")
 HERE = Path(__file__).resolve().parent
+# Native ARM runs these cases once more with a wrong input, see d13_negative.py.
+CONTROLLED = ("d13-", "s2-", "last-")
+# May end early at one exact record, like the smc- cases that declare a deadline.
+STAGED = ("s2-handler-jump-out",)
 LOCK_START = 0x100000005
 REQUEUE_GROUPS = ("futex-requeue", "futex-cmp-requeue")
 QUEUE_GROUPS = REQUEUE_GROUPS + ("futex-wake-op-queued",)
+# What has to be installed for hot code in each mode. The interpreter reads
+# the code again every time, and native ARM has no translation at all.
+SMC_TIERS = {"native": None, "interpret-only": None,
+             "lite-translate-or-interpret": "lite", "two-gear": "heavy"}
+
+
+def d13_module(name="d13_negative"):
+    from importlib.util import module_from_spec, spec_from_file_location
+    info = spec_from_file_location(name, HERE / (name + ".py"))
+    mod = module_from_spec(info)
+    info.loader.exec_module(mod)
+    return mod
+
+
+
 
 
 def digest(path):
@@ -111,6 +130,33 @@ def code_rewrite_requirements(spec):
     return set(groups)
 
 
+def smc_requirements(spec):
+    """Every code-rewriting case names the hot spans to prove and its stale values.
+
+    gates: length in bytes of the span proven at each gate. stale: records whose
+    value before the rewrite is known; expected_spec refuses a case that would
+    accept one, since it could not tell an IC IVAU that does nothing.
+    distinct_addresses: each gate proves code at an address of its own. Needed
+    where other code ran between the gates: at a shared address its translation
+    would pass for one of the code at the second gate.
+    """
+    groups = spec.get("required_smc_proofs", {})
+    names = {name for name in spec.get("cases", {}) if name.startswith("smc-")}
+    if not isinstance(groups, dict) or set(groups) != names:
+        raise ValueError("Every code-rewriting case must declare its installed-code proof")
+    for name, item in groups.items():
+        if (not isinstance(item, dict) or set(item) - {"distinct_addresses"} != {"gates", "stale"} or
+                item.get("distinct_addresses", True) is not True or
+                not isinstance(item["gates"], list) or not 1 <= len(item["gates"]) <= 2 or
+                any(type(n) is not int or n % 4 or not 8 <= n <= 64 for n in item["gates"]) or
+                not isinstance(item["stale"], list) or not item["stale"] or
+                any(not isinstance(row, dict) or set(row) != {"record", "value"} or
+                    type(row["value"]) is not int or not isinstance(row["record"], list) or
+                    len(row["record"]) != 4 for row in item["stale"])):
+            raise ValueError(f"Invalid code-rewriting proof requirement: {name}")
+    return groups
+
+
 def spec_records(spec):
     """Expand only the extra ordered SB scores into ordinary exact rows.
 
@@ -145,6 +191,7 @@ def expected_spec(spec_path, inventory_path):
     spec = read_json(spec_path)
     warmed = warmed_litmus_requirements(spec)
     code_rewrite_requirements(spec)
+    smc = smc_requirements(spec)
     syscalls = {r["name"]: r for r in read_json(inventory_path)}
     records, groups = {}, {}
     catalog = read_json(HERE / "syscall-subitems.json")
@@ -181,7 +228,11 @@ def expected_spec(spec_path, inventory_path):
                 len(set(covered_exit)) != len(covered_exit) or
                 not set(covered_exit) <= set(covered) <= catalog_items):
             raise ValueError(f"Invalid coverage declaration {name}")
-        groups[name] = dict(case, expected_exit=rc, rows=[], litmus_kernels=warmed.get(name, []))
+        if "timeout" in case and (name not in smc and name not in STAGED or type(case["timeout"]) is not int
+                                  or not 5 <= case["timeout"] <= 60):
+            raise ValueError(f"Invalid deadline {name}")
+        groups[name] = dict(case, expected_exit=rc, rows=[], litmus_kernels=warmed.get(name, []),
+                            smc=smc.get(name))
     if not groups or len({g["argument"] for g in groups.values()}) != len(groups):
         raise ValueError("Missing or duplicate case argument")
     labels = set()
@@ -222,6 +273,11 @@ def expected_spec(spec_path, inventory_path):
             for criterion in value["all_of"]: check_references(criterion, key)
     for key, row in records.items():
         check_references(row["expected"], key)
+    for name, requirement in smc.items():
+        for stale in requirement["stale"]:
+            row = records.get((name, *stale["record"]))
+            if row is None or type(row["expected"]) is not int or row["expected"] == stale["value"]:
+                raise ValueError(f"{name} cannot tell a stale translation at {stale['record']}")
     for name, g in groups.items():
         observed = set(g["covers_exit"])
         for key in g["rows"]: observed.update(records[key]["covers"])
@@ -273,7 +329,8 @@ def known_failures(records, groups):
                 raise ValueError("noncanonical expected predicate")
         except (ValueError, TypeError) as error:
             raise ValueError(f"Invalid known expected value for {name}: {error}") from error
-        if not re.fullmatch(r"(?:(?:exit:)?-?\d+|guest-signal:\d+@0x[0-9a-f]+/(?:timeout:\d+s|exit:-\d+))", actual):
+        if not re.fullmatch(r"(?:(?:exit:)?-?\d+|guest-signal:\d+@0x[0-9a-f]+/(?:timeout:\d+s|exit:-\d+)|"
+                            r"(?:stalled:\d+s|crashed:\d+)@\d+(?:\.\d+){3})", actual):
             raise ValueError(f"Known failure must pin an exact numeric value, exit, or verified guest fault: {line}")
         known[name, mode] = (wanted, actual, reason)
     return known
@@ -424,6 +481,53 @@ def b7_prepare(work, group, mode, oracle):
     if group == "memory-code-warmed-rewrite":
         oracle["code-rewrite-mode"] = mode
 
+B8_CLOCK_IDS = (0, 4, 5, 6, 7)
+B8_GROUP_SLOTS = 32
+
+
+def b8_prepare(group, oracle):
+    """Independent host baselines for ordinary own-process values."""
+    values = oracle["values"]
+    if group == "b8-clock-queries":
+        oracle["b8-clock-ids"] = list(B8_CLOCK_IDS)
+        for clock in B8_CLOCK_IDS:
+            resolution = round(time.clock_getres(clock) * 10**9)
+            sec, ns = divmod(resolution, 10**9)
+            values[f"b8-clock-{clock}-res-sec"] = sec
+            values[f"b8-clock-{clock}-res-ns"] = ns
+    if group == "b8-identity-queries":
+        for tag, identities in (("uid", os.getresuid()), ("gid", os.getresgid())):
+            for index, value in enumerate(identities):
+                values[f"b8-{tag}-{index}"] = value
+        groups = os.getgroups()
+        if len(groups) > B8_GROUP_SLOTS:
+            raise ValueError("Host supplementary group count exceeds ordinary fixture capacity")
+        values["b8-group-count"] = len(groups)
+        for index in range(B8_GROUP_SLOTS):
+            values[f"b8-group-{index}"] = groups[index] if index < len(groups) else 0xffffffff
+    if group == "b8-limits-scheduler":
+        for index, limit in enumerate((resource.RLIMIT_NOFILE, resource.RLIMIT_STACK)):
+            soft, hard = resource.getrlimit(limit)
+            values[f"b8-limit-{index}-soft"] = soft
+            values[f"b8-limit-{index}-hard"] = hard
+        values["b8-priority"] = 20 - os.getpriority(os.PRIO_PROCESS, 0)
+        values["b8-scheduler"] = os.sched_getscheduler(0)
+        values["b8-sched-param"] = os.sched_getparam(0).sched_priority
+        for policy in (0, 1, 2):
+            values[f"b8-sched-min-{policy}"] = os.sched_get_priority_min(policy)
+            values[f"b8-sched-max-{policy}"] = os.sched_get_priority_max(policy)
+
+
+def b8_clock_bound(oracle, side):
+    values = oracle["values"]
+    for clock in oracle.get("b8-clock-ids", []):
+
+        ns = time.clock_gettime_ns(clock)
+        values[f"b8-clock-{clock}-{side}-ns"] = ns
+        values[f"b8-clock-{clock}-{side}-sec"] = ns // 10**9
+        if clock == 0:
+            values[f"b8-wall-{side}-us"] = ns // 1000
+
 def prepare(work, group, mode):
     file = work / "fixture"
     stat_fixture = group in ("fstat", "newfstatat")
@@ -467,12 +571,35 @@ def prepare(work, group, mode):
     oracle["values"]["parent-pid"] = os.getpid()
     oracle["sets"] = {"allowed-cpus": sorted(os.sched_getaffinity(0))}
     oracle["values"]["uid"] = os.getuid()
+    if group == "d13-own-identity":
+        # A regular fixture owned by this unprivileged invocation only.
+        # Start from the effective group, not a possibly setgid directory.
+        gid = os.getegid()
+        alternate = next((g for g in sorted(os.getgroups()) if g != gid), gid)
+        os.chown(file, -1, gid)
+        oracle["stat"]["fixture"] = stat_oracle(file)
+        if oracle["stat"]["fixture"]["gid"] != gid:
+            raise ValueError("D13 owner fixture has the wrong starting group")
+        (work / "d13-owner-gid").write_bytes(struct.pack("<Q", alternate))
+        oracle["values"].update({"d13-uid": os.getuid(), "d13-euid": os.geteuid(),
+                                 "d13-gid": os.getgid(), "d13-egid": gid,
+                                 "d13-owner-target-gid": alternate})
+        oracle["d13-ownership-fixture"] = ("alternate-group-and-restore" if alternate != gid
+                                            else "same-group-return-only")
+        print(f"{mode} {group}: ownership scope={oracle['d13-ownership-fixture']}", flush=True)
+    if group == "d13-owned-limits":
+        oracle["d13-tai"] = True
+    if group in ("d13-wait-epoll", "d13-wait-suspend"):
+        oracle["d13-wait"] = group
+    if group in ("d13-mapped-data", "d13-private-data-pages", "d13-owned-maps",
+                 "d13-page-shapes", "d13-plain-path-and-pipe"):
+        (work / "host-pagesize").write_bytes(struct.pack("<Q", os.sysconf("SC_PAGESIZE")))
     if group == "allowed-cpu":
         candidates = [cpu for cpu in oracle["sets"]["allowed-cpus"] if cpu != 0]
         if not candidates:
             raise ValueError("getcpu fixture requires an allowed nonzero CPU")
         oracle["values"]["pinned-cpu"] = candidates[-1]
-    if group.startswith("memory-") or group == "signal-segv-owned":
+    if group.startswith(("memory-", "smc-")) or group == "signal-segv-owned":
         page_size = os.sysconf("SC_PAGESIZE")
         (work / "host-pagesize").write_bytes(struct.pack("<Q", page_size))
         oracle["values"]["page-size"] = page_size
@@ -497,7 +624,21 @@ def prepare(work, group, mode):
             "exit 52\n", encoding="ascii")
         target.chmod(0o700)
     b7_prepare(work, group, mode, oracle)
+    b8_prepare(group, oracle)
     return oracle, lock
+
+def prepare_case(work, group, mode, probe):
+    oracle, lock = prepare(work, group, mode)
+    if group.startswith("s2-"):
+        d13_module("s2_fixture").prepare(work, group, oracle, probe, stat_oracle)
+    if group.startswith("last-"):
+        d13_module("last_fixture").prepare(work, group, oracle, probe, stat_oracle)
+    return oracle, lock
+
+
+def case_receipt(work, group):
+    return d13_module("s2_fixture").receipt(work, group) if group.startswith("s2-") else None
+
 
 def second_cpu(oracle):
     """The second pin is a different nonzero member of the actual affinity."""
@@ -639,6 +780,21 @@ def kill_own_group(proc):
         pass
 
 
+def main_thread_cpu_ticks(pid):
+    """utime + stime of the main thread alone, without the runtime's other threads."""
+    fields = Path(f"/proc/{pid}/task/{pid}/stat").read_text().rsplit(")", 1)[1].split()
+    return int(fields[11]) + int(fields[12])
+
+
+def wait_for_cpu_time(proc, until, ticks=5):
+    """Wait until the main thread of our own Popen has run for this long from now on."""
+    start = main_thread_cpu_ticks(proc.pid)
+    while main_thread_cpu_ticks(proc.pid) < start + ticks:
+        if proc.poll() is not None or time.monotonic() >= until:
+            raise RuntimeError("own hot loop did not use the CPU after its marker")
+        time.sleep(0.01)
+
+
 def deliver_hot_signal(proc, work, oracle, profile_started):
     """Ordinary asynchronous SIGUSR1 to our own hot-loop Popen only."""
     mode = oracle["hot-signal-mode"]
@@ -649,8 +805,10 @@ def deliver_hot_signal(proc, work, oracle, profile_started):
             raise RuntimeError("own hot-loop marker missing")
         time.sleep(0.01)
     # The marker is immediately followed by entering a local computation loop.
-    # The handler also returns the exact saved PC delta against its symbols.
-    time.sleep(0.05)
+    # That takes CPU time, and the thread may not get a CPU for a while: do not
+    # guess from the clock. The handler also returns the exact saved PC delta
+    # against its symbols.
+    wait_for_cpu_time(proc, until)
     proof = None
     if mode == "two-gear":
         path = Path(f"/data/local/tmp/perf-{proc.pid}.map")
@@ -858,16 +1016,151 @@ def has_code_rewrite_proof(oracle, mode):
     except (TypeError, KeyError, ValueError):
         return False
 
+
+def ensure_profile_directory():
+    """The runtime writes its map to a fixed directory. The workflow makes it
+    for two-gear only; the lite tier's own proof needs it as well."""
+    path = Path("/data/local/tmp")
+    if path.is_dir() and os.access(path, os.W_OK | os.X_OK):
+        return
+    if os.environ.get("GITHUB_ACTIONS") != "true":
+        raise RuntimeError(f"The installed-code proof needs a private writable {path}")
+    try:
+        subprocess.run(["sudo", "-n", "install", "-d", "-o", str(os.getuid()), "-g", str(os.getgid()),
+                        "-m", "0700", str(path)], check=True, timeout=30)
+    except subprocess.SubprocessError as error:
+        raise RuntimeError(f"Cannot create {path} on the hosted runner: {error}") from error
+
+
+def installed_line(line, tier, begin, end):
+    """One installed region of exactly this tier covers the whole span."""
+    m = re.search(rf"(?:^|[\s_]){tier}(?:_range)?_0x([0-9a-f]+)\+(\d+)$", line or "")
+    return bool(m and int(m[1], 16) <= begin and int(m[1], 16) + int(m[2]) >= end)
+
+
+def release_smc_gates(proc, work, oracle, profile_started):
+    """Release each rewrite only with its hot code provably installed.
+
+    The map is append-only: a span proven at the second gate has to come from a
+    line written after the first gate was released, so from a new translation.
+    """
+    tier = SMC_TIERS[oracle["smc-mode"]]
+    path = Path(f"/data/local/tmp/perf-{proc.pid}.map")
+
+    def lines():
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            return []
+        if not (stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid()
+                and info.st_mtime_ns >= profile_started):
+            return []
+        path.chmod(0o600)
+        return path.read_text(errors="replace").splitlines()
+
+    gates, released = [], 0
+    oracle["smc-proof"] = {"pid": proc.pid, "gates": gates}
+    for number, length in enumerate(oracle["smc-gates"], 1):
+        marker = work / f"smc-ready-{number}"
+        deadline = time.monotonic() + 90
+        while not marker.is_file():
+            if proc.poll() is not None or time.monotonic() >= deadline:
+                raise RuntimeError(f"Own generated code did not reach gate {number}")
+            time.sleep(0.01)
+        raw = marker.read_bytes()
+        if len(raw) != 16:
+            raise RuntimeError("Invalid generated-code marker")
+        address, actual = struct.unpack("<QQ", raw)
+        if actual != length or address <= 0 or address % 4:
+            raise RuntimeError("Invalid generated-code span")
+        installed = index = None
+        if tier is not None:
+            current = []
+            deadline = time.monotonic() + 30
+            while proc.poll() is None and time.monotonic() < deadline:
+                current = lines()
+                index = next((i for i in range(released, len(current))
+                              if installed_line(current[i], tier, address, address + length)), None)
+                if index is not None:
+                    installed = current[index]
+                    break
+                time.sleep(0.05)
+            if installed is None:
+                raise RuntimeError(f"Missing installed {tier} proof for the generated code at gate {number}")
+            # The guest only sleeps now. Let queued translations of the old
+            # code arrive, so that they do not count for the next gate.
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                time.sleep(0.2)
+                before, current = len(current), lines()
+                if len(current) == before:
+                    break
+            released = len(current)
+        if proc.poll() is not None:
+            raise RuntimeError(f"Generated-code probe exited before gate {number}")
+        gates.append({"address": address, "length": length, "installed": installed,
+                      "index": index, "released": released})
+        oracle["values"][f"smc-gate-{number}-address"] = address
+        temporary = work / f"smc-go-{number}.tmp"
+        temporary.write_bytes(b"K")
+        temporary.replace(work / f"smc-go-{number}")
+
+
+def has_smc_proof(oracle, mode, requirement):
+    try:
+        values, proof = oracle["values"], oracle["smc-proof"]
+        tier = SMC_TIERS[mode]
+        if (oracle["smc-mode"] != mode or proof["pid"] != values["pid"] or
+                [gate["length"] for gate in proof["gates"]] != requirement["gates"]):
+            return False
+        if (requirement.get("distinct_addresses") and
+                len({gate["address"] for gate in proof["gates"]}) != len(proof["gates"])):
+            return False
+        released = 0
+        for number, gate in enumerate(proof["gates"], 1):
+            address = gate["address"]
+            if (type(address) is not int or address <= 0 or address % 4 or
+                    values[f"smc-gate-{number}-address"] != address):
+                return False
+            if tier is None:
+                if gate["installed"] is not None or gate["index"] is not None:
+                    return False
+                continue
+            if (not installed_line(gate["installed"], tier, address, address + gate["length"]) or
+                    not released <= gate["index"] < gate["released"]):
+                return False
+            released = gate["released"]
+        return True
+    except (TypeError, KeyError, ValueError):
+        return False
+
+
 def ordinary_run(cmd, cwd, out, err, timeout, oracle):
     before = time.monotonic_ns()
     hot_profile = oracle.get("hot-signal-mode") == "two-gear"
     litmus_profile = oracle.get("litmus-warm-mode") == "two-gear"
-    profile = hot_profile or litmus_profile or oracle.get("code-rewrite-mode") == "two-gear"
+    smc_tier = SMC_TIERS[oracle["smc-mode"]] if "smc-mode" in oracle else None
+    if smc_tier is not None:
+        ensure_profile_directory()
+    profile = (hot_profile or litmus_profile or oracle.get("code-rewrite-mode") == "two-gear"
+               or smc_tier is not None)
     profile_started = time.time_ns()
-    env = dict(os.environ, BERBERIS_PROFILING="1") if profile else None
+    b8_clock_bound(oracle, "before")
+    if oracle.get("last-clocks"):
+        d13_module("last_fixture").clock_bounds(oracle, "before")
+    if oracle.get("d13-tai"):
+        oracle["values"]["d13-tai-before"] = time.clock_gettime_ns(11) // 10**9
+    extra = dict(oracle.get("s2-env", {}))
+    if profile:
+        extra["BERBERIS_PROFILING"] = "1"
+    env = dict(os.environ, **extra) if extra else None
     pinned = oracle["values"].get("pinned-cpu")
     original_affinity = os.sched_getaffinity(0) if pinned is not None else None
+    stack_bytes = oracle.get("s2-stack-bytes")
+    original_stack = resource.getrlimit(resource.RLIMIT_STACK) if stack_bytes is not None else None
     try:
+        if stack_bytes is not None:
+            resource.setrlimit(resource.RLIMIT_STACK, (stack_bytes, original_stack[1]))
         if pinned is not None:
             os.sched_setaffinity(0, {pinned})
             if os.sched_getaffinity(0) != {pinned}:
@@ -877,10 +1170,14 @@ def ordinary_run(cmd, cwd, out, err, timeout, oracle):
     finally:
         if original_affinity is not None:
             os.sched_setaffinity(0, original_affinity)
+        if original_stack is not None:
+            resource.setrlimit(resource.RLIMIT_STACK, original_stack)
     oracle["values"].update({"pid": proc.pid, "monotonic-before-ns": before,
                              "monotonic-before-sec": before // 10**9,
                              "realtime-before-ns": profile_started})
     try:
+        if oracle.get("d13-wait"):
+            d13_module("d13_wait").deliver(proc, cwd, oracle)
         if oracle.get("host-pid-fixture"):
             temporary = cwd / "host-pid.tmp"
             temporary.write_bytes(struct.pack("<q", proc.pid))
@@ -893,6 +1190,8 @@ def ordinary_run(cmd, cwd, out, err, timeout, oracle):
             release_litmus_score(proc, cwd, oracle, profile_started)
         if oracle.get("code-rewrite-mode"):
             release_code_rewrite(proc, cwd, oracle, profile_started)
+        if "smc-mode" in oracle:
+            release_smc_gates(proc, cwd, oracle, profile_started)
         return proc.wait(timeout=timeout), None, None
     except subprocess.TimeoutExpired:
         state = snapshot_timeout(proc, err)
@@ -918,6 +1217,11 @@ def ordinary_run(cmd, cwd, out, err, timeout, oracle):
         oracle["values"].update({"monotonic-after-ns": after,
                                  "monotonic-after-sec": after // 10**9,
                                  "realtime-after-ns": time.time_ns()})
+        b8_clock_bound(oracle, "after")
+        if oracle.get("last-clocks"):
+            d13_module("last_fixture").clock_bounds(oracle, "after")
+        if oracle.get("d13-tai"):
+            oracle["values"]["d13-tai-after"] = time.clock_gettime_ns(11) // 10**9
 
 def heavy_run(cmd, cwd, out, err, site, timeout):
     env = dict(os.environ, BERBERIS_PROFILING="1")
@@ -1126,7 +1430,10 @@ def run_groups(args):
         raise ValueError("Invalid negative-control group")
     for group, g in sorted(groups.items()):
         argument = "not-a-number" if group == args.simulate_failure_group else g["argument"]
-        cmd = prefix + [str(args.probe.resolve()), argument]
+        program = args.probe
+        if group.startswith("s2-"):
+            program = d13_module("s2_fixture").program(group, args.probe)
+        cmd = prefix + [str(program.resolve()), argument]
         entry = {"argument": g["argument"], "returncode": None, "execution_error": None,
                  "oracle": None, "heavy": None, "kernel": kernel, "svc_site": site,
                  "core_pattern": core_pattern, "timeout_state": None}
@@ -1134,7 +1441,7 @@ def run_groups(args):
             work = Path(tmp)
             lock = None
             try:
-                entry["oracle"], lock = prepare(work, group, args.mode)
+                entry["oracle"], lock = prepare_case(work, group, args.mode, args.probe)
                 if group in ("process-exec-arm", "process-exec-empty", "process-exec-denied"):
                     target = work / "b6-arm-target"
                     target.write_bytes(args.probe.read_bytes())
@@ -1147,9 +1454,11 @@ def run_groups(args):
                 if g["litmus_kernels"]:
                     entry["oracle"].update({"litmus-warm-mode": args.mode,
                                             "litmus-kernels": g["litmus_kernels"]})
+                if g["smc"]:
+                    entry["oracle"].update({"smc-mode": args.mode, "smc-gates": g["smc"]["gates"]})
                 score_timeout = (max(args.timeout, 120)
-                                 if group in ("litmus-sb-dmb-warmed", "litmus-sb-ldar-stlr-warmed")
-                                 else args.timeout)
+                                 if group in ("litmus-sb-dmb-warmed", "litmus-sb-ldar-stlr-warmed", "b8-signal-computation")
+                                 else g.get("timeout", args.timeout))
                 if group in QUEUE_GROUPS:
                     run_queue_attempts(args, group, g, records, cmd, work, entry)
                 else:
@@ -1176,11 +1485,21 @@ def run_groups(args):
                         entry["secondary_cpu"] = {"status": "run", "pinned": pin,
                             "returncode": rc, "execution_error": error, "timeout_state": state}
                         print(f"{args.mode} allowed-cpu secondary pin={pin}, exit={rc}, error={error}")
+                entry["s2"] = case_receipt(work, group)
+                if entry["s2"]: print(f"{args.mode} {group}: {json.dumps(entry['s2'])}", flush=True)
             except (OSError, ValueError, RuntimeError) as error:
                 entry["execution_error"] = str(error)
             finally:
                 if lock is not None: os.close(lock)
         index[group] = entry
+        if args.mode == "native" and group.startswith(CONTROLLED):
+            try:
+                entry["d13_negative"] = d13_module().run_control(
+                    args, group, cmd,
+                    lambda work, name, mode: prepare_case(work, name, mode, args.probe),
+                    ordinary_run, case_receipt)
+            except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+                entry["d13_negative"] = {"error": str(exc)}
         print(f"{args.mode} {group}: exit={entry['returncode']} error={entry['execution_error']} "
               f"heavy={entry['heavy']}; argument={argument}; {shlex.join(cmd)}", flush=True)
         write_json(args.output / "index.json", index)
@@ -1229,6 +1548,40 @@ def guest_fault(path, entry, group):
     ending = f"timeout:{timeout[1]}s" if timeout else f"exit:{rc}"
     return {"observed": f"guest-signal:{signum}@{address}/{ending}",
             "guest_pc": pc, "svc_site": entry["svc_site"], "syscall_nr": nr}
+
+
+def stage_timeout(path, entry, group):
+    """Exactly where a case with its own short deadline stopped.
+
+    Such a case writes its records in one fixed order. Only the case's declared
+    deadline, a process that was still alive, and complete records that are an
+    exact beginning of that order identify the stop; anything else stays an
+    ordinary failure. The last completed record names the place. The same goes for
+    a case in STAGED that a signal ended.
+    """
+    limit, rc = group.get("timeout"), entry.get("returncode")
+    if type(limit) is not int:
+        return None
+    if (rc is None and entry.get("timeout_state") and
+            entry.get("execution_error") == f"timeout after {limit}s"):
+        ending = f"stalled:{limit}s"
+    elif (group["argument"] in STAGED and type(rc) is int and rc < 0 and
+            not entry.get("execution_error")):
+        ending = f"crashed:{-rc}"
+    else:
+        return None
+    try:
+        data = path.read_bytes()
+    except OSError:
+        return None
+    if not data or len(data) % struct.calcsize("<IIqII"):
+        return None
+    done = [(nr, case, thread, rnd) for nr, case, _, thread, rnd in struct.iter_unpack("<IIqII", data)]
+    scheduled = [key[1:] for key in group["rows"]]
+    if done != scheduled[:len(done)]:
+        return None
+    return {"observed": ending + "@" + ".".join(map(str, done[-1])),
+            "completed": len(done), "scheduled": len(scheduled)}
 
 
 def saved_x0_class(receipt, oracle):
@@ -1336,6 +1689,7 @@ def collect(directory, groups):
         result[name] = {"entry": entry, "values": vals, "errors": errors,
                         "saved_x0": saved_x0, "reset_action": reset_action,
                         "symlink_atime": symlink_atime,
+                        "stall": stage_timeout(directory / f"{name}.bin", entry, g),
                         "fault": guest_fault(directory / f"{name}.err", entry, g)}
     return result, sorted(set(index) - groups.keys())
 
@@ -1427,6 +1781,15 @@ def compare(args):
         nrc, arc = ne.get("returncode"), ae.get("returncode")
         if args.mutate_exit == name: arc = (exit_value(g) + 1) & 255
         nerrors, aerrors = list(n["errors"]), list(a["errors"])
+        if name.startswith(CONTROLLED):
+            nerrors.extend(d13_module().inspect(args.native, name, ne, g, records,
+                                                 transcript, resolve_expected, matches))
+        if name == "s2-altered-signature":
+            signatures = d13_module("s2_fixture")
+            nerrors.extend(signatures.signature_errors(ne.get("s2"), native=True))
+            aerrors.extend(signatures.signature_errors(ae.get("s2"), native=args.mode == "native"))
+            if not signatures.accepts_unaltered((ne.get("d13_negative") or {}).get("s2")):
+                nerrors.append("negative control: an unaltered signature was not accepted")
         if name in QUEUE_GROUPS:
             for case, entry, diagnostics in ((n, ne, nerrors), (a, ae, aerrors)):
                 diagnostics.extend(queue_history_errors(
@@ -1449,6 +1812,11 @@ def compare(args):
                 nerrors.append("no independent native warm-before-rewrite proof")
             if not has_code_rewrite_proof(ae.get("oracle"), args.mode):
                 aerrors.append("no independent translated warm-before-rewrite proof")
+        if g["smc"]:
+            if not has_smc_proof(ne.get("oracle"), "native", g["smc"]):
+                nerrors.append("no independent native hot-code gate receipt")
+            if not has_smc_proof(ae.get("oracle"), args.mode, g["smc"]):
+                aerrors.append("no installed-code proof of this mode's own tier before the rewrite")
         if name == "signal-hot":
             if not has_hot_signal_proof(ne.get("oracle"), "native"):
                 nerrors.append("no independent native own-hot-loop signal proof")
@@ -1480,8 +1848,9 @@ def compare(args):
             if nstatus != "value checked":
                 errors.append(f"native {label}: expected {criterion_text(nw)}, actual {nv}")
             exact = known.get((label, args.mode))
-            fault = a.get("fault")
+            fault, stall = a.get("fault"), a.get("stall")
             observed = (str(av) if av is not None else fault["observed"] if fault else
+                        stall["observed"] if stall else
                         f"exit:{arc}" if arc is not None else None)
             if matches(av, aw) and nstatus == "value checked":
                 status = "value checked"
@@ -1489,13 +1858,13 @@ def compare(args):
                     errors.append(f"{args.mode} {label}: known failure unexpectedly passed")
             elif nstatus == "value checked" and aw is not None and exact and (
                     exact[0] == known_expected_text(row, aw) and exact[1] == observed and
-                    (av is not None or (len(g["rows"]) == 1 and arc != exit_value(g) and
+                    (av is not None or stall or (len(g["rows"]) == 1 and arc != exit_value(g) and
                      ((arc is not None and not ae.get("execution_error")) or fault)))):
                 status = "known wrong"
                 matched.add((label, args.mode))
                 if av is None:
                     known_exit = True
-                    if fault and ae.get("execution_error"):
+                    if (fault or stall) and ae.get("execution_error") in aerrors:
                         aerrors.remove(ae["execution_error"])
             else:
                 status = "not run" if av is None else "failed"
@@ -1517,6 +1886,13 @@ def compare(args):
                     (str(expected_exit), f"exit:{arc}")):
                 actual_exit_status = "known wrong"
                 matched.add((exit_label, args.mode))
+            elif (native_exit_status == "value checked" and exact_exit and a.get("stall") and
+                    a["stall"]["completed"] == a["stall"]["scheduled"] and
+                    exact_exit[:2] == (str(expected_exit), a["stall"]["observed"])):
+                # Every value arrived, only the exit did not.
+                actual_exit_status = "known wrong"
+                matched.add((exit_label, args.mode))
+                aerrors.remove(ae["execution_error"])
             elif not known_exit:
                 aerrors.append(f"exit expected {expected_exit} actual {arc}")
             else:
@@ -1546,6 +1922,12 @@ def compare(args):
             group_reports[name].update(native_symlink_atime=n["symlink_atime"], actual_symlink_atime=a["symlink_atime"])
         if g["litmus_kernels"]:
             group_reports[name]["litmus_kernels"] = g["litmus_kernels"]
+        if g["smc"]:
+            group_reports[name].update(smc=g["smc"], stage_timeout=a.get("stall"))
+        if name in STAGED:
+            group_reports[name].update(stage_timeout=a.get("stall"))
+        if ne.get("s2") or ae.get("s2"):
+            group_reports[name].update(native_s2=ne.get("s2"), actual_s2=ae.get("s2"))
     stale = {key for key in known if key[1] == args.mode} - matched
     if stale: errors.append(f"known failure changed, passed, or not observed: {sorted(stale)}")
     output = {"mode": args.mode, "category": args.category or "all",
@@ -1574,6 +1956,12 @@ def valid_observation(row, reference, mode, known, seen=None, group_report=None,
                 not has_code_rewrite_proof(group_report.get("native_oracle"), "native") or
                 not has_code_rewrite_proof(group_report.get("actual_oracle"), mode)):
             return "failed"
+        if group.startswith("smc-"):
+            requirement = group_report.get("smc")
+            if (not requirement or
+                    not has_smc_proof(group_report.get("native_oracle"), "native", requirement) or
+                    not has_smc_proof(group_report.get("actual_oracle"), mode, requirement)):
+                return "failed"
         if group in ("signal-interrupt", "signal-restart-read") and (
                 not has_blocked_read_proof(group_report.get("native_oracle")) or
                 not has_blocked_read_proof(group_report.get("actual_oracle"))):
@@ -1751,6 +2139,9 @@ def observation_regressions(previous_path, current_path, changes_path,
         failures.append("Baseline warmed litmus kernel requirements removed or changed")
     if code_rewrite_requirements(previous_spec) - code_rewrite_requirements(current_spec):
         failures.append("Baseline owned code rewrite proof requirement removed")
+    new_smc = smc_requirements(current_spec)
+    if any(new_smc.get(name) != item for name, item in smc_requirements(previous_spec).items()):
+        failures.append("Baseline code-rewriting proof requirement removed or changed")
     inherited = change_entries(previous_changes_path)
     active = change_entries(changes_path)
     allowed = {}
@@ -1969,6 +2360,40 @@ def summarize(args):
                 failures.append("Owned code rewrite accepted missing installed-heavy proof")
             else:
                 rewrite_lines.append("- negative control: removing installed span from actual receipt rejected")
+    smc_lines = []
+    for name, g in groups.items():
+        requirement = g["smc"]
+        if requirement is None:
+            continue
+        for mode, report in reports.items():
+            case = report["groups"].get(name, {})
+            if case.get("smc") != requirement:
+                failures.append(f"{name}/{mode}: missing or changed code-rewriting requirement receipt")
+            if not has_smc_proof(case.get("native_oracle"), "native", requirement):
+                failures.append(f"{name}/{mode}: no independent native hot-code gate receipt")
+            actual = case.get("actual_oracle")
+            if not has_smc_proof(actual, mode, requirement):
+                failures.append(f"{name}/{mode}: no installed-code proof before the rewrite")
+                continue
+            if SMC_TIERS[mode] is None:
+                continue
+            gates = actual["smc-proof"]["gates"]
+            for number, gate in enumerate(gates, 1):
+                smc_lines.append(f"- {name}, {mode}, gate {number}: [0x{gate['address']:x},"
+                                 f"0x{gate['address'] + gate['length']:x}) covered by `{gate['installed']}`")
+            # The same validator, on a copy without the last installed region.
+            broken = dict(actual, **{"smc-proof": dict(
+                actual["smc-proof"], gates=[*gates[:-1], dict(gates[-1], installed=None)])})
+            if has_smc_proof(broken, mode, requirement):
+                failures.append(f"{name}/{mode}: negative control accepted absent installed code")
+            if requirement.get("distinct_addresses"):
+                shared = gates[0]["address"]
+                broken = dict(actual, values=dict(
+                    actual["values"], **{f"smc-gate-{len(gates)}-address": shared}), **{
+                    "smc-proof": dict(actual["smc-proof"], gates=[*gates[:-1], dict(
+                        gates[-1], address=shared, installed=gates[0]["installed"])])})
+                if has_smc_proof(broken, mode, requirement):
+                    failures.append(f"{name}/{mode}: negative control accepted code of an earlier mapping")
     refs, refs_by_group, values_by_group = {}, {}, {}
     for mode, report in reports.items():
         seen, by_group = {}, {}
@@ -1989,6 +2414,17 @@ def summarize(args):
                    {k: row.get("actual") for k, row in rows.items()})
             for name, rows in by_group.items()
         }
+    # An IC IVAU that did nothing would leave the value from before the rewrite.
+    # Put it into a copy of each real row: the normal validator has to refuse it.
+    for name, g in groups.items():
+        for stale in (g["smc"] or {}).get("stale", []):
+            key = (name, *stale["record"])
+            for mode in MODES:
+                row = refs.get(mode, {}).get(key)
+                if row and row.get("status") == "value checked" and valid_observation(
+                        dict(row, actual=stale["value"], observed=str(stale["value"])),
+                        records[key], mode, known) != "failed":
+                    failures.append(f"{name}/{mode}: negative control accepted a stale translation")
     # Summary-level negative control: a report can still contain the original
     # passing scored words, so require a genuinely clean final attempt too.
     # This changes only an in-memory copy of the receipt, never the artifact.
@@ -2048,6 +2484,20 @@ def summarize(args):
     items = {name: [] for names in catalog.values() for name in names}
     items.update({name: [] for name in feature_names})
     exits = {name: [] for name in items}
+
+    # Separate actual already-emitted receipts for these parent calls. Never
+    # infer coverage by syscall number alone, nor modify baseline observations.
+    aliases = {
+        "syscall/rt_sigpending/blocked-standard-bit-and-clear": (("signal-mask-owned-extended", 136, 330, 0, 0), ("signal-mask-owned-extended", 136, 331, 0, 0), ("signal-mask-owned-extended", 136, 332, 0, 0), ("signal-mask-owned-extended", 136, 333, 0, 0)),
+        "syscall/rt_sigpending/queued-realtime-bit-and-clear": (("signal-realtime-owned", 136, 380, 0, 0), ("signal-realtime-owned", 136, 381, 0, 0), ("signal-realtime-owned", 136, 382, 0, 0), ("signal-realtime-owned", 136, 383, 0, 0)),
+        "syscall/wait4/owned-child-return-and-status": (("process-fork-owned", 260, 300, 0, 0), ("process-fork-owned", 260, 301, 0, 0)),
+        "syscall/clone3/own-thread-created-parent-tid": (("smc-worker-rewrite-clone3", 435, 530, 0, 0), ("smc-worker-rewrite-clone3", 435, 531, 0, 0)),
+    }
+    for item, keys in aliases.items():
+        if item not in items or not all(key in records for key in keys):
+            failures.append(f"Missing original rows for former unsplit parent: {item}")
+        else:
+            items[item].extend(keys)
     for key, row in records.items():
         for item in row["covers"]:
             if item in items: items[item].append(key)
@@ -2099,6 +2549,9 @@ def summarize(args):
                     fault = g.get("guest_fault") or {}
                     if fault.get("observed") != row.get("observed") or fault.get("syscall_nr") != key[1]:
                         status = "failed"
+                if status == "known wrong" and str(row.get("observed")).startswith(("stalled:", "crashed:")):
+                    if (g.get("stage_timeout") or {}).get("observed") != row.get("observed"):
+                        status = "failed"
                 if mode == "two-gear" and records[key]["group"] in heavy_groups and not g.get("heavy"):
                     status = "failed"
                 states.append(status)
@@ -2123,6 +2576,55 @@ def summarize(args):
             if all(x == "value checked" for x in modes): correct.add(item)
         statuses[item] = [nstate, *modes]
 
+    # Reuse the separate ordinary display-name raw receipts instead of
+    # silently leaving measured named cases pending. The self-image and
+    # alternate-name items remain pending. Only this aggregate imports the helper;
+    # the isolated main known-negative checker copy is unchanged.
+    from importlib.util import module_from_spec, spec_from_file_location
+    spec = spec_from_file_location("programs_ordinary_names", HERE / "argv0_fixture.py")
+    names = module_from_spec(spec)
+    spec.loader.exec_module(names)
+    available = {mode for mode in MODES if (mode, "syscalls") in receipts}
+    named, name_errors = names.linux_coverage_receipts(args.reports, available)
+    failures.extend(name_errors)
+    outside_problems = []
+    for item, observed in named.items():
+        if item not in items or items[item] or exits[item]:
+            failures.append(f"Unexpected overlapping ordinary display-name coverage: {item}")
+            continue
+        statuses[item] = observed
+        if observed == ["value checked"] * (1 + len(MODES)):
+            measured.add(item)
+            correct.add(item)
+
+    # Tests outside this suite, and the upstream and whole programs that have
+    # reports of their own. An item has exactly one source.
+    outside = {}
+    for item, state in d13_module("elsewhere").results(args.reports).items():
+        outside[item] = ["elsewhere: " + ("value checked" if state == "passed" else "not measured")] * (1 + len(MODES))
+        if state == "passed":
+            measured.add(item)
+            correct.add(item)
+        else:
+            outside_problems.append(f"{item}: {state}")
+    whole, whole_errors = d13_module("upstream_programs").coverage(args.reports, HERE)
+    failures.extend(whole_errors)
+    for item, observed in whole.items():
+        if item in outside:
+            failures.append(f"Two sources outside this suite for one item: {item}")
+        outside[item] = observed
+        if all(state in ("value checked", "known wrong") for state in observed):
+            measured.add(item)
+            if set(observed) == {"value checked"}:
+                correct.add(item)
+        else:
+            outside_problems.append(f"{item}: {observed}")
+    for item, observed in outside.items():
+        if item not in items or items[item] or exits[item] or item in named:
+            failures.append(f"Unexpected overlapping coverage from outside this suite: {item}")
+            continue
+        statuses[item] = observed
+
     if args.previous_features:
         removed = read_names(args.previous_features) - feature_names
         if removed: failures.append(f"features.txt removed entries: {sorted(removed)}")
@@ -2145,11 +2647,28 @@ def summarize(args):
     unseen_parents = {f"syscall/{name}" for name in supported - catalog.keys()}
     remaining = (set(items) | unseen_parents | feature_names) - measured
     pending = read_names(args.pending)
+    candidates = read_names(HERE / "candidates.txt")
+    scheduled = {item for item in items if items[item] or exits[item]} | outside.keys() | named.keys()
+    ready = candidates & measured
+    from importlib.util import module_from_spec, spec_from_file_location
+    inv_module = spec_from_file_location("d13_inventory", HERE / "d13_inventory.py")
+    d13_inventory = module_from_spec(inv_module)
+    inv_module.loader.exec_module(d13_inventory)
+    excluded, accounting_errors = d13_inventory.reconciled(
+        HERE / "out-of-scope.tsv", HERE / "pending-forms.tsv",
+        set(items) | unseen_parents | feature_names, measured, pending, ready)
+    failures.extend(accounting_errors)
+    failures.extend(d13_inventory.candidate_errors(candidates, pending, scheduled))
+    # A candidate may wait. Whatever is registered has to be there in every run.
+    waiting = [problem for problem in outside_problems if problem.split(": ")[0] in candidates]
+    failures.extend(problem for problem in outside_problems if problem not in waiting)
+    remaining -= set(excluded)
     reused = retired & (set(items) | pending)
     if reused:
         failures.append(f"Retired subitem names must not be used again: {sorted(reused)}")
-    if remaining != pending:
-        failures.append(f"unlisted not-run: {sorted(remaining-pending)}; measured but still pending: {sorted(pending-remaining)}")
+    if remaining != pending - ready:
+        failures.append(f"unlisted not-run: {sorted(remaining-pending)}; "
+                        f"measured but still pending: {sorted(pending-ready-remaining)}")
     if args.previous:
         if not args.previous_catalog:
             failures.append("Previous pending list requires its matching subitem catalog")
@@ -2192,9 +2711,16 @@ def summarize(args):
     lines += ["", f"Fully measured syscall parents: **{len(complete)} / {len(supported)}**; "
               f"fully correct syscall parents **{len(complete_correct)} / {len(supported)}**; "
               f"measured subitems **{len(measured)}**, correct in all modes **{len(correct)}**, "
-              f"pending or failed **{len(remaining)}**.",
+              f"pending or failed **{len(remaining)}**, excluded (not measured) **{len(excluded)}**.",
               "Representatives with required heavy SVC evidence: " + ", ".join(sorted(heavy_groups)) + ".",
               ""]
+    lines += ["## Candidates measured in this run, not registered yet",
+              "Take them out of candidates.txt, not-yet-tested.txt and pending-forms.tsv.", ""]
+    lines += ["- " + item for item in sorted(ready)] or ["None."]
+    lines += ["", "## Candidates that this run did not measure", ""]
+    lines += ["- " + problem for problem in waiting]
+    lines += [f"- {item}" for item in sorted(candidates - ready - {problem.split(": ")[0] for problem in waiting})]
+    lines += [""] if candidates - ready else ["None.", ""]
     for mode in MODES:
         seen = refs.get(mode, {})
         states = [valid_observation(seen.get(key, {}), row, mode, known,
@@ -2208,6 +2734,7 @@ def summarize(args):
                      f"{len(records)} scheduled observations plus {len(groups)} independent named-case exits.")
     lines += ["", "## Queued futex observations (all attempts, final clean required)"] + queue_lines
     lines += ["", "## Warmed ordinary own-code rewrite proof"] + rewrite_lines
+    lines += ["", "## Code rewriting without mprotect: installed code before each rewrite"] + smc_lines
     lines += ["", "## Independently pinned getcpu observations"] + cpu_lines
     lines += ["", "## Saved x0 in ordinary self-signal receipts"] + saved_x0_lines
     lines += ["", "## Warmed litmus exact installed-heavy access spans"] + warmed_lines

@@ -5,6 +5,14 @@ on:
     tags: ['v*']
 
 permissions: {}
+
+# Git gives up on a download that all but stops, so that whoever started it can
+# try again. actions/checkout does that itself, but otherwise waits for the job
+# timeout.
+env:
+  GIT_HTTP_LOW_SPEED_LIMIT: '1000'
+  GIT_HTTP_LOW_SPEED_TIME: '120'
+
 concurrency:
   group: modavd-digitalis-release
   cancel-in-progress: false

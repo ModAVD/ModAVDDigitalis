@@ -19,6 +19,9 @@
 
 #include <signal.h>
 #include <sys/syscall.h>
+#include <unistd.h>
+
+#include <cerrno>
 
 #include "berberis/base/checks.h"
 
@@ -53,6 +56,13 @@ inline void RTSigprocmaskSyscallOrDie(int how, const HostSigset* new_set, HostSi
   long res = syscall(SYS_rt_sigprocmask, how, new_set, old_set, _NSIG / 8);
   // CHECK_EQ() formatting doesn't support long.
   CHECK(res == 0);
+}
+
+// Whether the 8 bytes at addr are mapped and may be read. Can be used in signal handlers. Clobbers
+// errno. The kernel copies the new mask before it rejects "how", so this changes nothing (LLVM's
+// libunwind does the same).
+inline bool IsReadable(const void* addr) {
+  return syscall(SYS_rt_sigprocmask, ~0, addr, nullptr, _NSIG / 8) == -1 && errno == EINVAL;
 }
 
 }  // namespace berberis

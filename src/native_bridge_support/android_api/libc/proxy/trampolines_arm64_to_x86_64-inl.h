@@ -42,7 +42,7 @@ const KnownTrampoline kKnownTrampolines[] = {
 {"gettimeofday", GetTrampolineFunc<auto(void*, void*) -> int32_t>(), reinterpret_cast<void*>(NULL)},
 {"longjmp", GetTrampolineFunc<auto(void*, int32_t) -> void>(), reinterpret_cast<void*>(DoThunk_longjmp)},
 {"memchr", GetTrampolineFunc<auto(void*, int32_t, size_t) -> void*>(), reinterpret_cast<void*>(NULL)},
-{"memcmp", GetTrampolineFunc<auto(void*, void*, int32_t) -> int32_t>(), reinterpret_cast<void*>(NULL)},
+{"memcmp", GetTrampolineFunc<auto(void*, void*, size_t) -> int32_t>(), reinterpret_cast<void*>(NULL)},
 {"memcpy", GetTrampolineFunc<auto(void*, void*, size_t) -> void*>(), reinterpret_cast<void*>(NULL)},
 {"memset", GetTrampolineFunc<auto(void*, int32_t, size_t) -> void*>(), reinterpret_cast<void*>(NULL)},
 {"native_bridge___cxa_thread_atexit_impl", DoCustomTrampoline_native_bridge___cxa_thread_atexit_impl, reinterpret_cast<void*>(DoBadThunk)},

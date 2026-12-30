@@ -9,7 +9,11 @@ tmp=$(mktemp -d)
 trap 'rm -rf -- "$tmp"' EXIT
 pkg='qemu-user_11.1.4+ds-1_amd64.deb'
 sha='090447abceee6930b8ecafd9abba24ac7ed41ffcde13570935e6cb08371a1747'
-fetch() { curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --retry 2 "$@"; }
+# Give up on a server that does not answer or all but stops sending, not on a slow one.
+fetch() {
+  curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --retry 2 \
+    --connect-timeout 20 --speed-limit 1000 --speed-time 60 "$@"
+}
 if ! fetch "https://deb.debian.org/debian/pool/main/q/qemu/$pkg" -o "$tmp/oracle.deb"; then
   # Debian mirrors expire old versions. Snapshot's per-architecture file ID
   # is only a locator; the same pinned SHA-256 below authenticates both paths.

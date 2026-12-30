@@ -30,6 +30,8 @@
 #include "berberis/base/checks.h"
 #include "berberis/base/config.h"
 #include "berberis/base/config_globals.h"
+#include "berberis/base/macros.h"
+#include "berberis/base/scoped_errno.h"
 #include "berberis/base/tracing.h"
 #include "berberis/guest_os_primitives/guest_map_shadow.h"
 #include "berberis/guest_os_primitives/guest_signal.h"
@@ -142,6 +144,8 @@ void HandleFailedTagCheck(const ThreadState& state) {
 
 }  // namespace
 
+size_t GetGearUpMinInsns();
+
 void InitTranslatorArch() {
   // Install Berberis's host SIGSEGV/SIGBUS handler. This used to live in
   // runtime/berberis.cc inside `#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)`,
@@ -151,6 +155,15 @@ void InitTranslatorArch() {
   // claimed for arm64 guest processes.
   ClaimHostFaultSignals();
   UpdateTranslationMode();
+  UNUSED(GetGearUpMinInsns());  // See InitConfigGlobals.
+}
+
+// Exported for testing only. A test that expects a check to fail needs this: code of an earlier test
+// at a multiple of 64 KiB from it may have left a record in the slot, and then there is no check.
+void ClearFailedTagChecksForTesting() {
+  for (auto& regs : g_failed_tag_checks) {
+    regs.store(0, std::memory_order_relaxed);
+  }
 }
 
 // Exported for testing only.
@@ -447,10 +460,14 @@ constexpr OptimizerThread::Callbacks kOptimizerCallbacks{
         },
 };
 
+// The guest shares errno with native code, and translating may leave something there even if it
+// succeeds. So the functions that generated code or ExecuteGuest call for that have to keep it.
+
 // ATTENTION: This symbol gets called directly, without PLT. To keep text
 // sharable we should prevent preemption of this symbol, so do not export it!
 extern "C" __attribute__((used, __visibility__("hidden"))) void berberis_HandleNotTranslated(
     ThreadState* state) {
+  ScopedErrno scoped_errno;
   TranslateRegion(GetInsnPc(state->cpu.insn_addr));
 }
 
@@ -472,6 +489,7 @@ extern "C" __attribute__((used, __visibility__("hidden"))) void berberis_HandleI
   const bool is_failed_tag_check = state->cpu.insn_addr & kTagCheckFailed;
   state->cpu.insn_addr = GetInsnPc(state->cpu.insn_addr);
   if (is_failed_tag_check) {
+    ScopedErrno scoped_errno;
     HandleFailedTagCheck(*state);
     return;
   }
@@ -528,6 +546,7 @@ berberis_HandleLiteCounterThresholdReached(ThreadState* state) {
   if (!TranslationCache::GetInstance()->IsGearUpDue(pc, state->cpu.x[30])) {
     return;
   }
+  ScopedErrno scoped_errno;
   if (!IsOptimizerThreadEnabled() ||
       !OptimizerThread::GetInstance()->Add(pc, kOptimizerCallbacks)) {
     TranslateRegion<TranslationGear::kSecond>(pc);

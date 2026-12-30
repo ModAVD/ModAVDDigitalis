@@ -90,9 +90,37 @@ void ProcessGuestSignal(GuestThread* thread,
 void InitGuestSignalHandling();
 // region digitalis
 #if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
+// Like the kernel on delivery: saves the guest state and the signal mask on the stack of the handler,
+// and sets both for the handler. The caller has to continue with the guest state.
+// Returns false if the handler cannot run. Then guest state and mask are as before.
+bool EnterGuestSignalHandler(GuestThread* thread,
+                             const Guest_sigaction* sa,
+                             const Guest_siginfo_t* info);
+// Like rt_sigreturn: takes the guest state and the signal mask from what is on the stack now.
+void LeaveGuestSignalHandler(ThreadState* state);
+// The same for the system call. It has to find out whether host code waits for the handler: the
+// return addresses differ, but the call is the same.
+void RunGuestSigreturn(GuestThread* thread);
+
+// The host does not know of the guest's handler for SIGABRT, see SetGuestSignalHandler. Call this
+// when guest code sends the signal to its own thread. If there is a handler and the thread does not
+// block the signal, the dispatcher will run it. Otherwise returns false: the host has to send it.
+bool RaiseAbortInGuest(GuestThread* thread, const siginfo_t& info);
+
 // Register HandleHostSignal for fault signals (SIGSEGV, SIGBUS) so that
 // FaultyLoad/FaultyStore recovery works before guest code sets up handlers.
 void ClaimHostFaultSignals();
+
+#if defined(__x86_64__)
+// Call this first for a host signal. Returns true if native code has called a guest function by its
+// address, which only is an error for x86_64. Then the signal handler has to return: the function
+// runs after that, in place of the call, and not in the signal handler.
+// Otherwise returns false and changes nothing, so that the fault is handled and reported as before.
+// This includes calls to a wrong address: null, not mapped, data or not aligned like an
+// instruction. Another address in guest code cannot be told from the right one. What is there runs,
+// as on a device.
+bool RedirectNativeCallToGuest(int sig, const siginfo_t* info, void* context);
+#endif
 #endif
 // endregion
 

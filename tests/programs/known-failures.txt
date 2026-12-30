@@ -1,10 +1,43 @@
 # case mode expected actual reason
-signal-self-resethand/rt_sigaction/8/t0/r0 interpret-only 0 1 #70 run 52443642176: ordinary one-shot signal disposition remains exactly the owned ELF handler b7_wait_handler after delivery, independently read from same probe; raw retained.
-file-stat-symlink/fstat/30/t0/r0 interpret-only 0 1 #70 run 52443642176: ordinary O_PATH|O_NOFOLLOW symlink access-time pair updated within this case, native preserved prepared timestamp; raw sec/nsec retained.
-file-stat-symlink/fstat/31/t0/r0 interpret-only 0 1 #70 run 52443642176: ordinary O_PATH|O_NOFOLLOW symlink access-time pair updated within this case, native preserved prepared timestamp; raw sec/nsec retained.
-signal-self-resethand/rt_sigaction/8/t0/r0 lite-translate-or-interpret 0 1 #70 run 52443642176: ordinary one-shot signal disposition remains exactly the owned ELF handler b7_wait_handler after delivery, independently read from same probe; raw retained.
-file-stat-symlink/fstat/30/t0/r0 lite-translate-or-interpret 0 1 #70 run 52443642176: ordinary O_PATH|O_NOFOLLOW symlink access-time pair updated within this case, native preserved prepared timestamp; raw sec/nsec retained.
-file-stat-symlink/fstat/31/t0/r0 lite-translate-or-interpret 0 1 #70 run 52443642176: ordinary O_PATH|O_NOFOLLOW symlink access-time pair updated within this case, native preserved prepared timestamp; raw sec/nsec retained.
-signal-self-resethand/rt_sigaction/8/t0/r0 two-gear 0 1 #70 run 52443642176: ordinary one-shot signal disposition remains exactly the owned ELF handler b7_wait_handler after delivery, independently read from same probe; raw retained.
-file-stat-symlink/fstat/30/t0/r0 two-gear 0 1 #70 run 52443642176: ordinary O_PATH|O_NOFOLLOW symlink access-time pair updated within this case, native preserved prepared timestamp; raw sec/nsec retained.
-file-stat-symlink/fstat/31/t0/r0 two-gear 0 1 #70 run 52443642176: ordinary O_PATH|O_NOFOLLOW symlink access-time pair updated within this case, native preserved prepared timestamp; raw sec/nsec retained.
+s2-elf-file-map/mmap/822/t0/r0 interpret-only 231 0 run 52621461148: the bytes behind the segment on its last page are cleared on purpose, sys_mman_emulation.cc says why.
+s2-elf-file-map/mmap/823/t0/r0 interpret-only 231 0 run 52621461148: the bytes behind the segment on its last page are cleared on purpose, sys_mman_emulation.cc says why.
+s2-elf-container-map/mmap/822/t0/r0 interpret-only 231 0 run 52621461148: the bytes behind the segment on its last page are cleared on purpose, sys_mman_emulation.cc says why.
+s2-elf-container-map/mmap/823/t0/r0 interpret-only 231 0 run 52621461148: the bytes behind the segment on its last page are cleared on purpose, sys_mman_emulation.cc says why.
+s2-elf-file-map/mmap/822/t0/r0 lite-translate-or-interpret 231 0 run 52621461148: the bytes behind the segment on its last page are cleared on purpose, sys_mman_emulation.cc says why.
+s2-elf-file-map/mmap/823/t0/r0 lite-translate-or-interpret 231 0 run 52621461148: the bytes behind the segment on its last page are cleared on purpose, sys_mman_emulation.cc says why.
+s2-elf-container-map/mmap/822/t0/r0 lite-translate-or-interpret 231 0 run 52621461148: the bytes behind the segment on its last page are cleared on purpose, sys_mman_emulation.cc says why.
+s2-elf-container-map/mmap/823/t0/r0 lite-translate-or-interpret 231 0 run 52621461148: the bytes behind the segment on its last page are cleared on purpose, sys_mman_emulation.cc says why.
+s2-elf-file-map/mmap/822/t0/r0 two-gear 231 0 run 52621461148: the bytes behind the segment on its last page are cleared on purpose, sys_mman_emulation.cc says why.
+s2-elf-file-map/mmap/823/t0/r0 two-gear 231 0 run 52621461148: the bytes behind the segment on its last page are cleared on purpose, sys_mman_emulation.cc says why.
+s2-elf-container-map/mmap/822/t0/r0 two-gear 231 0 run 52621461148: the bytes behind the segment on its last page are cleared on purpose, sys_mman_emulation.cc says why.
+s2-elf-container-map/mmap/823/t0/r0 two-gear 231 0 run 52621461148: the bytes behind the segment on its last page are cleared on purpose, sys_mman_emulation.cc says why.
+last-clone-same-stack/clone/900/t0/r0 interpret-only 1 0 fork run 52666806088: A child with shared memory and no stack of its own is refused with EINVAL unless the parent waits for it (CLONE_VFORK), where Linux shares the stack.
+last-clone-same-stack/clone/901/t0/r0 interpret-only 14080 -1 fork run 52666806088: A child with shared memory and no stack of its own is refused with EINVAL unless the parent waits for it (CLONE_VFORK), where Linux shares the stack.
+last-clone-same-stack/clone/900/t0/r0 lite-translate-or-interpret 1 0 fork run 52666806088: A child with shared memory and no stack of its own is refused with EINVAL unless the parent waits for it (CLONE_VFORK), where Linux shares the stack.
+last-clone-same-stack/clone/901/t0/r0 lite-translate-or-interpret 14080 -1 fork run 52666806088: A child with shared memory and no stack of its own is refused with EINVAL unless the parent waits for it (CLONE_VFORK), where Linux shares the stack.
+last-clone-same-stack/clone/900/t0/r0 two-gear 1 0 fork run 52666806088: A child with shared memory and no stack of its own is refused with EINVAL unless the parent waits for it (CLONE_VFORK), where Linux shares the stack.
+last-clone-same-stack/clone/901/t0/r0 two-gear 14080 -1 fork run 52666806088: A child with shared memory and no stack of its own is refused with EINVAL unless the parent waits for it (CLONE_VFORK), where Linux shares the stack.
+last-ptrace-registers/ptrace/900/t0/r0 interpret-only 0 -22 fork run 52666806088: PTRACE_GETREGSET is not implemented, the registers of the traced process are those of the host.
+last-ptrace-registers/ptrace/902/t0/r0 interpret-only 129 0 fork run 52666806088: PTRACE_GETREGSET is not implemented, the registers of the traced process are those of the host.
+last-ptrace-registers/ptrace/900/t0/r0 lite-translate-or-interpret 0 -22 fork run 52666806088: PTRACE_GETREGSET is not implemented, the registers of the traced process are those of the host.
+last-ptrace-registers/ptrace/902/t0/r0 lite-translate-or-interpret 129 0 fork run 52666806088: PTRACE_GETREGSET is not implemented, the registers of the traced process are those of the host.
+last-ptrace-registers/ptrace/900/t0/r0 two-gear 0 -22 fork run 52666806088: PTRACE_GETREGSET is not implemented, the registers of the traced process are those of the host.
+last-ptrace-registers/ptrace/902/t0/r0 two-gear 129 0 fork run 52666806088: PTRACE_GETREGSET is not implemented, the registers of the traced process are those of the host.
+last-abort-ignored/rt_sigaction/900/t0/r0 interpret-only 18688 6 run 52742310348: with SIG_IGN for SIGABRT the host keeps its own action, see SetGuestSignalHandler and RaiseAbortInGuest, so the signal ends the process.
+last-abort-ignored/rt_sigaction/900/t0/r0 lite-translate-or-interpret 18688 6 run 52742310348: with SIG_IGN for SIGABRT the host keeps its own action, see SetGuestSignalHandler and RaiseAbortInGuest, so the signal ends the process.
+last-abort-ignored/rt_sigaction/900/t0/r0 two-gear 18688 6 run 52742310348: with SIG_IGN for SIGABRT the host keeps its own action, see SetGuestSignalHandler and RaiseAbortInGuest, so the signal ends the process.
+last-high-half/mmap/900/t0/r0 interpret-only 1 -13 fork run 52671419669: The third and fourth gigabyte are kept for translated code on purpose, see mmap_posix.cc.
+last-high-half/mmap/901/t0/r0 interpret-only 1 -17 fork run 52671419669: The third and fourth gigabyte are kept for translated code on purpose, see mmap_posix.cc.
+last-high-half/mprotect/900/t0/r0 interpret-only 0 -13 fork run 52671419669: The third and fourth gigabyte are kept for translated code on purpose, see mmap_posix.cc.
+last-high-half/munmap/900/t0/r0 interpret-only 0 -13 fork run 52671419669: The third and fourth gigabyte are kept for translated code on purpose, see mmap_posix.cc.
+last-high-half/mremap/900/t0/r0 interpret-only 1 -13 fork run 52671419669: The third and fourth gigabyte are kept for translated code on purpose, see mmap_posix.cc.
+last-high-half/mmap/900/t0/r0 lite-translate-or-interpret 1 -13 fork run 52671419669: The third and fourth gigabyte are kept for translated code on purpose, see mmap_posix.cc.
+last-high-half/mmap/901/t0/r0 lite-translate-or-interpret 1 -17 fork run 52671419669: The third and fourth gigabyte are kept for translated code on purpose, see mmap_posix.cc.
+last-high-half/mprotect/900/t0/r0 lite-translate-or-interpret 0 -13 fork run 52671419669: The third and fourth gigabyte are kept for translated code on purpose, see mmap_posix.cc.
+last-high-half/munmap/900/t0/r0 lite-translate-or-interpret 0 -13 fork run 52671419669: The third and fourth gigabyte are kept for translated code on purpose, see mmap_posix.cc.
+last-high-half/mremap/900/t0/r0 lite-translate-or-interpret 1 -13 fork run 52671419669: The third and fourth gigabyte are kept for translated code on purpose, see mmap_posix.cc.
+last-high-half/mmap/900/t0/r0 two-gear 1 -13 fork run 52671419669: The third and fourth gigabyte are kept for translated code on purpose, see mmap_posix.cc.
+last-high-half/mmap/901/t0/r0 two-gear 1 -17 fork run 52671419669: The third and fourth gigabyte are kept for translated code on purpose, see mmap_posix.cc.
+last-high-half/mprotect/900/t0/r0 two-gear 0 -13 fork run 52671419669: The third and fourth gigabyte are kept for translated code on purpose, see mmap_posix.cc.
+last-high-half/munmap/900/t0/r0 two-gear 0 -13 fork run 52671419669: The third and fourth gigabyte are kept for translated code on purpose, see mmap_posix.cc.
+last-high-half/mremap/900/t0/r0 two-gear 1 -13 fork run 52671419669: The third and fourth gigabyte are kept for translated code on purpose, see mmap_posix.cc.

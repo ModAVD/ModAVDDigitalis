@@ -18,15 +18,22 @@
 
 #include <fcntl.h>  // AT_FDCWD, AT_SYMLINK_NOFOLLOW
 
+// region digitalis
+#include <algorithm>
+// endregion
 #include <cerrno>
 #include <cstring>  // memcpy
 
+// region digitalis
+#include "berberis/base/copy_user.h"
+// endregion
 #include "berberis/kernel_api/main_executable_real_path_emulation.h"
 
 namespace berberis {
 
 ssize_t ReadLinkAtForGuest(int dirfd, const char* path, char* buf, size_t buf_size) {
-  const char* real_path = TryReadLinkToMainExecutableRealPath(path);
+  // readlinkat() always takes an empty path for the link that dirfd refers to.
+  const char* real_path = TryReadLinkToMainExecutableRealPath(dirfd, path, AT_EMPTY_PATH);
   if (!real_path) {
     return readlinkat(dirfd, path, buf, buf_size);
   }
@@ -34,12 +41,22 @@ ssize_t ReadLinkAtForGuest(int dirfd, const char* path, char* buf, size_t buf_si
   // terminating null byte if it doesn't fit in the buffer, so can't use strlcpy. readlink should
   // return the number of bytes placed in buffer thus strncpy doesn't help.
   size_t real_path_len = strlen(real_path);
-  if (real_path_len + 1 > buf_size) {
-    memcpy(buf, real_path, buf_size);
-    return buf_size;
+  // region digitalis
+  // if (real_path_len + 1 > buf_size) {
+  //   memcpy(buf, real_path, buf_size);
+  //   return buf_size;
+  // }
+  // memcpy(buf, real_path, real_path_len + 1);
+  // return real_path_len;
+  // The kernel takes the size as an int.
+  if (static_cast<int>(buf_size) <= 0) {
+    errno = EINVAL;
+    return -1;
   }
-  memcpy(buf, real_path, real_path_len + 1);
-  return real_path_len;
+  // Never add the null byte: what is behind the path may be no memory of the guest.
+  const size_t size = std::min(real_path_len, buf_size);
+  return CopyToUser(buf, real_path, size) ? static_cast<ssize_t>(size) : -1;
+  // endregion
 }
 
 ssize_t ReadLinkForGuest(const char* path, char* buf, size_t buf_size) {

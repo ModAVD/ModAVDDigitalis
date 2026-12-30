@@ -19,6 +19,7 @@
 
 #include "gtest/gtest.h"
 
+#include <cxxabi.h>
 #include <linux/futex.h>
 #include <linux/sched.h>
 #include <pthread.h>
@@ -40,6 +41,7 @@
 #include <mutex>
 #include <thread>
 
+#include "berberis/base/config.h"
 #include "berberis/base/mmap.h"
 #include "berberis/guest_abi/guest_call.h"
 #include "berberis/guest_os_primitives/guest_map_shadow.h"
@@ -84,11 +86,18 @@ GuestAddr GetNewCodeHandler() {
 
 // Runs body, which returns whether all went well, while the thread gets a signal every period
 // microseconds. Exits with 0 then, and with 2 if the thread hangs.
+// A thread that is not a guest thread becomes one for each signal. That may take longer than a short
+// period, and then the thread hardly gets to run body at all. So it is a guest thread from the
+// start, unless the test is about one that is not and has a long period.
 template <typename Body>
 [[noreturn]] void RunWhileSignalsArrive(GuestAddr (*get_handler)(),
                                         const Body& body,
-                                        int period = 20) {
+                                        int period = 20,
+                                        bool is_guest_thread = true) {
   InitBerberis();
+  if (is_guest_thread) {
+    GetCurrentGuestThread();
+  }
   static GuestAddr handler;
   handler = get_handler();
   static std::atomic<bool> started = false;
@@ -99,7 +108,7 @@ template <typename Body>
           &thread,
           nullptr,
           [](void* arg) -> void* {
-            // This makes the thread that calls it a guest thread. Leave that to body.
+            // This makes the thread that calls it a guest thread, so the other one must not.
             Guest_sigaction action{}, old_action{};
             action.guest_sa_sigaction = handler;
             action.sa_flags = SA_SIGINFO | SA_RESTART;
@@ -325,7 +334,28 @@ TEST(GuestSignalLock, WrapHostFunctionsWhileSignalsArrive) {
 
 // The thread is only a guest thread while it handles a signal, which takes long.
 TEST(GuestSignalLock, WrapHostFunctionsInHostThreadWhileSignalsArrive) {
-  EXPECT_EXIT(RunWhileSignalsArrive(GetNewCodeHandler, WrapManyFunctions, 2000),
+  EXPECT_EXIT(RunWhileSignalsArrive(GetNewCodeHandler, WrapManyFunctions, 2000, false),
+              ::testing::ExitedWithCode(0),
+              "");
+}
+
+// A signal may arrive while the thread becomes a guest thread, or stops being one.
+TEST(GuestSignalLock, AttachWhileSignalsArrive) {
+  EXPECT_EXIT(RunWhileSignalsArrive(
+                  GetNewCodeHandler,
+                  [] {
+                    for (int i = 0; i < 500; i++) {
+                      bool attached = false;
+                      GuestThread* thread = AttachCurrentThread(false, &attached);
+                      if (!thread || !attached) {
+                        return false;
+                      }
+                      DetachCurrentThread();
+                    }
+                    return true;
+                  },
+                  2000,
+                  false),
               ::testing::ExitedWithCode(0),
               "");
 }
@@ -407,6 +437,89 @@ TEST(GuestSignal, HandlerMakesCodeExecutable) {
     _exit(ok ? 0 : 1);
   };
   EXPECT_EXIT(run(), ::testing::ExitedWithCode(0), "");
+}
+
+// DC ZVA writes a whole block, but a fault has the address that the program gave.
+TEST(GuestSignal, AddressOfDcZvaFault) {
+  auto run = [] {
+    InitBerberis();
+    alignas(8) static const uint32_t code[] = {
+        0xd50b7420,  // dc zva, x0
+        0xd65f03c0,  // ret
+    };
+    alignas(8) static const uint32_t handler[] = {
+        0xf9400820,  // ldr x0, [x1, #16] (si_addr)
+        0xd2800bc8,  // mov x8, #94 (exit_group)
+        0xd4000001,  // svc #0
+    };
+    auto* shadow = GuestMapShadow::GetInstance();
+    shadow->SetExecutable(ToGuestAddr(code), sizeof(code));
+    shadow->SetExecutable(ToGuestAddr(handler), sizeof(handler));
+    Guest_sigaction action{}, old_action{};
+    action.guest_sa_sigaction = ToGuestAddr(handler);
+    action.sa_flags = SA_SIGINFO;
+    int error = 0;
+    if (!SetGuestSignalHandler(SIGSEGV, &action, &old_action, &error)) {
+      _exit(99);
+    }
+    void* page = mmap(nullptr, getpagesize(), PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    GuestCall call;
+    call.AddArgGuestAddr(ToGuestAddr(page) + 0x155);
+    call.RunVoid(ToGuestAddr(code));
+    _exit(98);
+  };
+  EXPECT_EXIT(run(), ::testing::ExitedWithCode(0x55), "");  // The low byte of the address.
+}
+
+// Executing data and executing nothing at all differ in si_code only. An address that is no multiple
+// of 4 is another signal, whatever is there.
+TEST(GuestSignal, CodeOfNoExecFault) {
+  auto run = [] {
+    InitBerberis();
+    alignas(8) static const uint32_t handler[] = {
+        0xb9400820,  // ldr w0, [x1, #8] (si_code)
+        0xd2800bc8,  // mov x8, #94 (exit_group)
+        0xd4000001,  // svc #0
+    };
+    GuestMapShadow::GetInstance()->SetExecutable(ToGuestAddr(handler), sizeof(handler));
+    Guest_sigaction action{}, old_action{};
+    action.guest_sa_sigaction = ToGuestAddr(handler);
+    action.sa_flags = SA_SIGINFO;
+    int error = 0;
+    if (!SetGuestSignalHandler(SIGSEGV, &action, &old_action, &error)) {
+      _exit(99);
+    }
+    alignas(8) static const uint32_t bus_handler[] = {
+        0xb9400820,  // ldr w0, [x1, #8] (si_code)
+        0x11010000,  // add w0, w0, #64
+        0xd2800bc8,  // mov x8, #94 (exit_group)
+        0xd4000001,  // svc #0
+    };
+    GuestMapShadow::GetInstance()->SetExecutable(ToGuestAddr(bus_handler), sizeof(bus_handler));
+    action.guest_sa_sigaction = ToGuestAddr(bus_handler);
+    if (!SetGuestSignalHandler(SIGBUS, &action, &old_action, &error)) {
+      _exit(99);
+    }
+  };
+  auto run_mapped = [run] {
+    run();
+    void* page = mmap(nullptr, getpagesize(), PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    GuestCall().RunVoid(ToGuestAddr(page) + 8);
+    _exit(98);
+  };
+  auto run_null = [run] {
+    run();
+    GuestCall().RunVoid(0);
+    _exit(98);
+  };
+  auto run_misaligned = [run] {
+    run();
+    GuestCall().RunVoid(4095);
+    _exit(98);
+  };
+  EXPECT_EXIT(run_misaligned(), ::testing::ExitedWithCode(64 + BUS_ADRALN), "");
+  EXPECT_EXIT(run_mapped(), ::testing::ExitedWithCode(SEGV_ACCERR), "");
+  EXPECT_EXIT(run_null(), ::testing::ExitedWithCode(SEGV_MAPERR), "");
 }
 
 // The clone caller blocks signals and may be suspended in the kernel. Keep the
@@ -904,6 +1017,62 @@ bool Reap(pid_t pid, int seconds, int index) {
     usleep(50);
   }
   return status == 0;
+}
+
+// Initializing a function-local static takes a lock of libc++ that is common to all statics, and a
+// fork cannot take it. See InitConfigGlobals.
+TEST(GuestFork, WhileOtherThreadInitializesStatics) {
+  // Needs a process that has not optimized anything yet.
+  ::testing::FLAGS_gtest_death_test_style = "threadsafe";
+  auto run = [] {
+    InitBerberis();
+    alignas(64) static const uint32_t code[] = {
+        0xaa1e03ea,  // mov x10, x30
+        0xd5033bbf,  // loop: dmb ish
+        0x4ea1c800,  // urecpe v0.4s, v0.4s
+        0x6ea1c821,  // ursqrte v1.4s, v1.4s
+        0x4c408002,  // ld2 {v2.16b, v3.16b}, [x0]
+        0x10000049,  // adr x9, next
+        0xd63f0120,  // blr x9
+        0xf1000421,  // next: subs x1, x1, #1
+        0x54ffff21,  // b.ne loop
+        0xd65f0140,  // ret x10
+    };
+    alignas(64) static const uint32_t ret = 0xd65f03c0;
+    const GuestAddr loop = ToGuestAddr(&code[1]);
+    GuestMapShadow::GetInstance()->SetExecutable(ToGuestAddr(code), sizeof(code));
+    GuestMapShadow::GetInstance()->SetExecutable(ToGuestAddr(&ret), sizeof(ret));
+    // The parent has run guest code, but none that is hot.
+    GuestCall().RunVoid(ToGuestAddr(&ret));
+    static std::atomic<bool> started = false;
+    std::thread([] {
+      for (;;) {
+        uint64_t guard = 0;  // Of a static that nobody has used yet.
+        abi::__cxa_guard_acquire(&guard);
+        abi::__cxa_guard_release(&guard);
+        started = true;
+      }
+    }).detach();
+    while (!started) {
+      usleep(20);
+    }
+    for (int i = 0; i < 200; i++) {
+      pid_t pid = CloneGuestThread(GetCurrentGuestThread(), SIGCHLD, 0, 0, 0, 0);
+      if (pid == 0) {
+        GuestCall call;
+        call.AddArgInt64(ToGuestAddr(code));
+        call.AddArgInt64(2 * config::kGearSwitchThreshold);
+        call.RunVoid(ToGuestAddr(code));
+        auto* entry = TranslationCache::GetInstance()->LookupGuestCodeEntryUnsafeForTesting(loop);
+        _exit(entry && entry->kind == GuestCodeEntry::Kind::kHeavyOptimized ? 0 : 3);
+      }
+      if (!Reap(pid, 5, i)) {
+        _exit(1);
+      }
+    }
+    _exit(0);
+  };
+  EXPECT_EXIT(run(), ::testing::ExitedWithCode(0), "");
 }
 
 // A thread whose host TLS is shared with a raw clone looks itself up in the table of threads when

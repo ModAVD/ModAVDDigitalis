@@ -58,6 +58,9 @@ with tempfile.TemporaryDirectory() as tmp:
     for a,b in (("two-gear","any"),("two-gear","two-gear,two-gear"),(wrong,"fall state=same"),("52250794665","-"),("b"*16,"b")):
         rejects(lambda:load(good.replace(a,b)),"malformed")
 isolated_run.read_listed(isolated.HERE/isolated_run.LISTED)
+for dczid,size in ((0x10,64),(4,64),(5,128)):  # prohibited, and two permitted sizes
+    assert (isolated.expected({"word":"d50b7420"},isolated.pack({}),isolated.pack({"dczid":dczid}))==
+            f"fall state=same dczid={dczid:#x} zeroed=4096+{size} dirtied=0")
 
 item={"table":"known-state-values.tsv","count":1,"reason":"synthetic"}
 state=lambda changes: "\t".join(("ba058749","all","0","c"*64,changes,"52250794665"))

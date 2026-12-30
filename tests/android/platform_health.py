@@ -13,6 +13,7 @@ EXTENSIONS = {"ANDROID_EMU_read_color_buffer_dma", "ANDROID_EMU_direct_mem",
               "ANDROID_EMU_has_shared_slots_host_memory_allocator"}
 SYSTEM_SERVER_COUNT = "sys.system_server.start_count"
 MAX_SYSTEM_SERVER_RECHECKS = 3
+MAX_FORK_LOG_RECHECKS = 3
 PROCESSES = ("surfaceflinger", "system_server", "zygote64")
 PROC_PATTERN = r"(?:surfaceflinger|system_server|zygote64)"
 CRASH_PATTERNS = [
@@ -23,6 +24,11 @@ CRASH_PATTERNS = [
     re.compile(r"\bProcess:\s*" + PROC_PATTERN + r",\s*PID:"),
     re.compile(r">>>\s*(?:/system/bin/)?" + PROC_PATTERN + r"\s*<<<"),
 ]
+
+
+def connection_dropped(outcome):
+    """Whether adb only lost the connection to the device, and did not get a refusal."""
+    return re.search(r": closed$|device offline$|device '[^']*' not found$", outcome.strip()) is not None
 
 
 def restart_adbd(adb, command, record, attempts=5, pause=time.sleep):
@@ -40,7 +46,7 @@ def restart_adbd(adb, command, record, attempts=5, pause=time.sleep):
             outcome = f"{reply}; uid {uid}"
         except ValueError as error:
             uid, outcome = None, str(error).strip()
-            dropped = re.search(r": closed$|device offline$|device '[^']*' not found$", outcome) is not None
+            dropped = connection_dropped(outcome)
         record(f"attempt {attempt}: {outcome}\n")
         if uid == wanted:
             return
@@ -78,6 +84,10 @@ def crash_lines(text):
 
 class ProcessIdentityError(ValueError):
     pass
+
+
+class MissingForkRecord(ProcessIdentityError):
+    """Everything else is right, but the log does not have a child's fork yet."""
 
 
 def process_identity(raw_ps, zygote_log):
@@ -121,17 +131,19 @@ def process_identity(raw_ps, zygote_log):
     # candidates for a bounded, independently replayable disappearance check.
     extra_system = [row for row in system if row["pid"] != main_system[0]["pid"]]
     children = []
-    for row in candidates["zygote64"]:
+    forked = [row for row in candidates["zygote64"] if row["pid"] != zygote]
+    for row in forked:
+        if row["ppid"] != zygote:
+            raise ProcessIdentityError(f"Unknown extra zygote candidate: {row}; primary={zygote}")
+    for row in forked:
         pid = row["pid"]
-        if pid == zygote:
-            continue
         # A normal fork is supported by its live parent link AND the log line
         # from that same primary zygote; a PID from another parent or without
         # the corresponding fork record must fail rather than be ignored.
         pattern = re.compile(rf"^\d\d-\d\d\s+\S+\s+{zygote}\s+\d+\s+\w\s+Zygote\s*:\s*Forked child process {pid}\s*$")
         evidence = [line for line in zygote_log.splitlines() if pattern.search(line)]
-        if row["ppid"] != zygote or not evidence:
-            raise ProcessIdentityError(f"Unknown extra zygote candidate: {row}; primary={zygote}")
+        if not evidence:
+            raise MissingForkRecord(f"Unknown extra zygote candidate: {row}; primary={zygote}")
         children.append({**row, "fork_log": evidence[-1]})
     pids = {"surfaceflinger": surface[0]["pid"], "system_server": main_system[0]["pid"], "zygote64": zygote}
     return (pids, sorted(children, key=lambda row: int(row["pid"])),
@@ -343,6 +355,9 @@ class PlatformGuard:
         return sp.check_output(["adb", "-s", self.serial, *args], timeout=30,
                                stderr=sp.STDOUT, text=True, encoding="utf-8", errors="replace")
 
+    def zygote_log(self):
+        return self.adb("logcat", "-b", "all", "-d", "-v", "threadtime", "-s", "Zygote:D", "*:S")
+
     def snapshot(self, phase=None):
         prefix = f"platform-boot-{len(self.report['prior_boots'])}"
         tag = phase
@@ -352,7 +367,7 @@ class PlatformGuard:
             clock = [self.adb("shell", "date", "-u", "+%Y-%m-%dT%H:%M:%SZ").strip(),
                      self.adb("shell", "cat", "/proc/sys/kernel/random/boot_id").strip()]
             raw_ps = self.adb("shell", "ps", "-A", "-o", "PID,PPID,NAME,ARGS")
-            zygote_log = self.adb("logcat", "-b", "all", "-d", "-v", "threadtime", "-s", "Zygote:D", "*:S")
+            zygote_log = self.zygote_log()
             stat = ""
 
             def save_sample(label):
@@ -363,6 +378,16 @@ class PlatformGuard:
                 paths["system-server-stat"].write_text(stat, encoding="utf-8")
 
             try:
+                # A child is in the process table before its fork is in the log.
+                # Read only the log again, a few times. The process table stays
+                # the same, and the last log is the evidence that is kept.
+                for _ in range(MAX_FORK_LOG_RECHECKS):
+                    try:
+                        process_identity(raw_ps, zygote_log)
+                        break
+                    except MissingForkRecord:
+                        self.pause(1)
+                        zygote_log = self.zygote_log()
                 pids, _, extra = process_identity(raw_ps, zygote_log)
                 if tag is None and extra:
                     tag = f"observation-{len(self.report['transient_system_servers'])}"

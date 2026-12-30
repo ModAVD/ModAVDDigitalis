@@ -21,6 +21,11 @@
 #include <cstring>
 #include <utility>
 
+// region digitalis
+#include <cstdint>
+
+#include "berberis/base/copy_user.h"
+// endregion
 #include "berberis/base/mmap.h"
 #include "berberis/base/strings.h"
 
@@ -38,30 +43,76 @@ bool IsPlatformVar(const char* s) {
          StartsWith(s, "LD_DEBUG=") || StartsWith(s, "LD_PRELOAD=");
 }
 
-char* const* MangleGuestEnvp(ScopedMmap* dst, char* const* envp) {
-  if (envp == nullptr) {
-    return nullptr;
+// region digitalis
+// strlen for a string of the guest. Returns false and sets EFAULT if it cannot be read up to its
+// end. Asks the kernel once for each page.
+bool GuestStrlen(const char* str, size_t* size) {
+  const size_t page_size = kPageSize;
+  *size = 0;
+  for (;;) {
+    const char* start = str + *size;
+    char byte;
+    if (!CopyFromUser(&byte, start, sizeof(byte))) {
+      return false;
+    }
+    const size_t rest_of_page = page_size - reinterpret_cast<uintptr_t>(start) % page_size;
+    const size_t length = strnlen(start, rest_of_page);
+    *size += length;
+    if (length < rest_of_page) {
+      return true;
+    }
   }
+}
+
+// char* const* MangleGuestEnvp(ScopedMmap* dst, char* const* envp) {
+//   if (envp == nullptr) {
+//     return nullptr;
+//   }
+// Puts what execve has to get into *result. Returns false and sets EFAULT for a bad pointer.
+bool MangleGuestEnvp(ScopedMmap* dst, char* const* envp, char* const** result) {
+  *result = envp;
+  if (envp == nullptr) {
+    return true;
+  }
+  // endregion
 
   int env_count = 0;
   int text_size = 0;
   int mangle_count = 0;
 
   for (;; ++env_count) {
-    char* env = envp[env_count];
+    // region digitalis
+    // char* env = envp[env_count];
+    char* env;
+    if (!CopyFromUser(&env, &envp[env_count], sizeof(env))) {
+      return false;
+    }
+    // endregion
     if (env == nullptr) {
       break;
     }
 
+    // region digitalis
+    size_t env_size;
+    if (!GuestStrlen(env, &env_size)) {
+      return false;
+    }
+    // endregion
     if (IsPlatformVar(env)) {
       ++mangle_count;
     }
 
-    text_size += strlen(env) + 1;  // count terminating '\0'
+    // region digitalis
+    // text_size += strlen(env) + 1;  // count terminating '\0'
+    text_size += env_size + 1;  // count terminating '\0'
+    // endregion
   }
 
   if (mangle_count == 0) {
-    return envp;
+    // region digitalis
+    // return envp;
+    return true;
+    // endregion
   }
 
   auto [guest_prefix, guest_prefix_size] = GetGuestPlatformVarPrefixWithSize();
@@ -88,7 +139,11 @@ char* const* MangleGuestEnvp(ScopedMmap* dst, char* const* envp) {
 
   new_array[env_count] = nullptr;  // add terminating nullptr
 
-  return new_array;
+  // region digitalis
+  // return new_array;
+  *result = new_array;
+  return true;
+  // endregion
 }
 
 }  // namespace
@@ -113,7 +168,14 @@ char** DemangleGuestEnvp(char** dst, char** envp) {
 
 int ExecveForGuest(const char* filename, char* const argv[], char* const envp[]) {
   ScopedMmap new_envp;
-  return execve(filename, argv, MangleGuestEnvp(&new_envp, envp));
+  // region digitalis
+  // return execve(filename, argv, MangleGuestEnvp(&new_envp, envp));
+  char* const* host_envp;
+  if (!MangleGuestEnvp(&new_envp, envp, &host_envp)) {
+    return -1;
+  }
+  return execve(filename, argv, host_envp);
+  // endregion
 }
 
 }  // namespace berberis

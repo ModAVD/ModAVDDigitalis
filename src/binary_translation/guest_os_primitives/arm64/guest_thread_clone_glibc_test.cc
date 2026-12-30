@@ -161,6 +161,7 @@ TEST(GuestThreadCloneGlibcTest, CloneThreadSetsParentChildTidTlsAndClearsOnExit)
                      alignas(16) std::vector<uint8_t> stack(64 * 1024, 0);
                      GuestAddr guest_stack_top = ToGuestAddr(stack.data() + stack.size());
                      constexpr uint64_t kExpectedTls = 0x123456789abc0000ULL;
+                     constexpr uint64_t kExpectedLr = 0x12345678ULL;
 
                      CloneRegisterCapture out{};
                      std::atomic<pid_t> parent_tid{0};
@@ -168,6 +169,7 @@ TEST(GuestThreadCloneGlibcTest, CloneThreadSetsParentChildTidTlsAndClearsOnExit)
 
                      parent->state()->cpu.insn_addr = ToGuestAddr(&code[0]);
                      parent->state()->cpu.x[1] = ToGuestAddr(&out);
+                     parent->state()->cpu.x[30] = kExpectedLr;
 
                      pid_t parent_kernel_tid = GettidSyscall();
                      pid_t tid = CloneGuestThread(
@@ -186,7 +188,7 @@ TEST(GuestThreadCloneGlibcTest, CloneThreadSetsParentChildTidTlsAndClearsOnExit)
                      EXPECT_EQ(child_tid.load(std::memory_order_acquire), 0);
                      EXPECT_EQ(out.x0, 0u);
                      EXPECT_EQ(out.sp, guest_stack_top);
-                     EXPECT_EQ(out.lr, 0u);
+                     EXPECT_EQ(out.lr, kExpectedLr);
                      EXPECT_EQ(out.tpidr_el0, kExpectedTls);
                      EXPECT_EQ(GuestThreadMap::GetInstance()->FindThread(tid), nullptr);
                      return nullptr;
@@ -283,9 +285,22 @@ TEST(GuestThreadCloneGlibcTest, CloneVmWithoutStackOrVforkReturnsEinval) {
                        ADD_FAILURE() << "GetCurrentGuestThread returned nullptr";
                        return nullptr;
                      }
+                     errno = 0;
                      pid_t res = CloneGuestThread(
-                         parent, CLONE_VM | CLONE_THREAD, kNullGuestAddr, 0, 0, 0);
-                     EXPECT_EQ(res, EINVAL);
+                         parent, CLONE_VM | CLONE_SIGHAND | CLONE_THREAD, kNullGuestAddr, 0, 0, 0);
+                     EXPECT_EQ(res, -1);
+                     EXPECT_EQ(errno, EINVAL);
+                     // A thread has to share the signal handlers.
+                     alignas(16) static uint8_t stack[64 * 1024];
+                     errno = 0;
+                     res = CloneGuestThread(parent,
+                                            CLONE_VM | CLONE_THREAD,
+                                            ToGuestAddr(stack + sizeof(stack)),
+                                            0,
+                                            0,
+                                            0);
+                     EXPECT_EQ(res, -1);
+                     EXPECT_EQ(errno, EINVAL);
                      return nullptr;
                    },
                    nullptr));

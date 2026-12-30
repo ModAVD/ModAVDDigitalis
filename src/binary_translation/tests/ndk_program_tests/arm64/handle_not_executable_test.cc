@@ -48,7 +48,8 @@ TEST(HandleNotExecutable, PcLessThan4096) {
   ASSERT_EXIT((reinterpret_cast<Func>(const_cast<void*>(g_null_addr)))(),
               testing::KilledBySignal(SIGSEGV),
               "");
-  ASSERT_EXIT((reinterpret_cast<Func>(4095))(), testing::KilledBySignal(SIGSEGV), "");
+  // Arm checks the alignment of the PC before it looks for the page.
+  ASSERT_EXIT((reinterpret_cast<Func>(4095))(), testing::KilledBySignal(SIGBUS), "");
 }
 
 // Add some valid code to the end of the first page and graceful failure rescue at the beginning of

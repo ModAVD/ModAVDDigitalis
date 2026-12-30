@@ -40,6 +40,9 @@
 
 #include <dlfcn.h>
 
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
 #include <cstring>
 #include <map>
 #include <mutex>
@@ -47,9 +50,12 @@
 
 #include "berberis/base/tracing.h"
 #include "berberis/guest_loader/guest_loader.h"
+#include "berberis/guest_os_primitives/guest_thread.h"
 #include "berberis/guest_state/guest_addr.h"
 #include "berberis/guest_state/guest_state.h"
 #include "berberis/runtime_library/runtime_library.h"
+
+#include "digitalis_host_native_bridge.h"
 
 namespace berberis {
 
@@ -101,16 +107,84 @@ GuestAddr ResolveGuestEquivalent(const char* soname, const char* symbol) {
   return addr;
 }
 
+// Remembers which addresses are functions of host libraries. To ask dladdr each time would be slow,
+// and in the child of a fork() it waits forever if another thread of the parent was in the linker.
+// Entries stay when a library goes: to call one of its functions then is an error of the caller, as
+// it is on a device.
+class HostFunctions {
+ public:
+  [[nodiscard]] bool Contains(void* function) const {
+    for (size_t i = 0; i < kMaxProbes; i++) {
+      void* found = functions_[Index(function, i)].load(std::memory_order_relaxed);
+      if (found == function || found == nullptr) {
+        return found == function;
+      }
+    }
+    return false;
+  }
+
+  void Add(void* function) {
+    for (size_t i = 0; i < kMaxProbes; i++) {
+      void* found = nullptr;
+      if (functions_[Index(function, i)].compare_exchange_strong(
+              found, function, std::memory_order_relaxed) ||
+          found == function) {
+        return;
+      }
+    }
+  }
+
+ private:
+  // Apps replace some dozens of functions.
+  static constexpr size_t kSize = 1024;
+  static constexpr size_t kMaxProbes = 8;
+
+  [[nodiscard]] static size_t Index(void* function, size_t probe) {
+    const uintptr_t addr = reinterpret_cast<uintptr_t>(function) / 16;
+    return (addr + addr / kSize + probe) % kSize;
+  }
+
+  std::atomic<void*> functions_[kSize] = {};
+};
+
+constinit HostFunctions g_replaced_functions;
+
 bool RedirectHostSystemLibCallToGuest(ThreadState* state) {
   CPUState& cpu = GetCPUState(*state);
   void* host_pc = ToHostAddr<void>(GetInsnAddr(cpu));
+  // A guest function in the GOT of a host library passes its arguments on to the host function it
+  // has replaced. These come from host code, and the result goes there. So the guest's copy would
+  // be wrong: the two differ in struct stat, open flags and what is executable after mmap, and each
+  // knows its own handles and function pointers only.
+  const auto* execution = GetGuestThread(*state)->guest_call_execution();
+  const bool called_by_address = execution != nullptr && execution->called_by_address;
+  if (called_by_address && g_replaced_functions.Contains(host_pc)) {
+    CallNativeFunction(state);
+    return true;
+  }
   Dl_info info;
-  if (dladdr(host_pc, &info) == 0 || info.dli_sname == nullptr || info.dli_fname == nullptr ||
-      info.dli_saddr != host_pc) {
+  if (dladdr(host_pc, &info) == 0) {
+    return false;
+  }
+  // For strlen and the like the GOT has one of several implementations, which has no name.
+  if (called_by_address && (info.dli_sname == nullptr || info.dli_saddr == host_pc)) {
+    TRACE("Guest function called by host code calls %p in host %s", host_pc, info.dli_fname);
+    g_replaced_functions.Add(host_pc);
+    CallNativeFunction(state);
+    return true;
+  }
+  if (info.dli_sname == nullptr || info.dli_fname == nullptr || info.dli_saddr != host_pc) {
     return false;
   }
   if (!IsHostSystemLibPath(info.dli_fname)) {
     return false;
+  }
+  // There is no guest copy of libnativebridge, as the guest side of the bridge has no use for it.
+  // Risk-control SDKs (Shumei's libsmsdk in Blue Archive CN) ask it NativeBridgeError this way, and
+  // their thread kept faulting at the same address for good.
+  if (WrapHostNativeBridgeQuery(Basename(info.dli_fname), info.dli_sname, host_pc)) {
+    TRACE("Guest calls host %s '%s'", info.dli_fname, info.dli_sname);
+    return true;
   }
   // ResolveGuestEquivalent runs guest linker code on THIS thread's CPUState the
   // first (uncached) time a library/symbol is resolved: DlOpen relocates the

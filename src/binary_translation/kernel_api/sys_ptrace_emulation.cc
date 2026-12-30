@@ -24,6 +24,7 @@
 #include <cerrno>
 #include <cstring>
 
+#include "berberis/base/copy_user.h"
 #include "berberis/base/tracing.h"
 
 namespace berberis {
@@ -68,20 +69,20 @@ int PtraceForGuest(int int_request, pid_t pid, void* addr, void* data) {
     case PTRACE_POKETEXT:
       return ptrace(request, pid, addr, data);
     case PTRACE_GETSIGINFO:
-      TRACE("not implemented: ptrace(PTRACE_GETSIGINFO, ...)");
-      errno = EPERM;
-      return -1;
-    case PTRACE_GETREGSET:
+      // siginfo_t is the same for the guest. Only what the host says about its own instructions is
+      // not translated: si_addr of SIGILL, SIGTRAP and SIGFPE, and the number in SIGSYS.
+      return ptrace(request, pid, 0, data);
+    case PTRACE_GETREGSET: {
+      // The kernel only knows the host registers of the tracee. The guest's are in its ThreadState,
+      // and out of date there while it runs translated code.
       TRACE("not implemented: ptrace(PTRACE_GETREGSET, ...)");
-      if (data) {
-        // Even in case of error, kernel sets iov_len to amount of data written.
-        auto iov = reinterpret_cast<iovec*>(data);
-        iov->iov_len = 0;
+      // The kernel reads the iovec first, and writes its length back only if the request succeeds.
+      iovec iov;
+      if (CopyFromUser(&iov, data, sizeof(iov))) {
         errno = EINVAL;
-      } else {
-        errno = EFAULT;
       }
       return -1;
+    }
     case PTRACE_SETREGSET:
       TRACE("not implemented: ptrace(PTRACE_SETREGSET, ...)");
       errno = EINVAL;

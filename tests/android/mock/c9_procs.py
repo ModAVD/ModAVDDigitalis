@@ -11,7 +11,7 @@ import sys
 HERE=Path(__file__).resolve().parent
 sys.path.insert(0,str(HERE.parent))
 sys.path.insert(0,str(HERE))
-from coverage import names
+from coverage import names, not_tested_rows
 from c9_receipts import add_test_module, write_sources, write_plan
 from dynamic_forwarding import source_prefix, verify_sources, VULKAN_GEN
 from custom_forwarding import insert
@@ -119,9 +119,11 @@ def catalog():
     # never omitted or silently treated as a supported result.
     required_pending=names((HERE.parent/"not-yet-tested.txt").read_text(),"pending")
     old_checked=names((HERE.parent/"checked.txt").read_text(),"checked")
-    if set(rows)!=({k for k in required_pending|old_checked if k.startswith("proc:")}- 
+    # Procedures are excluded one by one, never by a prefix rule.
+    excluded={row[0] for row in not_tested_rows((HERE.parent/"not-tested.tsv").read_text(),"not-tested")}
+    if set(rows)!=({k for k in required_pending|old_checked|excluded if k.startswith("proc:")}-
                    {k for k in old_checked if k.startswith("proc:") and k not in rows}):
-        raise ValueError("Current pending/checked proc names differ from the C9 inventory")
+        raise ValueError("Current pending/checked/not-tested proc names differ from the C9 inventory")
     # No unnamed global clamping: every exception must be an ordinary
     # named row with the exact typed slot in the independent catalogue.
     ordinary={row["name"]:row for row in rows.values() if row["category"]=="ordinary"}

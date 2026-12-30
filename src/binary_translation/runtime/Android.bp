@@ -83,6 +83,9 @@ cc_library_static {
             srcs: [
                 "arm64/init_guest_arch.cc",
                 "arm64/init_kernel_args.cc",
+                // region digitalis
+                "arm64/native_calls_x86_64.cc",
+                // endregion
                 "arm64/run_guest_call.cc",
             ],
         },

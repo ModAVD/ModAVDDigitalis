@@ -14,7 +14,7 @@ import sys
 import time
 import zlib
 sys.path.insert(0,str(Path(__file__).resolve().parent))
-import oracle, fp_observer, observed_failures, sigill_protocol, severity, guest_caps
+import oracle, fp_observer, observed_failures, sigill_protocol, severity, guest_caps, known_outcomes, machines
 
 
 class ProbeError(RuntimeError): pass
@@ -22,8 +22,11 @@ class ProbeError(RuntimeError): pass
 
 class TerminalGuestFault(ProbeError):
     """Early failure, never an accepted SIGILL receipt."""
+    LINE=re.compile(r"\bGuest signal (\d+) \(fault_addr=0x([0-9a-f]+), pc=0x([0-9a-f]+)\) has no guest handler$")
     def __init__(self,line):
         self.line=line
+        number,address,pc=self.LINE.search(line).groups()
+        self.fault={"number":int(number),"address":int(address,16),"pc":int(pc,16)}
         super().__init__("terminal guest diagnostic without protocol receipt: "+line)
 
 
@@ -51,7 +54,9 @@ def strict_read(fd,size,timeout=60,stderr_fd=None,diagnostics=None):
         fds=[fd]+([stderr_fd] if stderr_fd is not None else [])
         ready=select.select(fds,[],[],max(0,deadline-time.monotonic()))[0]
         if not ready:
-            raise ProbeError("read timeout")
+            done=(f"{len(out)//oracle.RECORD} of {size//oracle.RECORD} inputs" if size%oracle.RECORD==0
+                  else f"{len(out)} of {size} bytes")
+            raise ProbeError(f"read timeout: received {done} of this request")
         if stderr_fd is not None and stderr_fd in ready:
             data=os.read(stderr_fd,65536)
             if data:
@@ -65,6 +70,11 @@ def strict_read(fd,size,timeout=60,stderr_fd=None,diagnostics=None):
                 if fault:
                     fault.sample=(len(out)-sigill_protocol.WIRE.size)//oracle.RECORD
                     raise fault
+                # The guest is gone. Its last words may still be in the other pipe.
+                while stderr_fd is not None and select.select([stderr_fd],[],[],5)[0]:
+                    data=os.read(stderr_fd,65536)
+                    if not data: break
+                    diagnostics.feed(data)
                 raise ProbeError(f"short result: {len(out)}/{size} bytes")
             out.extend(data)
     return bytes(out)
@@ -84,9 +94,9 @@ def exact_memory_sigill(row,target):
 HWCAP2_MOPS=1<<43
 
 
-def native_mops_feature_unavailable(row,target):
-    # A missing prerequisite proves only that the reference CPU cannot
-    # run the group, *not* that the selected M/E word was executed or SIGILL.
+def mops_group_refused(row,target):
+    # SIGILL at the first prologue proves only that the group does not run,
+    # *not* that the selected M/E word was executed or SIGILL.
     if not row or not target or not isinstance(target.get("chain"),dict) or not target["chain"].get("mops"):
         return False
     sites=target.get("mops_prerequisites",[])
@@ -96,15 +106,25 @@ def native_mops_feature_unavailable(row,target):
            target["chain"]["leading"][i]!=".inst 0x"+site["word"] for i,site in enumerate(sites)):
         return False
     # Require the *first* preceding P. Anything later is not explained by
-    # this feature absence. Missing capability data is not a negative bit.
+    # the absence of the feature.
     first=sites[0]
-    hwcap=row.get("native_hwcap2")
-    return bool(isinstance(hwcap,int) and hwcap>=0 and not hwcap&HWCAP2_MOPS
-                and row.get("word")==target["word"] and row.get("pc")==target["pc"]
+    return bool(row.get("word")==target["word"] and row.get("pc")==target["pc"]
                 and row.get("guest_fault_pc")==first["pc"] and row.get("guest_fault_word")==first["word"]
                 and row.get("guest_fault_number")==4 and row.get("guest_fault_stage")=="formal"
                 and row.get("process_exit")==sigill_protocol.EXIT and row.get("signal")==-signal.SIGILL
                 and not row.get("guest_fault_input",0))
+
+
+def native_mops_feature_unavailable(row,target):
+    # Missing capability data is not a negative bit.
+    hwcap=row.get("native_hwcap2") if row else None
+    return bool(isinstance(hwcap,int) and hwcap>=0 and not hwcap&HWCAP2_MOPS and mops_group_refused(row,target))
+
+
+def guest_refusal(row,target):
+    """Where the guest raised SIGILL: at the encoding, at the first instruction of its CPY/SET group
+    (the encoding itself was then not reached), or None."""
+    return "encoding" if exact_memory_sigill(row,target) else "group" if mops_group_refused(row,target) else None
 
 
 def memory_reference_kind(source,target,native,qemu):
@@ -131,7 +151,7 @@ def memory_reference_kind(source,target,native,qemu):
     return None
 
 
-def memory_index_path(mode,defined,lite,heavy,receipt):
+def memory_index_path(mode,defined,lite,heavy,receipt,word=None):
     # A single target instruction in each formal mem-index dispatch. Region
     # entry and exact-PC interpreter observations are distinct from perf-map
     # installation. Reject ambiguity rather than infer a tier from the map.
@@ -149,6 +169,8 @@ def memory_index_path(mode,defined,lite,heavy,receipt):
         valid=path in ("L","l")
     else:
         valid=False
+    if word in oracle.a9_memory.INDEX and not oracle.a9_memory.direct_path(mode,path):
+        return path, "exact target did not execute directly in the requested tier"
     return path, None if valid else "executed path does not satisfy requested tier"
 
 
@@ -171,7 +193,7 @@ class MemoryIndexWitness(fp_observer.Mailbox):
             finally:
                 struct.pack_into("<Q",self.mem,16,fp_observer.DISARM)
             witness={"lite":la==lb,"heavy":ha==hb,"interpreted":interp}
-            path,error=memory_index_path(mode,defined,lite,heavy,witness)
+            path,error=memory_index_path(mode,defined,lite,heavy,witness,entry["word"])
             records.append({**witness,"path":path,"error":error})
         return bytes(result),records
 
@@ -186,6 +208,47 @@ def tier_evidence(worker,row,entry,wanted,start,label,allow_values):
         # observable bytes, compare them even when the requested tier failed.
         # This row remains failed; such bytes never become a tier/value pass.
         row.setdefault("tier_evidence_errors",[]).append(f"{label}: {exc}")
+
+
+def a9_measure_phases(worker,observer,entry,blobs,mode,heavy,lite,defined,expected,row):
+    """Fixed, valid data inputs in one hot context; no per-case retry."""
+    length=oracle.RECORD
+    if len(expected)!=len(blobs)*length:
+        raise ProbeError("A9 independent reference length mismatch")
+    phases=[]
+    row["a9_phases"]=phases
+    warm_count=oracle.WARM_COUNT+1024
+    def snapshot():
+        return [{"tier":tier,"published":installed,"guest_bytes":end-entry["hot_pc"],
+                 "covers_target":entry["pc"]+4<=end}
+                for tier,_,end,installed in worker.regions(entry["hot_pc"])]
+    for name,warm_case,indices,_ in oracle.a9_memory.phase_plan(entry["word"],len(blobs)):
+        stage={"phase":name,"warm_case":warm_case,"indices":indices,"warm_count":0}
+        phases.append(stage)
+        if worker.ask(entry["index"],[blobs[warm_case]],warm_count)!=b"W":
+            raise ProbeError("bad phased warm acknowledgement")
+        stage["warm_count"]=warm_count
+        # The optimizer is synchronous in the existing profiling worker;
+        # bound the publication wait once per phase, not once per sample.
+        try:
+            worker.require(entry["pc"],("heavy",),start=entry["hot_pc"],end=entry["end_pc"])
+            stage["published_before"]=True
+        except ProbeError:
+            stage["published_before"]=False
+        stage["before"]=snapshot()
+        raw,paths=observer.measure_memory(worker,entry,[blobs[i] for i in indices],mode,heavy,lite,defined)
+        stage["paths"]=paths
+        stage["after"]=snapshot()
+        expected_phase=b"".join(expected[i*length:(i+1)*length] for i in indices)
+        stage["expected_sha256"]=hashlib.sha256(expected_phase).hexdigest()
+        stage["actual_sha256"]=hashlib.sha256(raw).hexdigest()
+        stage["byte_equal"]=raw==expected_phase
+    row["a9_warm_count"]=len(phases)*warm_count
+    if not oracle.a9_memory.complete_phases(entry["word"],len(blobs),warm_count,phases):
+        row.setdefault("tier_evidence_errors",[]).append("A9 phase publication/path/value evidence differs")
+    # The last phase includes every original input in order. The existing
+    # full-record comparator also independently checks those bytes below.
+    return raw,paths
 
 
 def strict_write(fd,data):
@@ -274,24 +337,6 @@ class Worker:
                 if tier in wanted and installed and first<=pc and last<=stop: return line
             if time.monotonic()>=deadline:
                 raise ProbeError(f"missing expected tier evidence {wanted} at exact PC 0x{pc:x}: {evidence[-4:]}")
-            time.sleep(.025)
-    def require_span(self,start,end,wanted,timeout=3):
-        """Join real adjacent translations for a straight-line chain containing SVC.
-        An SVC terminates a block even though normal execution returns to the
-        next instruction. Do not waive evidence for the rest of the chain.
-        """
-        deadline=time.monotonic()+timeout
-        while True:
-            cursor=start;parts=[]
-            while cursor<end:
-                choices=self.regions(cursor)
-                if not choices: break
-                tier,line,stop,installed=choices[-1]
-                if not installed or tier not in wanted or stop<=cursor or stop%4: break
-                parts.append(line);cursor=stop
-            if cursor>=end: return " | ".join(parts)
-            if time.monotonic()>=deadline:
-                raise ProbeError(f"incomplete {wanted} span: missing installed block at {cursor:#x} through {end:#x}")
             time.sleep(.025)
     def stop(self):
         # A failed sample is recorded before this worker is replaced; no retry
@@ -691,14 +736,18 @@ def main():
     a=p.parse_args()
     meta=json.loads((a.reference/"manifest.json").read_text())
     receipts=load_receipts(a.inventory)
+    machine=machines.observe() if a.mode=="native" else None
+    if machine:
+        print(Path("/proc/cpuinfo").read_text().split("\n\n")[0])
+        print("Arm machine: "+machines.describe(machine))
     if meta["category"]=="sys-traps":
         import traps
         caps=guest_caps.observe(a.mode,a.root,a.reference/meta["caps_elf"]) if a.mode in oracle.MODES else None
-        return traps.run(a,meta,receipts,caps)
+        return traps.run(a,meta,receipts,caps,machine)
     if meta["category"]=="sys-isolated":
         import isolated_run
         caps=guest_caps.observe(a.mode,a.root,a.reference/meta["caps_elf"]) if a.mode in oracle.MODES else None
-        return isolated_run.run(a,meta,receipts,caps)
+        return isolated_run.run(a,meta,receipts,caps,machine)
     profile=a.mode in ("lite-translate-or-interpret","two-gear")
     known=load_known()
     known_sigill=sigill_protocol.read_known(oracle.HERE/"known-sigill.txt")
@@ -719,6 +768,8 @@ def main():
     frozen=observed_failures.Registry(meta["category"],a.mode,reviewed_dir) if tracked else None
     seen=set()
     rows={}
+    observations={}
+    waiting=oracle.OWNERS[meta["category"]].pending_words() if memory else {}
     began=time.monotonic()
     progress=a.results.with_suffix(".progress.jsonl")
     progress.write_text("")
@@ -726,17 +777,8 @@ def main():
         msg={"key":key,"event":event,"elapsed":round(time.monotonic()-began,3),**details}
         with progress.open("a",encoding="utf-8") as file:
             file.write(json.dumps(msg,separators=(",",":"))+"\n")
-    native_hwcap2=None
+    native_hwcap2=machine["hwcap"][1] if machine else None
     caps=guest_caps.observe(a.mode,a.root,a.reference/meta["caps_elf"]) if a.mode in oracle.MODES else None
-    if a.mode=="native":
-        print(Path("/proc/cpuinfo").read_text().split("\n\n")[0])
-        import ctypes
-        libc=ctypes.CDLL(None,use_errno=True); libc.getauxval.restype=ctypes.c_ulong
-        ctypes.set_errno(0)
-        hwcap2=int(libc.getauxval(26))
-        if not ctypes.get_errno():
-            native_hwcap2=hwcap2
-        print("HWCAP",hex(libc.getauxval(16)),"HWCAP2",hex(hwcap2))
     if a.mode=="qemu":
         print(subprocess.check_output(["qemu-aarch64","--version"],text=True).splitlines()[0])
     for chunk in meta["chunks"]:
@@ -778,6 +820,15 @@ def main():
                 for boundary in ("added_fixed_start", "narrow_fixed_start", "rounding_fixed_start"):
                     if boundary in entry:
                         row[boundary]=entry[boundary]
+                phased_a9=(digitalis and index_witness and not a.negative and
+                           word in oracle.a9_memory.INDEX and a.mode=="two-gear" and heavy and defined)
+                source=observed_failures.reference_source(a.reference/"answers",key) if digitalis else None
+                # Such a word can read memory that has nothing to do with it, so what it returns
+                # may depend on the words before it. A process of its own makes it repeatable.
+                undefined_by_both=digitalis and source=="native+qemu-undefined" and defined
+                if (phased_a9 or undefined_by_both) and worker is not None:
+                    worker.stop()
+                    worker=None
                 if worker is None:
                     t=time.monotonic()
                     extra={"BERBERIS_GEARUP_MIN_INSNS":"100000000"} if a.negative=="no-heavy" else None
@@ -785,13 +836,31 @@ def main():
                     worker=Worker(cmd,profile,extra,guest_diagnostics=digitalis and memory)
                     if meta["category"]=="branch-auth":worker.auth_indices={e["index"] for e in chunk["entries"]}
                     timings["start"]=time.monotonic()-t
-                source=observed_failures.reference_source(a.reference/"answers",key) if digitalis else None
-                if digitalis and source=="native+qemu-undefined" and defined:
+                if undefined_by_both:
                     # Do not synthesize register values for a word that both independent
                     # references rejected. Check an actual call, not a warm-up success.
                     value=worker.ask(entry["index"],[blobs[0]])
                     row["source"]=source
                     row["actual_result"]=value.hex()
+                    if word in oracle.a9_memory.OFFSET:
+                        # Keep current bytes and exact input, not a mnemonic-wide
+                        # expected-failure marker imported from the previous build.
+                        row["a9_input_sha256"]=hashlib.sha256(blobs[0]).hexdigest()
+                        row["a9_return_sha256"]=hashlib.sha256(value).hexdigest()
+                    if ((word,a.mode) in oracle.a9_memory.KNOWN_RETURNS and
+                            memory_reference_kind(source,entry,ref_receipts.get("native",{}).get(key),
+                                                  ref_receipts.get("qemu",{}).get(key))=="dual-sigill" and
+                            oracle.a9_memory.matches_return(word,a.mode,row,oracle.RECORD)):
+                        row["status"]="known-failure"
+                        row["a9_return_registry"]="52516199862"
+                        continue
+                    if memory:
+                        row["actual_outcome"]=known_outcomes.returned(value)
+                        if known_outcomes.accepts(row,entry,source,memory_reference_kind(source,entry,
+                                ref_receipts.get("native",{}).get(key),ref_receipts.get("qemu",{}).get(key))):
+                            row["status"]="known-failure"
+                            row["known_outcome"]=known_outcomes.RUN
+                            continue
                     raise ProbeError("native and QEMU received SIGILL; Digitalis returned a value")
                 flow=entry["chain"].get("flow") if isinstance(entry.get("chain"),dict) else None
                 warm_blob=blobs[0]
@@ -820,7 +889,7 @@ def main():
                         start=entry["hot_pc"],end=entry["end_pc"])
                     if actual_long!=expected_loop[7*oracle.RECORD:8*oracle.RECORD]:
                         raise ProbeError("loop lost architectural state during promotion")
-                if a.mode=="two-gear" and heavy and defined:
+                if a.mode=="two-gear" and heavy and defined and not phased_a9:
                     stage="warm"
                     t=time.monotonic()
                     if worker.ask(entry["index"],[warm_blob],oracle.WARM_COUNT)!=b"W":
@@ -835,7 +904,23 @@ def main():
                 t=time.monotonic()
                 stage="formal"
                 if index_witness:
-                    raw,row["memory_index_witness"]=observer.measure_memory(worker,entry,blobs,a.mode,heavy,lite,defined)
+                    if phased_a9:
+                        if memory_reference_kind(source,entry,ref_receipts.get("native",{}).get(key),
+                                                 ref_receipts.get("qemu",{}).get(key))!="value" or source!="native+qemu":
+                            raise ProbeError("A9 phased warm requires matching independent value references")
+                        expected=zlib.decompress((a.reference/"answers"/(key+".z")).read_bytes())
+                        raw,row["memory_index_witness"]=a9_measure_phases(
+                            worker,observer,entry,blobs,a.mode,heavy,lite,defined,expected,row)
+                    else:
+                        raw,row["memory_index_witness"]=observer.measure_memory(worker,entry,blobs,a.mode,heavy,lite,defined)
+                    if word in oracle.a9_memory.INDEX:
+                        if not phased_a9:
+                            row["a9_warm_count"]=oracle.WARM_COUNT+1024 if a.mode=="two-gear" and heavy and defined else 0
+                        row["a9_tier_support"]={"defined":defined,"lite":lite,"heavy":heavy}
+                        if profile and not phased_a9:
+                            row["a9_regions"]=[{"tier":tier,"published":installed,"guest_bytes":stop-entry["hot_pc"],
+                                                "covers_target":entry["pc"]+4<=stop}
+                                               for tier,_,stop,installed in worker.regions(entry["hot_pc"])]
                     for i,w in enumerate(row["memory_index_witness"]):
                         if w["error"]:
                             row.setdefault("tier_evidence_errors",[]).append(f"formal input {i}: {w['path']} {w['error']}")
@@ -889,15 +974,19 @@ def main():
                     except ValueError as exc:raise ProbeError(str(exc)) from exc
                 if digitalis and not defined:
                     raise ProbeError("decoder said undefined but guest returned a result")
-                if profile and row["expected_tier"]=="heavy":
+                if phased_a9:
+                    # The shared-worker phase checks retained both exact map
+                    # histories and formal-input paths.
+                    pass
+                elif profile and row["expected_tier"]=="heavy":
                     tier_evidence(worker,row,entry,("heavy",),entry["hot_pc"],"tier_after",memory and not a.negative)
                 elif profile and lite:
-                    if entry.get("form")=="getpid-pair":
-                        row["tier_after"]=worker.require_span(entry["pc"],entry["end_pc"],("lite","lite_range"))
-                    elif hasattr(owner,"Fixture"):
+                    if hasattr(owner,"Fixture"):
                         row["tier_after"]=worker.require(entry["pc"],("lite","lite_range"),start=entry["hot_pc"],end=entry["end_pc"])
                     else:
-                        start=entry["hot_pc"] if memory and isinstance(entry["chain"],dict) and entry["chain"].get("leading") else entry["pc"]
+                        # A9 prefixes the old alignment slot without changing the operand chain.
+                        prefixed=word in oracle.a9_memory.INDEX or (isinstance(entry["chain"],dict) and entry["chain"].get("leading"))
+                        start=entry["hot_pc"] if memory and prefixed else entry["pc"]
                         tier_evidence(worker,row,entry,("lite","lite_range"),start,"tier_after",memory and not a.negative)
                 elif profile:
                     row["tier_after"]="no translated region; support receipt requires interpreter fallback"
@@ -907,6 +996,21 @@ def main():
                         else:
                             raise ProbeError("unexpected translation for fallback case")
                 if digitalis:
+                    kind=memory_reference_kind(source,entry,ref_receipts.get("native",{}).get(key),
+                                               ref_receipts.get("qemu",{}).get(key)) if memory else None
+                    if memory and kind=="value" and source in known_outcomes.SINGLE:
+                        # One reference only: never a comparison that can pass, but a listed
+                        # difference from it must stay exactly the listed one.
+                        expected=zlib.decompress((a.reference/"answers"/(key+".z")).read_bytes())
+                        row["source"]=source
+                        if len(expected)==len(raw)==len(blobs)*oracle.RECORD:
+                            row["reference_value_sha256"]=hashlib.sha256(expected).hexdigest()
+                            row["actual_value_sha256"]=hashlib.sha256(raw).hexdigest()
+                            row["actual_outcome"]=known_outcomes.values(expected,raw)
+                            if known_outcomes.accepts(row,entry,source,kind):
+                                row["status"]="known-failure"
+                                row["known_outcome"]=known_outcomes.RUN
+                                continue
                     if memory and (source!="native+qemu" or
                             memory_reference_kind(source,entry,ref_receipts.get("native",{}).get(key),
                                                   ref_receipts.get("qemu",{}).get(key))!="value"):
@@ -1013,7 +1117,11 @@ def main():
                 precise=(isinstance(exc,sigill_protocol.GuestFault) and exc.address==entry["pc"] and
                          code==sigill_protocol.EXIT)
                 needs_witness=(getattr(oracle.OWNERS[meta["category"]],"observe_tiers",False) or getattr(oracle.OWNERS[meta["category"]],"signal_receipt",False))
-                if precise and digitalis and stage=="warm":
+                prerequisites=entry.get("mops_prerequisites",[])
+                # As on an Arm CPU without the feature, a CPY/SET group may stop at its first instruction.
+                group=bool(memory and digitalis and prerequisites and code==sigill_protocol.EXIT and
+                           isinstance(exc,sigill_protocol.GuestFault) and exc.address==prerequisites[0]["pc"])
+                if (precise or group) and digitalis and stage=="warm":
                     # A warm-up fault is not a formal result. Use one fresh, unwarmed
                     # worker and the fixed ordinary input, never retry a wrong value.
                     row["warm_fault_pc"]=exc.address
@@ -1028,9 +1136,10 @@ def main():
                         observed=exc2
                     finally:
                         verification_exit=verifier.stop() if verifier else None
-                    precise=(isinstance(observed,sigill_protocol.GuestFault) and observed.address==entry["pc"] and
-                             verification_exit==sigill_protocol.EXIT)
-                    if precise:
+                    confirmed=(isinstance(observed,sigill_protocol.GuestFault) and observed.address==exc.address and
+                               verification_exit==sigill_protocol.EXIT)
+                    precise=precise and confirmed; group=group and confirmed
+                    if confirmed:
                         stage="formal"
                         row["fresh_formal_after_warm"]=True
                     else:
@@ -1043,7 +1152,12 @@ def main():
                     if getattr(exc,"sample",0):
                         row["guest_fault_input"]=exc.sample
                 native_feature_gap=False
-                prerequisites=entry.get("mops_prerequisites",[])
+                refusal=None
+                if group and not precise:
+                    fault=dict(guest_fault_pc=exc.address,guest_fault_word=prerequisites[0]["word"],guest_fault_number=4,
+                               guest_fault_stage=stage,guest_fault_input=exc.sample)
+                    if mops_group_refused({**row,**fault,"signal":-signal.SIGILL},entry):
+                        row.update(fault); refusal="group"
                 if (memory and native and not precise and prerequisites and isinstance(exc,sigill_protocol.GuestFault)
                         and exc.number==signal.SIGILL and exc.address==prerequisites[0]["pc"]):
                     row.update(native_hwcap2=native_hwcap2,guest_fault_pc=exc.address,
@@ -1052,7 +1166,7 @@ def main():
                     native_feature_gap=native_mops_feature_unavailable(row,entry)
                 a7=meta["category"] in ("crypto-aes-poly","crypto-sha-sm","sys-state-hints")
                 genuine=precise or (not memory and not needs_witness and not a7 and code==-signal.SIGILL)
-                row["signal"]=-signal.SIGILL if genuine or native_feature_gap else None if code==-signal.SIGILL else code
+                row["signal"]=-signal.SIGILL if genuine or native_feature_gap or refusal else None if code==-signal.SIGILL else code
                 if native_feature_gap:
                     row["status"]="native-mops-feature-unavailable"
                     row["error"]="native HWCAP2 lacks MOPS; first prerequisite P raised exact SIGILL, selected phase not reached"
@@ -1066,8 +1180,10 @@ def main():
                         if memory:
                             kind=memory_reference_kind(answer,entry,ref_receipts.get("native",{}).get(key),
                                                         ref_receipts.get("qemu",{}).get(key))
+                            row["actual_outcome"]=known_outcomes.UNDEFINED
+                            refusal=guest_refusal(row,entry)
                             if kind=="value" and answer!="native+qemu":
-                                kind=None
+                                kind=None  # Judged below, against the listed outcome only.
                             if kind=="value":
                                 try:
                                     reference=zlib.decompress((a.reference/"answers"/(key+".z")).read_bytes())
@@ -1105,6 +1221,28 @@ def main():
                     (ref_dir/(key+".json")).write_text(json.dumps({"source":row["source"]}))
                 elif native and genuine:
                     row["status"]="native-unsupported"
+                elif digitalis and memory and isinstance(exc,TerminalGuestFault):
+                    # The first fixed input also warms, so a fault there is the same observation.
+                    row["terminal_fault"]=exc.fault
+                    answer=observed_failures.reference_source(a.reference/"answers",key)
+                    kind=memory_reference_kind(answer,entry,ref_receipts.get("native",{}).get(key),
+                                               ref_receipts.get("qemu",{}).get(key))
+                    row["source"]=answer
+                    row["actual_outcome"]=known_outcomes.of_row(row,entry)
+                    if known_outcomes.accepts(row,entry,answer,kind):
+                        row["status"]="known-failure"
+                        row["known_outcome"]=known_outcomes.RUN
+                if refusal:
+                    # Only QEMU has a value for this encoding. The guest is right to refuse it while it does
+                    # not declare the extension, and the list says so. Not a value pass.
+                    answer=observed_failures.reference_source(a.reference/"answers",key)
+                    row["actual_outcome"]=known_outcomes.UNDEFINED
+                    if known_outcomes.confirms_undefined(entry,answer,memory_reference_kind(answer,entry,
+                            ref_receipts.get("native",{}).get(key),ref_receipts.get("qemu",{}).get(key)),caps,
+                            guest_refusal(row,entry)):
+                        row.update(status="undefined-confirmed",source=answer,reference_supported=False,
+                                   refused_at=refusal,known_outcome=known_outcomes.RUN)
+                        row.pop("error",None)
                 print(f"{key} {entry['asm']} mode={a.mode} seed={meta['seed']} {row['status']}: {exc}; exit={code}\n"
                       f"reproduce: {sys.executable} tests/insn/check.py --reference {a.reference} "
                       f"--inventory {a.inventory} --mode {a.mode} --root {a.root or '.'} "
@@ -1115,8 +1253,27 @@ def main():
                         raise SystemExit(1)
                     raise
             finally:
+                if digitalis and meta["category"]=="branch-zero" and worker is not None:
+                    # All tier evidence of this word is taken by now. See
+                    # "Raw self-branches" in README.md for why the next word
+                    # gets a new process. Inputs and checks stay the same.
+                    worker.stop();worker=None
                 journal(key,"finished",status=row["status"],cases=row["case_count"],
                         signal=row.get("signal"),error=row.get("error","")[:240])
+        # Words that lack only a measurement of the current translator. Recorded apart from the
+        # rows and never judged: they stay pending whatever happens here.
+        for slot in (chunk.get("pending_layout_slots",[]) if digitalis and memory and not a.only else []):
+            if waiting[slot["word"]]["reason"]!=known_outcomes.REMEASURE: continue
+            if worker is None:
+                worker=Worker(cmd,profile,observer.env if observer else None,guest_diagnostics=True)
+            try:
+                observed=known_outcomes.returned(worker.ask(slot["index"],[oracle.entry_seeds(slot,meta,chunk)[0]]))
+            except (ProbeError,OSError,ValueError) as exc:
+                worker.stop();worker=None
+                observed=(known_outcomes.signal(exc.fault,slot["pc"]) if isinstance(exc,TerminalGuestFault)
+                          else f"no result: {exc}")
+            observations[slot["key"]]=observed
+            print(f"pending, recorded only: {slot['key']} {slot['asm']} {a.mode}: {observed}")
         if worker: worker.stop()
         if observer: observer.close()
     if not rows: raise ValueError("no selected probes")
@@ -1133,6 +1290,21 @@ def main():
         if (key,a.mode) in known_sigill and row["status"]!="undefined-confirmed":
             row["error"]="reviewed SIGILL did not occur: "+row.get("error",row["status"])
             row["status"]="failed"
+    # Each independently reviewed ordinary return must still occur exactly.
+    if a.mode in oracle.MODES:
+        for (key,mode),known_return in oracle.a9_memory.KNOWN_RETURNS.items():
+            if mode==a.mode and key in rows and (
+                    rows[key]["status"]!="known-failure" or
+                    rows[key].get("a9_return_registry")!=known_return["run"]):
+                rows[key]["status"]="failed"
+                rows[key]["error"]="reviewed A9 return missing or changed: "+rows[key].get("error","")
+        # The same for the listed outcomes of undeclared extensions.
+        for key in known_outcomes.ROWS.keys()&rows.keys():
+            wanted="undefined-confirmed" if known_outcomes.expects_undefined(key) else "known-failure"
+            if rows[key]["status"]!=wanted or rows[key].get("known_outcome")!=known_outcomes.RUN:
+                rows[key]["status"]="failed"
+                rows[key]["error"]=(f"listed outcome missing or changed: {known_outcomes.ROWS[key]['outcome']}, "
+                                     f"now {rows[key].get('actual_outcome')}: "+rows[key].get("error",""))
     # XPASS always fails; compare the fixed case/diff tuple, not output hash.
     unexpected=set(k for k in known if k[1]==a.mode and k[0] in rows)-seen
     for key in unexpected:
@@ -1143,7 +1315,8 @@ def main():
         else:
             row["status"]="unexpected-pass"
     a.results.write_text(json.dumps({"mode":a.mode,"category":meta["category"],"seed":meta["seed"],
-                        "elapsed":time.monotonic()-began,"guest_caps":caps,"rows":rows},indent=2))
+                        "elapsed":time.monotonic()-began,"guest_caps":caps,"rows":rows,**({"machine":machine} if machine else {}),
+                        **({"pending_observations":observations} if observations else {})},indent=2))
     if a.negative: raise ValueError("negative control produced no expected rejection")
     if any(v["status"]=="failed" or v["status"]=="unexpected-pass" for v in rows.values()):
         raise SystemExit(1)

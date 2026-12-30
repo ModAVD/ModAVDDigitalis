@@ -48,6 +48,29 @@ void FlushGuestCodeCache();
 pthread_t ToHostPthread(pthread_t guest_thread);
 // The host has joined or detached guest_thread: its record may go once the thread has exited.
 void ReleaseGuestPthread(pthread_t guest_thread);
+
+// The guest thread for a call that native code makes, which nobody has told us about. That code may
+// be the child of a vfork(): it runs on the memory and the TLS of the thread that has made it. This
+// one goes on with both once the child has called _exit or execve, without having left the call. So
+// such a child gets a guest thread of its own, for as long as the call takes, and leaves nothing
+// behind that the parent could take for its own. All others get GetCurrentGuestThread().
+class ScopedNativeCallGuestThread {
+ public:
+  ScopedNativeCallGuestThread();
+  ~ScopedNativeCallGuestThread();
+  ScopedNativeCallGuestThread(const ScopedNativeCallGuestThread&) = delete;
+  ScopedNativeCallGuestThread& operator=(const ScopedNativeCallGuestThread&) = delete;
+
+  [[nodiscard]] GuestThread* get() const { return thread_; }
+
+ private:
+  GuestThread* thread_;
+  bool is_temporary_ = false;
+};
+
+// Call with the current guest thread when a native function returns that may have called fork(): if
+// this is the child now, it stays the same guest thread.
+void KeepGuestThreadAfterNativeCall(GuestThread* thread);
 // endregion
 
 }  // namespace berberis

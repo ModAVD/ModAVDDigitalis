@@ -51,7 +51,7 @@ void DoCustomTrampolineWithThunk_vkAllocateCommandBuffers(HostCode callee, Proce
   PFN_vkAllocateCommandBuffers callee_function = AsFuncPtr(callee);
   auto [device_guest, pAllocateInfo_guest, pCommandBuffers_guest] =
       GuestParamsValues<PFN_vkAllocateCommandBuffers>(state);
-  [[maybe_unused]] bool out_of_memory;
+  [[maybe_unused]] bool out_of_memory = false;
   VkDevice device_host = device_guest;
   GuestType<const struct VkCommandBufferAllocateInfo*>::HostHolder pAllocateInfo_holder;
   const struct VkCommandBufferAllocateInfo* pAllocateInfo_host =
@@ -80,7 +80,7 @@ void DoCustomTrampolineWithThunk_vkAllocateCommandBuffers(HostCode callee, Proce
 void DoCustomTrampolineWithThunk_vkBeginCommandBuffer(HostCode callee, ProcessState* state) {
   PFN_vkBeginCommandBuffer callee_function = AsFuncPtr(callee);
   auto [commandBuffer_guest, pBeginInfo_guest] = GuestParamsValues<PFN_vkBeginCommandBuffer>(state);
-  bool out_of_memory;
+  bool out_of_memory = false;
   VkCommandBuffer commandBuffer_host = commandBuffer_guest;
   bool convert_inheritance_info = false;
   if constexpr (kTrackCommandBufferInheritance) {
@@ -337,7 +337,7 @@ void RunGuest_vkCreateInstance(GuestAddr pc, GuestArgumentBuffer* buf) {
   auto [pCreateInfo_host, pAllocator_host, pInstance_host] =
       HostArgumentsValues<PFN_vkCreateInstance>(buf);
   {
-    [[maybe_unused]] bool out_of_memory;
+    [[maybe_unused]] bool out_of_memory = false;
     auto [pCreateInfo_guest, pAllocator_guest, pInstance_guest] =
         GuestArgumentsReferences<PFN_vkCreateInstance>(buf);
 

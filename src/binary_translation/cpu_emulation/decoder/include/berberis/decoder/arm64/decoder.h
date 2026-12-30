@@ -173,7 +173,7 @@ class Decoder {
   //   subps x0, x1, x2 = 0xbac20020  (sf=1, S=1, Rm=2,          opc=000000, Rn=1, Rd=0)
   enum class MteDataProcOpcode : uint8_t {
     kSubp = 0b000000,    // SUBP  Xd, Xn|SP, Xm|SP — 56-bit signed Rn - Rm
-    kIrg  = 0b000100,    // IRG   Xd|SP, Xn|SP{, Xm} — identity (no MTE)
+    kIrg  = 0b000100,    // IRG   Xd|SP, Xn|SP{, Xm} — tag 0 (no MTE)
     kGmi  = 0b000101,    // GMI   Xd, Xn|SP, Xm — pass-through Rm (no MTE)
     kSubps = 0b1000000,  // SUBPS Xd, Xn|SP, Xm|SP — SUBP + set NZCV
                          // (synthetic high bit; not on the wire)
@@ -217,6 +217,8 @@ class Decoder {
     kStgm,   // store tag multiple — NOP without MTE backing
     kStzgm,  // store tag multiple + zero block — tag NOP; block size is
              // GMID_EL1-defined (not emulated), so treated as a tag NOP
+    // Not FEAT_MTE, but it zeroes memory in the same way.
+    kDcZva,  // DC ZVA, Xt: zero the 64-byte block with the address in rt
   };
 
   struct MteLoadStoreArgs {
@@ -511,6 +513,7 @@ class Decoder {
     // unzeroed.  Symptom: VkCapsViewer bucket-array corruption.
     kCtrEl0 = SysRegEncoding(3, 3, 0, 0, 1),    // CTR_EL0
     kDczidEl0 = SysRegEncoding(3, 3, 0, 0, 7),  // DCZID_EL0
+    kTpidrroEl0 = SysRegEncoding(3, 3, 13, 0, 3),  // TPIDRRO_EL0 (read-only at EL0)
     // MIDR_EL1. Read by code that decides whether to use vectorised fast paths;
     // returning a real ARM CPU id (Cortex-A53 here) keeps Bionic and
     // third-party compression libs (Facebook superpack, etc.) on the
@@ -527,7 +530,6 @@ class Decoder {
     // backs the counters with the host monotonic clock and reports a matching
     // frequency.
     kCntfrqEl0 = SysRegEncoding(3, 3, 14, 0, 0),  // CNTFRQ_EL0 (counter frequency)
-    kCntpctEl0 = SysRegEncoding(3, 3, 14, 0, 1),  // CNTPCT_EL0 (physical count)
     kCntvctEl0 = SysRegEncoding(3, 3, 14, 0, 2),  // CNTVCT_EL0 (virtual count)
   };
 
@@ -2154,10 +2156,9 @@ class Decoder {
   }
 
   // ADDG/SUBG (add/subtract immediate, with tags).
-  // Encoding: sf=1 op S=0 100011 0 uimm6[21:16] xx uimm4[13:10] Rn Rd.
-  // Keep accepting bits 15:14 as in the existing ADDG/SUBG corpus.
+  // Encoding: sf=1 op S=0 100011 0 uimm6[21:16] 00 uimm4[13:10] Rn Rd.
   void DecodeAddSubImmTags() {
-    if (!GetBits<31, 1>() || GetBits<29, 1>()) {
+    if (!GetBits<31, 1>() || GetBits<29, 1>() || GetBits<14, 2>() != 0) {
       Undefined();
       return;
     }
@@ -2240,8 +2241,8 @@ class Decoder {
       return Undefined();
     }
 
-    // N must match sf.
-    if (sf != n) {
+    // N must match sf, and the 32-bit form has only 5 bits of immr and imms.
+    if (sf != n || (!sf && ((immr | imms) & 0x20))) {
       return Undefined();
     }
 
@@ -2269,8 +2270,13 @@ class Decoder {
         DecodeBranchImm();
         break;
       case 0b010:
-        // Conditional branch: B.cond.
-        DecodeBranchCond();
+        // Conditional branch: B.cond. The others are RETAASPPC and RETABSPPC (FEAT_PAuth_LR), which
+        // is not declared, and unallocated.
+        if (GetBits<24, 2>() != 0) {
+          Undefined();
+        } else {
+          DecodeBranchCond();
+        }
         break;
       case 0b001:
       case 0b101:
@@ -2287,7 +2293,7 @@ class Decoder {
       case 0b011:
       case 0b111:
         if (GetBits<25, 1>()) {
-          DecodeTestAndBranch();
+          Undefined();
         } else {
           DecodeCmpBranch();
         }
@@ -2457,6 +2463,12 @@ class Decoder {
 
     // NOP and other HINT instructions: SYS with CRn=0010, op0=00.
     if (op0 == 0b00 && l == 0) {
+      // Everything here has ones in Rt. MSR (immediate) uses op1 to select the field, and the
+      // hints and the barriers are op1=011 only.
+      if (rt != 31 || (crn != 0b0100 && op1 != 0b011)) {
+        Undefined();
+        return;
+      }
       if (crn == 0b0010) {
         // hint audit (HINT #N = CRm:op2[2:0]).
         // The HINT (CRn=0010) space encodes a 7-bit hint number formed
@@ -2491,6 +2503,9 @@ class Decoder {
         // every indirect-branch entry point starts with a BTI guard
         // and all four mnemonics also appear as explicit inline-asm
         // probes — process must not SIGILL.
+        // CHKFEAT X16 (HINT #40) must leave X16 alone too: a bit that stays
+        // set means that the feature is off, and guarded control stack code
+        // then skips GCSPOPM and GCSSS1, which are undefined here.
         insn_consumer_->Nop();
         return;
       }
@@ -2527,32 +2542,40 @@ class Decoder {
           insn_consumer_->DataMemoryBarrier(cpus_only);
         } else if ((is_dmb || is_dsb) && barrier_type == 0b10) {
           insn_consumer_->StoreStoreBarrier();
-        } else if (op1 == 0b011 && op2 == 0b010 && rt == 31) {
+        } else if (op2 == 0b010) {
           // CLREX clears the local monitor for every immediate (CRm).
           insn_consumer_->Clrex();
-        } else if (op1 == 0b011 && op2 == 0b110 && rt == 31) {
+        } else if (op2 == 0b110) {
           insn_consumer_->Isb();
+        } else if (is_dmb || is_dsb || (op2 == 0b111 && crm == 0)) {
+          insn_consumer_->Nop();  // The load-only barriers and SB.
         } else {
-          insn_consumer_->Nop();
+          // Not allocated, DSB with nXS (FEAT_XS) or TCOMMIT (FEAT_TME).
+          Undefined();
         }
         return;
       }
       if (crn == 0b0100) {
-        // MSR (immediate): write a PSTATE field. CRm:op2 select the field; Rt
+        // MSR (immediate): write a PSTATE field. op1:op2 select the field; Rt
         // is fixed 0b11111. Encodings (op1:op2), verified against the ARM ARM:
         //   CFINV=000:000, XAFLAG=000:001, AXFLAG=000:010, UAO=000:011,
         //   PAN=000:100, SPSel=000:101, ALLINT=001:000, SSBS=011:001,
         //   DIT=011:010, SVCRSM/SVCRZA(SME)=011:011, TCO=011:100,
         //   DAIFSet=011:110, DAIFClr=011:111.
-        // All of these PSTATE bits are EL0-irrelevant for binary translation:
-        // they govern MTE tag-check (TCO), data-independent timing (DIT),
-        // speculative-store-bypass (SSBS), privileged access control
-        // (PAN/UAO/SPSel/ALLINT) and interrupt masking (DAIF) — none affects the
-        // data computation we translate, and at EL0 user code cannot change the
-        // privileged ones anyway. So every MSR-immediate is a no-op here, exactly
-        // like the HINT space above. NOPing avoids a spurious SIGILL on MTE/
-        // DIT/SSBS-hardened guest code (e.g. Chromium's Scudo `msr TCO` toggles).
-        insn_consumer_->Nop();
+        // User code may write TCO (MTE tag checks), DIT (data-independent
+        // timing) and SSBS (speculative-store-bypass). None affects the data
+        // computation we translate, so they are no-ops. NOPing avoids a spurious
+        // SIGILL on MTE/DIT/SSBS-hardened guest code (e.g. Chromium's Scudo
+        // `msr TCO` toggles).
+        //
+        // The others are undefined at EL0 (UAO, PAN, SPSel, ALLINT, DAIF) or
+        // belong to extensions that are not declared: SVCR (SME) and CFINV,
+        // XAFLAG and AXFLAG (FEAT_FlagM), which would change NZCV.
+        if (op1 == 0b011 && (op2 == 0b001 || op2 == 0b010 || op2 == 0b100)) {
+          insn_consumer_->Nop();
+        } else {
+          Undefined();
+        }
         return;
       }
     }
@@ -2565,19 +2588,43 @@ class Decoder {
       // issues IC IVAU per cache line. A binary translator MUST invalidate its
       // translation cache for that address, otherwise it keeps running a stale
       // translation of the previous code. (On riscv64 the equivalent is the
-      // riscv_flush_icache syscall; ARM64 has no such syscall.) All other cache
-      // maintenance (DC, IC IALLU, TLB) is safe to NOP for a shared-memory
-      // in-process translator.
-      if (op1 == 0b011 && crn == 0b0111 && crm == 0b0101 && op2 == 0b001) {
-        insn_consumer_->IcIvau(rt);
-        return;
+      // riscv_flush_icache syscall; ARM64 has no such syscall.)
+      if (op1 == 0b011 && crn == 0b0111 && op2 == 0b001) {
+        switch (crm) {
+          case 0b0100:
+            // DC ZVA. DCZID_EL0.DZP prohibits it, and by the architecture it is then undefined.
+            // It zeroes a block all the same, on purpose: every Arm device permits it, so some
+            // programs never read DCZID_EL0. The size is the one they expect.
+            insn_consumer_->MteLoadStore({
+                .opcode = MteLoadStoreOpcode::kDcZva,
+                .rn = 0,
+                .rt = rt,
+                .imm = 0,
+                .op2 = 0b10,
+            });
+            return;
+          case 0b0101:
+            insn_consumer_->IcIvau(rt);
+            return;
+          case 0b1010:  // DC CVAC
+          case 0b1011:  // DC CVAU
+          case 0b1100:  // DC CVAP, which /proc/cpuinfo of the guest declares (dcpop)
+          case 0b1110:  // DC CIVAC
+            // Safe to NOP for a shared-memory in-process translator.
+            insn_consumer_->Nop();
+            return;
+          default:
+            break;
+        }
       }
-      insn_consumer_->Nop();
+      // The others are DC operations of extensions that are not declared (DC CVADP, DC GVA,
+      // GCSPUSHM, ...), or not for user space (AT, TLBI).
+      Undefined();
       return;
     }
-    // SYSL instructions (op0=01, l=1): also safe as NOP.
+    // SYSL (op0=01, l=1): only FEAT_GCS, which is not declared, has some for user space.
     if (op0 == 0b01 && l == 1) {
-      insn_consumer_->Nop();
+      Undefined();
       return;
     }
 
@@ -2616,15 +2663,24 @@ class Decoder {
     //   000000 = no PAC; 000010 = A-key PAC; 000011 = B-key PAC.
     // BRAAZ/BRABZ (opc=0000) and BLRAAZ/BLRABZ (opc=0001) already route
     // correctly through the existing BR/BLR cases since Rn carries the
-    // actual target and op4 is ignored.  RETAA/RETAB (opc=0010, op3!=0)
+    // actual target.  RETAA/RETAB (opc=0010, op3!=0)
     // need the implicit LR (X30) as the source — the encoding hardcodes
-    // Rn=11111 (XZR) which would otherwise be misrouted.  BRAA/BRAB
-    // (opc=1000) and BLRAA/BLRAB (opc=1001) currently bail to Undefined.
+    // Rn=11111 (XZR) which would otherwise be misrouted.
     // PAC modifier in op4/Rm is ignored: Digitalis never inserts PAC bits
     // into pointers, so Rn already holds the clean target — no masking
     // is needed.
     uint8_t op3 = GetBits<10, 6>();
     bool is_pac = (op3 == 0b000010 || op3 == 0b000011);
+    uint8_t op4 = GetBits<0, 5>();
+
+    // op2 is all ones. op4 is only a modifier in BRAA, BRAB, BLRAA and BLRAB. RETAASPPC and
+    // RETABSPPC (FEAT_PAuth_LR, not declared) have a register there.
+    const bool has_modifier = opc >= 0b1000;
+    if (GetBits<16, 5>() != 31 || (op3 != 0 && !is_pac) ||
+        (!has_modifier && op4 != (is_pac ? 31 : 0)) || (opc == 0b0010 && is_pac && rn != 31)) {
+      Undefined();
+      return;
+    }
 
     switch (opc) {
       case 0b0000: {
@@ -2717,6 +2773,11 @@ class Decoder {
     // Load/store exclusive/atomic: bit29=0, op_28_27=01, op_26=0
     // Includes: LDXR, STXR, LDAXR, STLXR, LDAR, STLR, CAS, CASP
     if (op_28_27 == 0b01 && op_26 == 0 && op_29 == 0) {
+      // bit24=1 is FEAT_LSUI (LDTXR, STTXR, CAST, CASPT, ...), which is not declared.
+      if (op_24) {
+        Undefined();
+        return;
+      }
       DecodeLoadStoreExclusive();
       return;
     }
@@ -2732,7 +2793,9 @@ class Decoder {
     //   bit[24]=0: multiple structures (LD1-4, ST1-4)
     //   bit[24]=1: single structure (LD1/ST1 to one lane, LD1R-LD4R replicate)
     if (op_29 == 0 && op_28_27 == 0b01 && op_26 == 1) {
-      if (!op_24) {
+      if (GetBits<31, 1>()) {
+        Undefined();
+      } else if (!op_24) {
         DecodeAdvSimdMultiStruct();
       } else {
         DecodeAdvSimdSingleStruct();
@@ -2758,6 +2821,12 @@ class Decoder {
       //   `ldr d0, =literal` = 0x5C000000 | (imm19<<5) | rt   (opc=01)
       //   `ldr q0, =literal` = 0x9C000000 | (imm19<<5) | rt   (opc=10)
       if (op_29 == 0) {
+        // bit24=1 has the SIMD LDAPUR/STLUR (FEAT_LRCPC3) and CPY*/SETG* (FEAT_MOPS), which are not
+        // declared.
+        if (op_24) {
+          Undefined();
+          return;
+        }
         DecodeSimdLoadLiteral();
         return;
       }
@@ -2829,11 +2898,22 @@ class Decoder {
           DecodeLoadStoreMemTag();
           return;
         }
+        // The rest of bit[29]=0 belongs to extensions that are not declared: FEAT_MOPS (CPYF*,
+        // SET*), FEAT_LSE128 (SWPP, LDCLRP, LDSETP), FEAT_LSUI (LDTADD, SWPT, ...), FEAT_LRCPC3
+        // (STILP, LDIAPP, ...), FEAT_THE (RCW*) and FEAT_GCS (GCSSTR).
+        if (op_29 == 0) {
+          Undefined();
+          return;
+        }
         // bit[24]=1: Load/store register (unsigned immediate).
         DecodeLoadStoreUnsignedImm();
         return;
       }
       // bit[24]=0: Sub-dispatch on bits[11:10].
+      if ((op4 & 1) && GetBits<21, 1>()) {
+        DecodeLoadAuthenticated();
+        return;
+      }
       if (op4 == 0b01) {
         // Post-index.
         DecodeLoadStoreImmPostPreIndex(false);
@@ -2864,6 +2944,8 @@ class Decoder {
         // imm9 as rm/option/S — either Undefined or a wrong-address load.
         if (GetBits<21, 1>()) {
           DecodeLoadStoreRegOffset();
+        } else if (IsPrfmEncoding(GetBits<30, 2>(), GetBits<22, 2>())) {
+          Undefined();  // There is no unprivileged prefetch.
         } else {
           DecodeLoadStoreUnscaled();
         }
@@ -2900,6 +2982,8 @@ class Decoder {
     } else if (opc == 0b11 && op2 != 0b00) {
       mte_op = MteLoadStoreOpcode::kStz2g;
     // tag-block (granule-multiple) forms: op2=00, imm9=0.
+    } else if (op2 == 0b00 && imm9 != 0) {
+      return Undefined();
     } else if (opc == 0b11 && op2 == 0b00) {
       mte_op = MteLoadStoreOpcode::kLdgm;
     } else if (opc == 0b10 && op2 == 0b00) {
@@ -2978,11 +3062,11 @@ class Decoder {
   //   size=00/01/10, opc=00 -> STR          (flags row 00)
   //   size=00/01/10, opc=01 -> LDR          (flags row 01)
   //   size=00/01/10, opc=10 -> LDRS ->64    (flags row 10)
-  //   size=00/01/10, opc=11 -> LDRS ->32    (flags row 11)
+  //   size=00/01,    opc=11 -> LDRS ->32    (flags row 11)
   //   size=11,       opc=00 -> STR (64-bit) (flags row 00)
   //   size=11,       opc=01 -> LDR (64-bit) (flags row 01)
   //   size=11,       opc=10 -> PRFM         (NOP, via IsPrfmEncoding)
-  //   size=11,       opc=11 -> LDRS ->32    (flags row 11)
+  //   size=10/11,    opc=11 -> unallocated  (IsUnallocatedLoadStore)
   struct LoadStoreOpcFlags {
     bool is_store;
     bool is_signed;         // For loads: sign-extend the value.
@@ -3007,17 +3091,22 @@ class Decoder {
   // emulate; without this guard it would decode as an LDRS into Rt (where Rt
   // is the prefetch-type code, typically 0), silently clobbering the
   // destination register — observed clobbering X0 in libsuperpack-jni.so's
-  // Brotli/SP2 decompressor on Facebook startup. NOP it. (Pre/post-index has
-  // no prefetch form, so DecodeLoadStoreImmPostPreIndex does not check this.)
+  // Brotli/SP2 decompressor on Facebook startup. NOP it. (Pre/post-index and
+  // the unprivileged forms have no prefetch: the encoding is undefined there.)
   static bool IsPrfmEncoding(uint8_t size, uint8_t opc) {
     return size == 0b11 && opc == 0b10;
+  }
+
+  // Signed loads to a W register must widen the source.
+  static bool IsUnallocatedLoadStore(uint8_t size, uint8_t opc) {
+    return size >= 0b10 && opc == 0b11;
   }
 
   void DecodeLoadStoreRcpc() {
     uint8_t size = GetBits<30, 2>();
     uint8_t opc = GetBits<22, 2>();
-    // Signed loads must widen the source. There is no prefetch form.
-    if ((opc == 0b10 && size == 0b11) || (opc == 0b11 && size >= 0b10)) {
+    // There is no prefetch form.
+    if (IsPrfmEncoding(size, opc) || IsUnallocatedLoadStore(size, opc)) {
       Undefined();
       return;
     }
@@ -3050,6 +3139,10 @@ class Decoder {
       insn_consumer_->Nop();
       return;
     }
+    if (IsUnallocatedLoadStore(size, opc)) {
+      Undefined();
+      return;
+    }
 
     LoadStoreOpcFlags flags = DecodeLoadStoreOpcFlags(opc);
 
@@ -3077,6 +3170,10 @@ class Decoder {
 
     int32_t offset = SignExtend<9>(imm9);
 
+    if (IsPrfmEncoding(size, opc) || IsUnallocatedLoadStore(size, opc)) {
+      Undefined();
+      return;
+    }
     LoadStoreOpcFlags flags = DecodeLoadStoreOpcFlags(opc);
 
     // For pre/post index, we encode using LoadStoreImm and the interpreter handles the writeback.
@@ -3098,6 +3195,31 @@ class Decoder {
     }
   }
 
+  // LDRAA/LDRAB (FEAT_PAuth): 11 111 0 00 M S 1 imm9 W 1 Rn Rt. The offset S:imm9 counts
+  // doublewords, and W=1 writes the address back. Pointers never get a signature here, so there is
+  // nothing to authenticate, whichever key M selects.
+  void DecodeLoadAuthenticated() {
+    if (GetBits<30, 2>() != 0b11) {
+      Undefined();
+      return;
+    }
+    const uint32_t imm10 = (uint32_t{GetBits<22, 1>()} << 9) | GetBits<12, 9>();
+    const LoadStoreImmArgs args = {
+        .rt = GetBits<0, 5>(),
+        .rn = GetBits<5, 5>(),
+        .offset = SignExtend<10>(imm10) * 8,
+        .size = LoadStoreSize::k64bit,
+        .is_store = false,
+        .is_signed = false,
+        .is_64bit_target = false,
+    };
+    if (GetBits<11, 1>()) {
+      insn_consumer_->LoadStoreImmPreIndex(args);
+    } else {
+      insn_consumer_->LoadStoreImm(args);
+    }
+  }
+
   void DecodeLoadStoreUnscaled() {
     uint8_t size = GetBits<30, 2>();
     uint8_t opc = GetBits<22, 2>();
@@ -3107,6 +3229,10 @@ class Decoder {
 
     if (IsPrfmEncoding(size, opc)) {
       insn_consumer_->Nop();
+      return;
+    }
+    if (IsUnallocatedLoadStore(size, opc)) {
+      Undefined();
       return;
     }
 
@@ -3135,11 +3261,6 @@ class Decoder {
     uint8_t rn = GetBits<5, 5>();
     uint8_t rt = GetBits<0, 5>();
 
-    if (IsPrfmEncoding(size, opc)) {
-      insn_consumer_->Nop();
-      return;
-    }
-
     LoadStoreOpcFlags flags = DecodeLoadStoreOpcFlags(opc);
 
     uint8_t shift_amount = s_bit ? size : 0;
@@ -3155,6 +3276,13 @@ class Decoder {
         break;
       default:
         return Undefined();
+    }
+    if (IsPrfmEncoding(size, opc)) {
+      insn_consumer_->Nop();
+      return;
+    }
+    if (IsUnallocatedLoadStore(size, opc)) {
+      return Undefined();
     }
 
     const LoadStoreRegArgs args = {
@@ -3172,9 +3300,8 @@ class Decoder {
   }
 
   void DecodeLoadStorePair() {
-    // opc = bits[31:30]: 00=32-bit, 01=LDPSW (load-only, 32-bit element sign-
-    // extended to 64-bit), 10=64-bit. bit31 alone selects the access width; the
-    // low opc bit (bit30) marks the signed-word load. Missing bit30 silently
+    // opc = bits[31:30]: 00=32-bit, 01=LDPSW (32-bit element sign-extended to
+    // 64-bit) or STGP, 10=64-bit. Missing bit30 silently
     // zero-extends LDPSW — observed as hello-qt's libQt6Gui rasteriser walking a
     // negative path coordinate (e.g. -96) as +4294967200, blowing a DDA endpoint
     // up to ~2^26 so the fill loop never converges (blank render).
@@ -3182,6 +3309,12 @@ class Decoder {
     bool opc_low = GetBits<30, 1>();
     uint8_t type = GetBits<23, 2>(); // 01=post-index, 10=signed-offset, 11=pre-index
     bool is_load = GetBits<22, 1>();
+    // opc=11 is FEAT_LSUI (LDTP, STTP, LDTNP, STTNP), which is not declared. The non-temporal form
+    // (type=00) has no opc=01.
+    if (opc_low && (is_64bit || type == 0b00)) {
+      Undefined();
+      return;
+    }
     uint32_t imm7 = GetBits<15, 7>();
     uint8_t rt2 = GetBits<10, 5>();
     uint8_t rn = GetBits<5, 5>();
@@ -3189,11 +3322,17 @@ class Decoder {
 
     LoadStoreSize size = is_64bit ? LoadStoreSize::k64bit : LoadStoreSize::k32bit;
     uint8_t scale = is_64bit ? 3 : 2;
+    bool is_signed = is_load && !is_64bit && opc_low;  // LDPSW
+    // opc=01 stores with STGP (FEAT_MTE): two X registers, and the offset counts 16-byte granules.
+    // Without tagged memory there is no tag to store.
+    if (opc_low && !is_load) {
+      size = LoadStoreSize::k64bit;
+      scale = 4;
+    }
     int32_t offset = SignExtend<7>(imm7) << scale;
 
     bool is_preindex = (type == 0b11);
     bool is_postindex = (type == 0b01);
-    bool is_signed = is_load && !is_64bit && opc_low;  // LDPSW
 
     const LoadStorePairArgs args = {
         .rt1 = rt1,
@@ -3527,8 +3666,7 @@ class Decoder {
     // pinning bit15=1, bit14=1, bit10=1 carves the FCMA subspace cleanly.
     // Other three-same-extra opcodes (SDOT, UDOT, SQRDMLAH, SQRDMLSH,
     // USDOT, BF*) all have bit14=0 in their opcode field, so the
-    // bit14=1 guard excludes them. This legacy dispatch also accepts U=0.
-    // Preserve that bit so the FP16 arithmetic path only handles U=1.
+    // bit14=1 guard excludes them.
     if (!bit31 && GetBits<24, 5>() == 0b01110 && !GetBits<21, 1>() &&
         GetBits<15, 1>() && GetBits<14, 1>() && GetBits<10, 1>()) {
       DecodeAdvSimdFcma();
@@ -4126,6 +4264,11 @@ class Decoder {
     uint8_t rn = GetBits<5, 5>();
     uint8_t rt = GetBits<0, 5>();
 
+    if (GetBits<21, 1>() || (!postindex && rm != 0)) {
+      Undefined();
+      return;
+    }
+
     uint8_t num_regs;
     bool is_interleaved;
     switch (opcode) {
@@ -4140,6 +4283,10 @@ class Decoder {
       case 0b0100: num_regs = 3; is_interleaved = true; break;
       case 0b0000: num_regs = 4; is_interleaved = true; break;
       default: Undefined(); return;
+    }
+    if (is_interleaved && size == 0b11 && !q) {  // LD2-4 and ST2-4 have no .1D form.
+      Undefined();
+      return;
     }
 
     insn_consumer_->AdvSimdMultiStruct(rt, rn, num_regs, size, q, !is_load, postindex, rm,
@@ -4165,6 +4312,12 @@ class Decoder {
     uint8_t size = GetBits<10, 2>();
     uint8_t rn = GetBits<5, 5>();
     uint8_t rt = GetBits<0, 5>();
+
+    // Rm=00001 without post-index is LDAP1/STL1 (FEAT_LRCPC3), which is not declared.
+    if (!postindex && rm != 0) {
+      Undefined();
+      return;
+    }
 
     // Replicate loads: opcode=110 or 111 with L=1
     if (opcode >= 0b110 && is_load) {
@@ -4407,6 +4560,12 @@ class Decoder {
     uint8_t imms = GetBits<10, 6>();
     uint8_t rn = GetBits<5, 5>();
     uint8_t rd = GetBits<0, 5>();
+    // opc=11 is AUTIASPPC/AUTIBSPPC (FEAT_PAuth_LR), which is not declared.
+    if (GetBits<29, 2>() != 0 || GetBits<22, 1>() != sf || GetBits<21, 1>() ||
+        (!sf && imms >= 32)) {
+      Undefined();
+      return;
+    }
     // EXTR Xd, Xn, Xm, #lsb: result = (Xn:Xm) >> lsb
     // For 32-bit: result = (Wn:Wm) >> lsb (lsb < 32)
     // When Rn == Rm, this is ROR.
@@ -4447,6 +4606,10 @@ class Decoder {
     uint8_t opcode2 = GetBits<10, 6>();
     uint8_t rn = GetBits<5, 5>();
     uint8_t rd = GetBits<0, 5>();
+    if (GetBits<29, 1>()) {
+      Undefined();
+      return;
+    }
     // Dispatch based on opcode2
     // 000000 = RBIT, 000001 = REV16, 000010 = REV32(32-bit)/REV(64-bit),
     // 000011 = REV(64-bit only), 000100 = CLZ, 000101 = CLS
@@ -4467,7 +4630,7 @@ class Decoder {
         Undefined();
         return;
       }
-      if (opcode2 > 0b010001) {
+      if (opcode2 > 0b010001 || (opcode2 >= 0b001000 && rn != 31)) {
         // Reserved encoding within the PAuth family.
         Undefined();
         return;
@@ -4490,6 +4653,10 @@ class Decoder {
       Undefined();
       return;
     }
+    if (!sf && opcode2 == 0b000011) {
+      Undefined();
+      return;
+    }
     insn_consumer_->DataProc1Src(rd, rn, opcode2, sf);
   }
 
@@ -4501,6 +4668,12 @@ class Decoder {
     uint8_t cond = GetBits<12, 4>();
     uint8_t rn = GetBits<5, 5>();
     uint8_t nzcv = GetBits<0, 4>();
+
+    // S must be 1, o2 and o3 must be 0.
+    if (!GetBits<29, 1>() || GetBits<10, 1>() || GetBits<4, 1>()) {
+      Undefined();
+      return;
+    }
 
     const ConditionalCompareArgs args = {
         .rn = rn,
@@ -4632,6 +4805,8 @@ class Decoder {
   // size == 01 (FP16): both Q=0 (.4h, 2 pairs) and Q=1 (.8h, 4 pairs) are
   // accepted for U=1 and use the half-precision arithmetic helpers.
   void DecodeAdvSimdFcma() {
+    // U=0 has FCVTN, FDOT, FMLAL*, FMLALL* and FMMLA of FEAT_FP8, which is not declared.
+    if (!GetBits<29, 1>()) { Undefined(); return; }
     bool q = GetBits<30, 1>();
     uint8_t size = GetBits<22, 2>();
     uint8_t rm = GetBits<16, 5>();
@@ -7253,6 +7428,14 @@ class Decoder {
     uint8_t rn = GetBits<5, 5>();
     uint8_t rt = GetBits<0, 5>();
 
+    // The compare-and-swap forms have ones in Rt2, and CASP takes even register pairs.
+    if (o1 && (o2 || size < 0b10)) {
+      if (GetBits<10, 5>() != 0b11111 || (!o2 && ((rs | rt) & 1))) {
+        Undefined();
+        return;
+      }
+    }
+
     // o2 distinguishes exclusive (o2=0) from ordered/CAS (o2=1):
     //   o2=0, o1=0: STXR/LDXR/STLXR/LDAXR (exclusive)
     //   o2=0, o1=1: CASP (exclusive pair CAS)
@@ -7314,12 +7497,6 @@ class Decoder {
             args.release = (o0 != 0);  // STLXP
           }
         } else {
-          // CASP: bits[14:10] must be 11111.
-          uint8_t rt2 = GetBits<10, 5>();
-          if (rt2 != 0b11111) {
-            Undefined();
-            return;
-          }
           args.op = AtomicOp::kCasp;
           args.acquire = (L != 0);   // CASPA/CASPAL
           args.release = (o0 != 0);  // CASPL/CASPAL
@@ -7391,8 +7568,7 @@ class Decoder {
       //   ldapr w0,[x1]  = 0xB8BFC020
       //   ldaprb w0,[x1] = 0x38BFC020
       //   ldaprh w0,[x1] = 0x78BFC020
-      // The architectural distinguishers are Rs=11111 and A=1, R=0; we
-      // gate on Rs=11111 here (A/R live in args.acquire/release set above).
+      // The architectural distinguishers are Rs=11111 and A=1, R=0.
       // RCpc is *weaker* than ARM release-consistency; x86-TSO is *stronger*
       // than both, so routing to kLdar (which the interpreter and JIT
       // already implement as a plain x86 load) is correctness-preserving.
@@ -7401,16 +7577,11 @@ class Decoder {
       // the bug surfaced when hello-lrcpc issued the explicit instruction
       // via inline asm and SIGILL'd on the first probe.
       case 0b1100: {
-        if (rs != 0b11111) {
+        if (rs != 0b11111 || !A || R) {
           Undefined();
           return;
         }
         args.op = AtomicOp::kLdar;
-        // args.acquire/release are already (A,R)=(1,0) from above — match
-        // them to LDAR's canonical (acquire=true, release=false) so the
-        // interpreter/JIT see the same shape as a real LDAR.
-        args.acquire = true;
-        args.release = false;
         break;
       }
       default: Undefined(); return;
@@ -7461,6 +7632,11 @@ class Decoder {
             return;
           }
           insn_consumer_->Rmif(GetBits<5, 5>(), GetBits<15, 6>(), GetBits<0, 4>());
+          return;
+        }
+        // SETF8 and SETF16 (FEAT_FlagM), ADDPT and SUBPT (FEAT_CPA) are not declared.
+        if (GetBits<10, 6>() != 0) {
+          Undefined();
           return;
         }
         insn_consumer_->AddSubWithCarry(GetBits<0, 5>(), GetBits<5, 5>(), GetBits<16, 5>(),
@@ -7571,8 +7747,8 @@ class Decoder {
     uint8_t rn = GetBits<5, 5>();
     uint8_t rd = GetBits<0, 5>();
 
-    // imm3 must be <= 4.
-    if (imm3 > 4) {
+    // opt (bits 23:22) must be 0 and imm3 must be <= 4.
+    if (GetBits<22, 2>() != 0 || imm3 > 4) {
       return Undefined();
     }
 
@@ -7660,6 +7836,12 @@ class Decoder {
       return Undefined();
     }
 
+    // PACGA is 64-bit only. Of CRC32B/H/W/X and CRC32CB/CH/CW/CX, only the X forms are 64-bit.
+    if ((opcode == 0b001100 && !sf) ||
+        ((opcode & 0b111000) == 0b010000 && ((opcode & 0b11) == 0b11) != sf)) {
+      return Undefined();
+    }
+
     const DataProc2SrcArgs args = {
         .opcode = DataProc2SrcOpcode{opcode},
         .dst = rd,
@@ -7679,48 +7861,26 @@ class Decoder {
     uint8_t rn = GetBits<5, 5>();
     uint8_t rd = GetBits<0, 5>();
 
-    // Encode opcode from op31[1:0] and o0.
-    // ARM64 DataProc3Src: op31[2] is the unsigned flag (U), op31[1:0]+o0 select the operation.
-    // Map: MADD=000, MSUB=001, SMADDL=010, SMSUBL=011, SMULH=100,
-    //       UMADDL=101, UMSUBL=110, UMULH=111
-    // For unsigned variants (op31[2]=1), add 5 to the signed equivalent.
-    uint8_t op_low = (op31 & 3);  // bits[1:0] of op31
-    bool is_unsigned = (op31 & 4) != 0;  // bit[2] of op31
-    uint8_t opcode;
-    if (!is_unsigned) {
-      opcode = static_cast<uint8_t>((op_low << 1) | o0);
-    } else {
-      // Unsigned: UMADDL(5), UMSUBL(6), UMULH(7)
-      opcode = static_cast<uint8_t>(5 + (op_low << 1) + o0 - 2);
-      // Actually: op31=101,o0=0 -> UMADDL=5; op31=101,o0=1 -> UMSUBL=6
-      //           op31=110,o0=0 -> UMULH=7
-      // Simpler: UMADDL = op_low=01,o0=0 -> (1<<1)|0 + 4 = 6? No...
-      // Let me just map directly:
-      opcode = static_cast<uint8_t>(((op31 & 3) << 1) | o0);
-      if (is_unsigned) opcode += 4; // shift unsigned by 4 (SMADDL=2 -> UMADDL=6?)
-      // Hmm this doesn't match the enum either.
+    // op54 (bits 30:29) is 0, and only MADD and MSUB have a 32-bit form. MADDPT and MSUBPT
+    // (op31=011, FEAT_CPA) are not declared, and the others are unallocated.
+    if (GetBits<29, 2>() != 0 || (!sf && op31 != 0)) {
+      return Undefined();
     }
-    // Actually the simplest fix: just use the original formula but cap at 7
-    opcode = static_cast<uint8_t>((op31 << 1) | o0);
-    // Map the ARM64 encoding to our enum:
-    // op31=000,o0=0 -> 0 (kMadd) ✓
-    // op31=000,o0=1 -> 1 (kMsub) ✓
-    // op31=001,o0=0 -> 2 (kSmaddl) ✓
-    // op31=001,o0=1 -> 3 (kSmsubl) ✓
-    // op31=010,o0=0 -> 4 (kSmulh) ✓
-    // op31=101,o0=0 -> 10 ← PROBLEM! Should be kUmaddl=5
-    // op31=101,o0=1 -> 11 ← Should be kUmsubl=6
-    // op31=110,o0=0 -> 12 ← Should be kUmulh=7
-    // Fix: if op31 >= 4, remap
-    if (op31 >= 4) {
-      opcode = static_cast<uint8_t>(5 + ((op31 & 3) << 1) + o0 - 2);
-      // op31=101: 5 + (1<<1) + 0 - 2 = 5 (kUmaddl) ✓
-      // op31=101: 5 + (1<<1) + 1 - 2 = 6 (kUmsubl) ✓
-      // op31=110: 5 + (2<<1) + 0 - 2 = 7 (kUmulh) ✓
+    DataProc3SrcOpcode opcode;
+    switch ((op31 << 1) | o0) {
+      case 0b0000: opcode = DataProc3SrcOpcode::kMadd; break;
+      case 0b0001: opcode = DataProc3SrcOpcode::kMsub; break;
+      case 0b0010: opcode = DataProc3SrcOpcode::kSmaddl; break;
+      case 0b0011: opcode = DataProc3SrcOpcode::kSmsubl; break;
+      case 0b0100: opcode = DataProc3SrcOpcode::kSmulh; break;
+      case 0b1010: opcode = DataProc3SrcOpcode::kUmaddl; break;
+      case 0b1011: opcode = DataProc3SrcOpcode::kUmsubl; break;
+      case 0b1100: opcode = DataProc3SrcOpcode::kUmulh; break;
+      default: return Undefined();
     }
 
     const DataProc3SrcArgs args = {
-        .opcode = DataProc3SrcOpcode{opcode},
+        .opcode = opcode,
         .dst = rd,
         .src1 = rn,
         .src2 = rm,
