@@ -24,8 +24,16 @@
 #include <linux/sched.h>
 
 #include "berberis/base/config.h"
+// region digitalis
+#include "berberis/base/copy_user.h"
+// endregion
 #include "berberis/base/tracing.h"
 #include "berberis/guest_os_primitives/guest_signal.h"
+// region digitalis
+#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
+#include "berberis/guest_os_primitives/guest_signal_arch.h"
+#endif
+// endregion
 #include "berberis/guest_os_primitives/guest_thread.h"
 #include "berberis/guest_os_primitives/guest_thread_manager.h"
 // region digitalis
@@ -88,21 +96,61 @@ long RunGuestSyscall___NR_rt_sigaction(long sig_num_arg,
   }
 
   int error;
+  // region digitalis
+#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
+  // Like the kernel, copy before and after: a bad pointer is EFAULT, and if it is the one for the
+  // old action, the new action stays.
+  Guest_sigaction new_action{}, old_action{};
+  if (act != nullptr && !CopyFromUser(&new_action, act, sizeof(new_action))) {
+    return -1;
+  }
+  if (!SetGuestSignalHandler(sig_num,
+                             act != nullptr ? &new_action : nullptr,
+                             old_act != nullptr ? &old_action : nullptr,
+                             &error)) {
+    errno = error;
+    return -1;
+  }
+  if (old_act != nullptr && !CopyToUser(old_act, &old_action, sizeof(old_action))) {
+    return -1;
+  }
+  return 0;
+#else
+  // endregion
   if (SetGuestSignalHandler(sig_num, act, old_act, &error)) {
     return 0;
   }
   errno = error;
   return -1;
+  // region digitalis
+#endif
+  // endregion
 }
 
 long RunGuestSyscall___NR_sigaltstack(long stack, long old_stack) {
   int error;
-  if (GetCurrentGuestThread()->SigAltStack(
-          std::bit_cast<const stack_t*>(stack), std::bit_cast<stack_t*>(old_stack), &error)) {
-    return 0;
+  // region digitalis
+  // if (GetCurrentGuestThread()->SigAltStack(
+  //         std::bit_cast<const stack_t*>(stack), std::bit_cast<stack_t*>(old_stack), &error)) {
+  //   return 0;
+  // }
+  // errno = error;
+  // return -1;
+  // See rt_sigaction.
+  stack_t new_ss{}, old_ss{};
+  if (stack != 0 && !CopyFromUser(&new_ss, std::bit_cast<const void*>(stack), sizeof(new_ss))) {
+    return -1;
   }
-  errno = error;
-  return -1;
+  if (!GetCurrentGuestThread()->SigAltStack(
+          stack != 0 ? &new_ss : nullptr, old_stack != 0 ? &old_ss : nullptr, &error)) {
+    errno = error;
+    return -1;
+  }
+  if (old_stack != 0 && !CopyToUser(std::bit_cast<void*>(old_stack), &old_ss, sizeof(old_ss))) {
+    return -1;
+  }
+  return 0;
+  // endregion
 }
 
 long RunGuestSyscall___NR_timer_create(long arg_1, long arg_2, long arg_3) {
