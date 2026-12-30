@@ -7108,6 +7108,24 @@ TEST_F(Arm64LiteTranslateRegionTest, CselCcFalse_LargeVsSmall) {
   EXPECT_EQ(state_.cpu.x[3], 200ULL);  // CC should be false → X3 = X5 = 200
 }
 
+TEST_F(Arm64LiteTranslateRegionTest, CselWithInterveningFusedMultiplyAdd) {
+  // None of these writes NZCV, so CSEL must still see the result of CMP.
+  // FMADD, FMSUB, FNMADD, FNMSUB D3, D0, D1, D2, then the same with S.
+  for (uint32_t fused : {0x1f410803u, 0x1f418803u, 0x1f610803u, 0x1f618803u,
+                         0x1f010803u, 0x1f018803u, 0x1f210803u, 0x1f218803u}) {
+    for (uint64_t x1 : {5, 6}) {
+      const uint32_t code[] = {CmpRegX(0, 1), fused, CselX(3, 4, 5, kCondEQ)};
+      state_.cpu = {};
+      state_.cpu.x[0] = 5;
+      state_.cpu.x[1] = x1;
+      state_.cpu.x[4] = 100;
+      state_.cpu.x[5] = 200;
+      EXPECT_TRUE(Run(code, ToGuestAddr(code) + sizeof(code)));
+      EXPECT_EQ(state_.cpu.x[3], x1 == 5 ? 100u : 200u) << std::hex << fused;
+    }
+  }
+}
+
 TEST_F(Arm64LiteTranslateRegionTest, CselCcWithInterveningAdd) {
   // Exact pattern from orderfile crash: CMP + non-flag ADD + CSEL CC.
   // X0 = 5, X1 = UINT64_MAX
