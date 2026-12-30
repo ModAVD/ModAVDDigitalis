@@ -305,7 +305,8 @@ vkGetCommandPoolMemoryConsumption and vkCmdRefreshObjectsKHR are
 Vulkan SC, so they are in ../not-tested.tsv as well. The two direct
 glGetVkProcAddrNV rows select DoBadTrampoline, which the product replaces
 by a stub; ../derived.tsv names its unit test. The AMD callback has a
-fixture with its own public signature and is a candidate.
+fixture with its own public signature, was equal in run 52676873004 and is
+registered.
 
 The 598 new ordinary candidates (215 flat, 323 nested, 17 separately
 typed callbacks and 43 specialized calls, 2,726 planned vectors) were

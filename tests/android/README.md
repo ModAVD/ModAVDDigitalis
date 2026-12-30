@@ -652,13 +652,14 @@ All of the guest cases and all 151 forwarding and JNI entries are in
 `checked.txt`: they had their expected values in run
 [52621461148](https://github.com/ModAVD/ModAVDDigitalis/actions/runs/52621461148),
 three camera registrations only in [52638379785](https://github.com/ModAVD/ModAVDDigitalis/actions/runs/52638379785),
-after the product was corrected.
+after the product was corrected, and five later guest cases in
+[52676873004](https://github.com/ModAVD/ModAVDDigitalis/actions/runs/52676873004).
 The summary computes them again from the raw output of every run, and a missing
 or different one fails it.
 
 A guest case is an item under the name of its case, `d12:app:*`,
 `d12:program:*` or `d12:ndk:*` (`d12_receipts.py`); only the EGL frame has an
-older name, `gfx:gles-readback`. That makes 53 more device scenarios. 24 libc
+older name, `gfx:gles-readback`. That makes 57 more device scenarios. 25 libc
 functions that had no case of their own stand on the `d12:ndk:D12.*` cases, see
 `derived.tsv` for what each of them establishes. The changed-input controls are
 no items. They must fail in their own way, or the shard fails.
@@ -674,8 +675,7 @@ no items. They must fail in their own way, or the shard fails.
   symbol and are not run. `__get_thread_stack_top` has none either, but the
   exported `android_unsafe_frame_pointer_chase` calls it: `D12.FrameWalk` lets it
   walk through three functions on the main thread and on another one, and compares
-  the return addresses. This case is a candidate. Once it has been measured, the
-  forward gets its row in `derived.tsv`.
+  the return addresses. The forward stands on this case, see `derived.tsv`.
 * Forwarding mocks: the remaining callbacks, the camera callback structures,
   OpenSL ES and OpenMAX AL. The C9 JNI group has the 33 functions that take a
   `JNIEnv` or an `ARect`.
@@ -692,18 +692,19 @@ In the first run the two extended registrations left both fields unset, and the
 shared callback did not reach the host. The corrected product passed all three.
 
 `d12-known-wrong.json` holds the known errors of these cases, in the form of the
-C10 file `mock/c10-known-wrong.json`. It starts empty. Add an entry only from a
-CI run: the key, the receipt that the failed job prints, the reason and the link
-to the run. A case that then fails in another way, does not fail any more or
-does not finish is an error. A known error stays in `not-yet-tested.txt`.
-Negative controls cannot have an entry. `d12_known.py` lists the receipts.
+C10 file `mock/c10-known-wrong.json`. There is one now, `jniThrowExceptionFmt`.
+Add an entry only from a CI run: the key, the receipt that the failed job prints,
+the reason and the link to the run. A case that then fails in another way, does
+not fail any more or does not finish is an error. A known error stays in
+`not-yet-tested.txt`. Negative controls cannot have an entry. `d12_known.py` lists
+the receipts.
 
 中文：D12 的用例都放在原有作业里，值不对就会让所在作业失败。客体用例和转发、JNI 的 151 条
 全部登记为已测，每次运行都从原始输出重算，缺一条或不一致就失败。
 客体用例用自己的名字（`d12:app:*`、`d12:program:*`、`d12:ndk:*`）作条目，读回像素沿用
-`gfx:gles-readback`，场景因此多 53 条（`D12.FrameWalk` 是后加的候选，量过后再登记，`__get_thread_stack_top` 靠它推出）；另有 24 个 libc 函数由 `d12:ndk:D12.*` 用例推出，见 `derived.tsv`。相机的两条扩展注册
+`gfx:gles-readback`，场景因此多 57 条（其中 5 条后加的客体用例在运行 52676873004 量过后登记）；另有 25 个 libc 函数由 `d12:ndk:D12.*` 用例推出，见 `derived.tsv`，`__get_thread_stack_top` 靠的是 `D12.FrameWalk`。相机的两条扩展注册
 和 `ACameraManager_openSharedCamera` 首轮量到产品错，修好后在运行 52638379785 量过。
-`d12-known-wrong.json` 登记已知错，格式和 C10 的一样，一开始是空的，只按 CI 实测
+`d12-known-wrong.json` 登记已知错，格式和 C10 的一样，现在有 `jniThrowExceptionFmt` 一条，只按 CI 实测
 登记：现象变了、没了、修好了或没跑完，都算失败。登记过的仍留在待测名单。
 
 ### Forwards that only the Digitalis tables have
@@ -711,7 +712,9 @@ Negative controls cannot have an entry. `d12_known.py` lists the receipts.
 The upstream tables stop the program for 13 `jni*` functions of `libnativehelper`,
 the 17 functions of `libwebviewchromium_plat_support` and two of `libbinder_ndk`.
 The Digitalis tables provide them. `mock/extra_forwards.py` adds these 32 to the C9
-JNI group, as candidates until a run has measured them. Each case takes the row out
+JNI group. 31 of them had their expected values in run [52676873004](https://github.com/ModAVD/ModAVDDigitalis/actions/runs/52676873004)
+and are in `checked.txt`. `jniThrowExceptionFmt` was wrong there: it is registered in
+`d12-known-wrong.json` and stays pending. Each case takes the row out
 of the product's own table and gives it a local host function. The signatures come
 from the AOSP headers and must match the platform's description of the ARM64 library.
 
@@ -735,19 +738,21 @@ swapped. A wrong value of these cases can be listed in `d12-known-wrong.json`.
 
 中文：上游表里直接终止程序、由 Digitalis 表补上的 32 个转发：`libnativehelper` 的 `jni*` 13 个、
 WebView 支持库 17 个、`libbinder_ndk` 2 个。用例取产品自己表里的那一行，换上本地的宿主函数，并进 C9 的
-JNI 组。首轮量过之前是候选，留在待测。`jniThrowExceptionFmt` 按库的真实声明用 `va_list` 调，核应用看得见的结果：
+JNI 组。31 个在运行 52676873004 和期望一致，已登记为已测；`jniThrowExceptionFmt` 那次量到产品错，登记为已知错，留在待测。它按库的真实声明用 `va_list` 调，核应用看得见的结果：
 挂着的异常是哪个类、什么文本，返回值是多少。真库用 `vsnprintf`；产品自己的格式化不认 `%i`、`%X`、`%f`、精度和
 `%-5s`，遇到就把后面的文字丢掉，这几种各有一次调用，修好之前这一条不能登记。
 
-`program:exec-argv0-distinct-executable-name` is a candidate as well: argv[0] names a second
-executable in the working directory, and the file that was started must still be the one that
-runs. Its result is printed and kept, but does not count until the item is registered.
+`program:exec-argv0-distinct-executable-name` was right in the same run and is registered:
+argv[0] names a second executable in the working directory, and the file that was started must
+still be the one that runs.
 
 ### OpenSL ES and OpenMAX AL interface methods
 
 `mock/itf_forwarding.py` covers the 229 interface methods that the D12 cases do
 not: 167 of OpenSL ES and 62 of OpenMAX AL. They run in the forwarding mocks
-job, one process per method, and are candidates until `checked.txt` lists them.
+job, one process per method. All of them had their expected values in run
+[52676873004](https://github.com/ModAVD/ModAVDDigitalis/actions/runs/52676873004)
+and are in `checked.txt`.
 
 A fake host library hands out complete interface tables. ARM64 code calls the
 create function, gets the interface from the product's own `GetInterface`
@@ -783,7 +788,7 @@ are compared, since the rest of `x0` is undefined. Known errors go into
 `d12-known-wrong.json` under the rules above.
 
 中文：`mock/itf_forwarding.py` 核 D12 没核的 229 个接口方法，OpenSL ES 167 个、OpenMAX AL 62 个，
-在原有的转发作业里跑，每个方法一个进程，登记进 `checked.txt` 之前只算候选。宿主放一个假库，
+在原有的转发作业里跑，每个方法一个进程，在运行 52676873004 全部和期望一致，已登记进 `checked.txt`。宿主放一个假库，
 给出完整的接口表；ARM64 代码建对象，经产品自己的 `GetInterface` 取到接口，再从表里调用每个方法。
 产品源文件整份编译，方法清单取自产品的登记，必须和公开头文件里的接口表一致，类型只取自头文件。
 每个方法两组参数，各参数的值都不同，一组最高位是 1、一组是 0，窄参数上方的寄存器位填成和符号相反，
@@ -809,9 +814,8 @@ ANGLE keys measured equal in the prior corrected-head CI and were
 registered with C9.
 
 This C10 cohort measures **599 entries** with **2,728 ordinary value
-vectors**, including separate direct and proc routes. All of them but
-`proc:egl:glDebugMessageCallbackAMD`, which was added later and is a
-candidate, are registered, see the measurements below:
+vectors**, including separate direct and proc routes. All of them are
+registered, see the measurements below:
 
 | Compile / receipt group | Keys | Planned vectors |
 | --- | ---: | ---: |
@@ -872,7 +876,10 @@ head a4d1f16d, before any product fix: 592 of the 603 receipts were equal,
 six had different values and five ended with SIGSEGV. The product was then
 corrected, and all 603 receipts were equal in run
 [52638379785](https://github.com/ModAVD/ModAVDDigitalis/actions/runs/52638379785).
-These 598 entries are in `checked.txt`. `coverage.py` computes them again from
+`proc:egl:glDebugMessageCallbackAMD` was added later and was equal in run
+[52676873004](https://github.com/ModAVD/ModAVDDigitalis/actions/runs/52676873004),
+as were the other 603 receipts.
+These 599 entries are in `checked.txt`. `coverage.py` computes them again from
 the raw output and process exit of every run, so one that is missing or not
 equal fails the summary. These 11 were wrong at first:
 
@@ -944,7 +951,7 @@ validation in CI; the local machine does not compile, run tests or
 generate/execute fixtures. No component sources or shipping artifacts
 are changed.
 
-中文：C10 首批 598 个条目、603 份回执（之后加的 `glDebugMessageCallbackAMD` 是候选，还没量）。首轮（运行 52621461148，还没有产品修复）592 份一致，
-6 份值不对，5 份段错误；修好产品后 603 份全部一致（运行 52638379785）。598 个条目都已登记，每次运行都从原始输出和退出码重算，缺一条或不一致就失败。
+中文：C10 首批 598 个条目、603 份回执（之后加的 `glDebugMessageCallbackAMD` 在运行 52676873004 量过，一致）。首轮（运行 52621461148，还没有产品修复）592 份一致，
+6 份值不对，5 份段错误；修好产品后 603 份全部一致（运行 52638379785）。599 个条目都已登记，每次运行都从原始输出和退出码重算，缺一条或不一致就失败。
 带 `#场景` 的条目，自己的值和场景两份都一致才算已测。
 
