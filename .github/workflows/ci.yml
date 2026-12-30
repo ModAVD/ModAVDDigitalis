@@ -766,6 +766,7 @@ jobs:
           cp "$RUNNER_TEMP/android-custom-manifest.json" "$RUNNER_TEMP/android-forward-pack/custom-manifest.json"
           cp "$RUNNER_TEMP/android-dynamic-manifest.json" "$RUNNER_TEMP/android-forward-pack/dynamic-manifest.json"
           cp "$RUNNER_TEMP/android-remaining-manifest.json" "$RUNNER_TEMP/android-forward-pack/remaining-manifest.json"
+          cp "$RUNNER_TEMP/android-itf-manifest.json" "$RUNNER_TEMP/android-forward-pack/itf-manifest.json"
           cp "$DIGITALIS_WORK/aosp/.digitalis-sources.json" "$RUNNER_TEMP/android-forward-pack/sources.json"
       - name: Upload the Android forwarding test fixture
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
@@ -777,6 +778,7 @@ jobs:
             ${{ runner.temp }}/android-forward-pack/custom-manifest.json
             ${{ runner.temp }}/android-forward-pack/dynamic-manifest.json
             ${{ runner.temp }}/android-forward-pack/remaining-manifest.json
+            ${{ runner.temp }}/android-forward-pack/itf-manifest.json
             ${{ runner.temp }}/android-forward-pack/sources.json
           if-no-files-found: error
 
@@ -813,6 +815,9 @@ jobs:
       - name: Check remaining ordinary callback and aggregate-return values independently
         if: always() && steps.verified.outcome == 'success'
         run: python3 -I -B tests/android/mock/remaining_forwarding.py run signal-host artifacts/remaining-manifest.json results/remaining
+      - name: Call every OpenSL ES and OpenMAX AL interface method from ARM64 code
+        if: always() && steps.verified.outcome == 'success'
+        run: python3 -I -B tests/android/mock/itf_forwarding.py run signal-host artifacts/itf-manifest.json results/itf
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:
@@ -1532,8 +1537,75 @@ jobs:
             argv0-actual/
           if-no-files-found: warn
 
+  # Whole programs: upstream's own tests as static executables, CoreMark and zlib.
+  programs-whole-build:
+    name: Build whole ARM64 programs
+    needs: component
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions: {contents: read}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: {persist-credentials: false}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with: {name: android-upstream-sources, path: artifacts}
+      - name: Build static programs from the exact upstream sources
+        run: |
+          mkdir -p sources
+          tar xzf artifacts/android-upstream-sources.tar.gz -C sources
+          bash tests/programs/build-upstream.sh sources whole-programs
+          tar -czf whole-programs.tar.gz whole-programs
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: whole-programs
+          path: whole-programs.tar.gz
+          if-no-files-found: error
+
+  programs-whole:
+    name: Whole ARM64 programs (${{ matrix.mode }})
+    needs: [component, programs-whole-build]
+    runs-on: ${{ matrix.mode == 'native' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    timeout-minutes: 45
+    permissions: {contents: read}
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [native, interpret-only, lite-translate-or-interpret, two-gear]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: {persist-credentials: false}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with: {name: whole-programs, path: artifacts}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: matrix.mode != 'native'
+        with: {name: arm64-host-runner, path: artifacts}
+      # The summary judges the results of all four, so that a wrong one here
+      # does not keep the others from being read.
+      - name: Run every program and keep what it left behind
+        env:
+          MODE: ${{ matrix.mode }}
+        run: |
+          set -euo pipefail
+          tar xzf artifacts/whole-programs.tar.gz
+          runner=()
+          if [[ "$MODE" != native ]]; then
+            tar xzf artifacts/arm64-host-runner.tar.gz
+            (cd arm64-host-runner && sha256sum --quiet -c SHA256SUMS)
+            runner=(--runner tests/insn/run-guest.sh --root arm64-host-runner)
+          fi
+          sudo sysctl -w kernel.core_pattern=core
+          ulimit -c 0
+          sudo install -d -o "$(id -un)" -g "$(id -gn)" -m 0700 /data/local/tmp
+          python3 -I -B tests/programs/upstream_programs.py run whole-programs "programs-whole-$MODE" --mode "$MODE" "${runner[@]}"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: programs-whole-${{ matrix.mode }}
+          path: programs-whole-${{ matrix.mode }}/
+          if-no-files-found: warn
+
   programs-coverage:
-    needs: [component, programs-reference, programs]
+    needs: [component, programs-reference, programs, programs-whole]
     if: ${{ always() && needs.component.result == 'success' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -1548,6 +1620,13 @@ jobs:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with: {pattern: 'programs-report-*', path: reports}
         continue-on-error: true # The summary itself fails on missing reports, but must still write the table.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with: {pattern: 'programs-whole-*', path: reports}
+        continue-on-error: true
+      # Some items stand on unit tests of the component job (tests/programs/elsewhere.tsv).
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with: {name: host-test-reports-component, path: reports/host-test-reports}
+        continue-on-error: true
       - name: Check that every syscall and program feature is accounted for
         env:
           EVENT: ${{ github.event_name }}
@@ -1761,7 +1840,7 @@ jobs:
   # The only check the merge queue requires. Matrix job names change with the
   # test lists, and most jobs are skipped when nothing in the component changed.
   all-checks:
-    needs: [scripts, insn-memory-fixture, insn-protocol, approve-full, component, insn-reference, insn-qemu, insn, insn-summary, android-app-build, android-upstream-build, android-smoke, android-forwarding-build, android-forwarding, android-c9-build, android-c9-run, android-c9-summary, android-c10-build, android-c10-run, android-c10-summary, android-summary, signal-stress, signal-stress-summary, programs-reference, programs, programs-coverage]
+    needs: [scripts, insn-memory-fixture, insn-protocol, approve-full, component, insn-reference, insn-qemu, insn, insn-summary, android-app-build, android-upstream-build, android-smoke, android-forwarding-build, android-forwarding, android-c9-build, android-c9-run, android-c9-summary, android-c10-build, android-c10-run, android-c10-summary, android-summary, signal-stress, signal-stress-summary, programs-reference, programs, programs-whole-build, programs-whole, programs-coverage]
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 5

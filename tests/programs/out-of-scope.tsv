@@ -16,11 +16,19 @@ syscall/clone/CLONE_NEWNS	Namespace creation is intentionally outside ordinary u
 syscall/clone/CLONE_NEWPID	Namespace creation is intentionally outside ordinary unprivileged application CI.
 syscall/clone/CLONE_NEWUSER	Namespace creation is intentionally outside ordinary unprivileged application CI.
 syscall/clone/CLONE_NEWUTS	Namespace creation is intentionally outside ordinary unprivileged application CI.
+syscall/clone/VM-thread-allocation-failure-EAGAIN	The translator's own memory for the new thread would have to run out. ARM Linux has no such step to compare with, and a program can only force it by taking address space or memory away from the translator itself, which then fails at any other place.
 syscall/clone/glibc-pthread-create-error	This is a glibc wrapper behavior, not a Linux raw syscall result.
+syscall/close/EINTR	Linux gives this only when the file system's own handler for close does, such as the one of NFS or of a FUSE server. An app can mount neither. The FUSE descriptors that Android gives it do not help: the one of StorageManager.openProxyFileDescriptor has no request for close that reaches the app, and shared storage answers 0. The translator returns the result of the system call as it is.
+syscall/close/EIO	Linux gives this only when the file system's own handler for close does, such as NFS after a failed write or a FUSE server. An app can mount neither. The FUSE descriptors that Android gives it do not help: the one of StorageManager.openProxyFileDescriptor has no request for close that reaches the app, and shared storage answers 0. The translator returns the result of the system call as it is.
+syscall/close/android-fdsan-stale-tag-cleared	The tag is stale only if host code closed a descriptor behind bionic's back. A guest cannot do that: its own close of a descriptor that the host owns is ignored, see d12:app:pfd, and no public Android function does it.
 syscall/delete_module	Kernel instrumentation, special service or system administration; no ordinary application CI fixture.
+syscall/fcntl/F_GETDELEG	New in Linux 6.19. The kernels of Android 17 end at 6.18, so no Android program can get an answer.
+syscall/fcntl/F_GETFL-unknown-host-flag-passthrough	Linux removes every flag it does not know when it opens a file (build_open_flags in fs/open.c), so F_GETFL never returns one.
 syscall/fcntl/F_GETLK-musl-failure-no-output-writeback	musl-specific behavior; this guest fixture uses the Linux/AArch64 syscall ABI directly.
 syscall/fcntl/F_GETLK-musl-null-input	musl-specific behavior; this guest fixture uses the Linux/AArch64 syscall ABI directly.
 syscall/fcntl/F_GETLK-musl-success-output-conversion	musl-specific behavior; this guest fixture uses the Linux/AArch64 syscall ABI directly.
+syscall/fcntl/F_GETOWNER_UIDS	Exists only in kernels with CONFIG_CHECKPOINT_RESTORE, for checkpoint and restore tools. Android kernels do not set it.
+syscall/fcntl/F_SETDELEG	New in Linux 6.19. The kernels of Android 17 end at 6.18, so no Android program can use it.
 syscall/fcntl/F_SETLK-musl-input-conversion	musl-specific behavior; this guest fixture uses the Linux/AArch64 syscall ABI directly.
 syscall/fcntl/F_SETLKW-musl-input-conversion	musl-specific behavior; this guest fixture uses the Linux/AArch64 syscall ABI directly.
 syscall/fcntl/legacy-F_GETLK64-number12	Legacy 32-bit lock command; not part of LP64 application ABI.
@@ -53,7 +61,12 @@ syscall/mount_setattr	Machine, namespace, filesystem or other system administrat
 syscall/move_mount	Machine, namespace, filesystem or other system administration; not exercised by unprivileged application CI.
 syscall/nfsservctl	Legacy, kernel-internal or application-profile-excluded interface (not a claim that every invocation requires privilege).
 syscall/open_tree	Machine, namespace, filesystem or other system administration; not exercised by unprivileged application CI.
+syscall/openat/libcxx-system-path-no-redirect	The replacement for a linker script is this very path. Redirected or not, the same file opens, so no result can differ.
+syscall/openat/proc-cpuinfo-android-static-fallback	Reached only if the generated list is empty. FormatGuestCpuinfo writes at least one block for every input, so nothing leads there.
+syscall/openat/proc-cpuinfo-online-count-failure-default-one	Reached only if sysconf cannot count the processors, which it does from files of the running kernel. A program has no way to make that fail.
+syscall/openat/proc-self-maps-unparsable-line	The kernel writes every line of /proc/self/maps in one fixed form (show_map_vma in fs/proc/task_mmu.c). There is no line that does not begin with two addresses.
 syscall/perf_event_open	Kernel instrumentation, special service or system administration; no ordinary application CI fixture.
+syscall/pipe2/O_NOTIFICATION_PIPE	Exists only in kernels with CONFIG_WATCH_QUEUE, for notices about kernel keys. Android kernels do not set it, and keys are outside this suite.
 syscall/pivot_root	Machine, namespace, filesystem or other system administration; not exercised by unprivileged application CI.
 syscall/process_mrelease	Kernel instrumentation, special service or system administration; no ordinary application CI fixture.
 syscall/quotactl	Machine, namespace, filesystem or other system administration; not exercised by unprivileged application CI.
@@ -64,6 +77,7 @@ syscall/request_key	Kernel keyring management; excluded from application profile
 syscall/restart_syscall	Legacy, kernel-internal or application-profile-excluded interface (not a claim that every invocation requires privilege).
 syscall/rt_sigaction/host-restorer-null	Host signal-restorer internals are not a portable guest application contract.
 syscall/rt_sigaction/host-restorer-stripped	Host signal-restorer internals are not a portable guest application contract.
+syscall/rt_sigaction/host-wrapped-handler	Needs a host library that installed a handler without SA_SIGINFO. Neither the translator nor bionic's crash handler nor ART's signal chain does, and a guest cannot: its own handlers are not the host's. The form with SA_SIGINFO is in elsewhere.tsv.
 syscall/sched_setattr	Legacy, kernel-internal or application-profile-excluded interface (not a claim that every invocation requires privilege).
 syscall/setdomainname	Credential, capability, or host identity administration; not part of this application test profile.
 syscall/setfsgid	Credential, capability, or host identity administration; not part of this application test profile.

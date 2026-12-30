@@ -6,6 +6,7 @@
 #include <android/sharedmem.h>
 #include <jni.h>
 #include <fcntl.h>
+#include <signal.h>
 #include <sys/mman.h>
 #include <sys/syscall.h>
 #include <unistd.h>
@@ -75,6 +76,22 @@ static const char* CloseOwnDescriptor() {
   close(own[1]);
   return problem;
 }
+// The crash handler of the host's libc is installed for SIGSTKFLT in every app. The
+// guest has to see an action there, can put its own in its place, and gets the same
+// one back when it installs what it has read. Crash reporters do exactly that.
+static const char* HostHandlerComesBack() {
+  struct sigaction host{}, seen{}, ignore{};
+  ignore.sa_handler = SIG_IGN;
+  if (sigaction(SIGSTKFLT, nullptr, &host)) return "host handler: no answer";
+  if (!(host.sa_flags & SA_SIGINFO) || host.sa_sigaction == nullptr) return "host handler: not visible";
+  if (sigaction(SIGSTKFLT, &ignore, &seen)) return "host handler: not replaced";
+  if (seen.sa_sigaction != host.sa_sigaction) return "host handler: another one was replaced";
+  if (sigaction(SIGSTKFLT, &host, &seen)) return "host handler: not restored";
+  if (seen.sa_handler != SIG_IGN) return "host handler: own action not seen";
+  if (sigaction(SIGSTKFLT, nullptr, &seen) || seen.sa_sigaction != host.sa_sigaction || seen.sa_flags != host.sa_flags)
+    return "host handler: not the same any more";
+  return nullptr;
+}
 extern "C" JNIEXPORT jstring JNICALL Java_org_modavd_digitalis_testapp_D12_descriptor(
     JNIEnv* e, jclass, jint fd) {
   // Java made this pipe, and ParcelFileDescriptor tagged its read end in the
@@ -89,6 +106,7 @@ extern "C" JNIEXPORT jstring JNICALL Java_org_modavd_digitalis_testapp_D12_descr
   unsigned char data = 0;
   if (read(fd, &data, 1) != 1) return e->NewStringUTF("java fd: no byte");
   if (const char* problem = CloseOwnDescriptor()) return e->NewStringUTF(problem);
+  if (const char* problem = HostHandlerComesBack()) return e->NewStringUTF(problem);
   char receipt[32]; snprintf(receipt,sizeof(receipt),"pfd:%u",unsigned(data));
   return e->NewStringUTF(receipt);
 }

@@ -443,6 +443,7 @@ def measured_counts(done):
     from c9_jni import cases as c9_jni_cases
     from c9_procs import cases as c9_proc_cases, GROUPS as c9_proc_groups
     from c10_receipts import entry_receipts as c10_entries
+    from itf_forwarding import cases as itf_cases
     import d12_receipts
     guest_cases = set().union(*map(d12_receipts.items, d12_receipts.SHARDS)) - {d12_receipts.FRAME}
     for category, keys in (("custom-callback", callback_keys()),
@@ -450,7 +451,7 @@ def measured_counts(done):
                            ("dynamic-procedure", dynamic_selected()),
                            ("ordinary-callback", ordinary_callbacks()),
                            ("aggregate-return", {AGGREGATE}),
-                           ("callback-structure-or-interface-table", D12_KEYS),
+                           ("callback-structure-or-interface-table", D12_KEYS | set(itf_cases())),
                            ("variable-contents", {key for key in done if key.startswith("var:")}),
                            ("from-other-cases", derived.keys() - {"app:ndk-tests-apk", "program:ndk-program-tests-dynamic"}),
                            ("jni-abi", set(c9_jni_cases())),
@@ -501,6 +502,11 @@ def collect_receipts(directory, image, declared, corrupt):
     c10_keys = set(c10_entries()) & declared
     if c10_keys & (mock_keys | custom_keys | dynamic_keys | remaining_keys | c9_keys):
         raise ValueError("Overlapping C10 and earlier mock keys")
+    # Interface methods that ARM64 code calls through the table it was given.
+    from itf_forwarding import cases as itf_cases, receipts as itf_receipts
+    itf_keys = set(itf_cases()) & declared
+    if itf_keys & (mock_keys | custom_keys | dynamic_keys | remaining_keys | c9_keys | c10_keys):
+        raise ValueError("Overlapping interface method and earlier mock keys")
     # Guest cases that a shard runs beside its own results.
     import d12_receipts
     guest_groups = {shard: set(d12_receipts.items(shard)) & declared for shard in d12_receipts.SHARDS}
@@ -517,7 +523,7 @@ def collect_receipts(directory, image, declared, corrupt):
     upstream_keys = set().union(*upstream_groups.values())
     resolve_keys = resolve_check.selected() & declared
     program_keys = PROGRAM_KEYS & declared
-    assignments = {"boot": boot_keys, "app": declared - boot_keys - program_keys - mock_keys - custom_keys - dynamic_keys - remaining_keys - c9_keys - c10_keys - upstream_keys - resolve_keys - derived_keys - guest_keys}
+    assignments = {"boot": boot_keys, "app": declared - boot_keys - program_keys - mock_keys - custom_keys - dynamic_keys - remaining_keys - c9_keys - c10_keys - itf_keys - upstream_keys - resolve_keys - derived_keys - guest_keys}
     if program_keys or guest_groups["program"]:
         assignments["program"] = program_keys
     if resolve_keys:
@@ -548,7 +554,8 @@ def collect_receipts(directory, image, declared, corrupt):
                 errors.append(f"{shard}: actual default bridge setup did not verify")
             try:
                 program_report = json.loads((path.parent / "argv0/results.json").read_text())
-                if expected_keys != PROGRAM_KEYS:
+                waiting = names((HERE / "not-yet-tested.txt").read_text(), "pending")
+                if expected_keys != PROGRAM_KEYS - waiting:
                     raise ValueError("Incomplete declared ordinary display-name cases")
                 for row in receipt.get("results", []):
                     key = row.get("entry")
@@ -719,6 +726,20 @@ def collect_receipts(directory, image, declared, corrupt):
             errors.append(f"Missing/invalid C10 results: {exc}")
         for key in sorted(c10_keys - results.keys()):
             errors.append(f"Missing C10 receipt: {key}")
+    if itf_keys:
+        try:
+            for row in itf_receipts(directory / "android-mock-forwarding/itf", itf_keys):
+                key = row["entry"]
+                if key in results:
+                    errors.append(f"Duplicate interface method result: {key}")
+                    continue
+                if key == corrupt:
+                    row["actual"] = {"deliberately_corrupted": True}
+                results[key] = row
+        except (ValueError, KeyError, OSError) as exc:
+            errors.append(f"Missing/invalid interface method results: {exc}")
+        for key in sorted(itf_keys - results.keys()):
+            errors.append(f"Missing interface method receipt: {key}")
     for shard, accepted in guest_groups.items():
         if not accepted:
             continue

@@ -22,7 +22,7 @@ import time
 MODES = ("interpret-only", "lite-translate-or-interpret", "two-gear")
 HERE = Path(__file__).resolve().parent
 # Native ARM runs these cases once more with a wrong input, see d13_negative.py.
-CONTROLLED = ("d13-", "s2-")
+CONTROLLED = ("d13-", "s2-", "last-")
 # May end early at one exact record, like the smc- cases that declare a deadline.
 STAGED = ("s2-handler-jump-out",)
 LOCK_START = 0x100000005
@@ -631,6 +631,8 @@ def prepare_case(work, group, mode, probe):
     oracle, lock = prepare(work, group, mode)
     if group.startswith("s2-"):
         d13_module("s2_fixture").prepare(work, group, oracle, probe, stat_oracle)
+    if group.startswith("last-"):
+        d13_module("last_fixture").prepare(work, group, oracle, probe, stat_oracle)
     return oracle, lock
 
 
@@ -1144,6 +1146,8 @@ def ordinary_run(cmd, cwd, out, err, timeout, oracle):
                or smc_tier is not None)
     profile_started = time.time_ns()
     b8_clock_bound(oracle, "before")
+    if oracle.get("last-clocks"):
+        d13_module("last_fixture").clock_bounds(oracle, "before")
     if oracle.get("d13-tai"):
         oracle["values"]["d13-tai-before"] = time.clock_gettime_ns(11) // 10**9
     extra = dict(oracle.get("s2-env", {}))
@@ -1214,6 +1218,8 @@ def ordinary_run(cmd, cwd, out, err, timeout, oracle):
                                  "monotonic-after-sec": after // 10**9,
                                  "realtime-after-ns": time.time_ns()})
         b8_clock_bound(oracle, "after")
+        if oracle.get("last-clocks"):
+            d13_module("last_fixture").clock_bounds(oracle, "after")
         if oracle.get("d13-tai"):
             oracle["values"]["d13-tai-after"] = time.clock_gettime_ns(11) // 10**9
 
@@ -2581,6 +2587,7 @@ def summarize(args):
     available = {mode for mode in MODES if (mode, "syscalls") in receipts}
     named, name_errors = names.linux_coverage_receipts(args.reports, available)
     failures.extend(name_errors)
+    outside_problems = []
     for item, observed in named.items():
         if item not in items or items[item] or exits[item]:
             failures.append(f"Unexpected overlapping ordinary display-name coverage: {item}")
@@ -2589,6 +2596,34 @@ def summarize(args):
         if observed == ["value checked"] * (1 + len(MODES)):
             measured.add(item)
             correct.add(item)
+
+    # Tests outside this suite, and the upstream and whole programs that have
+    # reports of their own. An item has exactly one source.
+    outside = {}
+    for item, state in d13_module("elsewhere").results(args.reports).items():
+        outside[item] = ["elsewhere: " + ("value checked" if state == "passed" else "not measured")] * (1 + len(MODES))
+        if state == "passed":
+            measured.add(item)
+            correct.add(item)
+        else:
+            outside_problems.append(f"{item}: {state}")
+    whole, whole_errors = d13_module("upstream_programs").coverage(args.reports, HERE)
+    failures.extend(whole_errors)
+    for item, observed in whole.items():
+        if item in outside:
+            failures.append(f"Two sources outside this suite for one item: {item}")
+        outside[item] = observed
+        if all(state in ("value checked", "known wrong") for state in observed):
+            measured.add(item)
+            if set(observed) == {"value checked"}:
+                correct.add(item)
+        else:
+            outside_problems.append(f"{item}: {observed}")
+    for item, observed in outside.items():
+        if item not in items or items[item] or exits[item] or item in named:
+            failures.append(f"Unexpected overlapping coverage from outside this suite: {item}")
+            continue
+        statuses[item] = observed
 
     if args.previous_features:
         removed = read_names(args.previous_features) - feature_names
@@ -2612,20 +2647,28 @@ def summarize(args):
     unseen_parents = {f"syscall/{name}" for name in supported - catalog.keys()}
     remaining = (set(items) | unseen_parents | feature_names) - measured
     pending = read_names(args.pending)
+    candidates = read_names(HERE / "candidates.txt")
+    scheduled = {item for item in items if items[item] or exits[item]} | outside.keys() | named.keys()
+    ready = candidates & measured
     from importlib.util import module_from_spec, spec_from_file_location
     inv_module = spec_from_file_location("d13_inventory", HERE / "d13_inventory.py")
     d13_inventory = module_from_spec(inv_module)
     inv_module.loader.exec_module(d13_inventory)
     excluded, accounting_errors = d13_inventory.reconciled(
         HERE / "out-of-scope.tsv", HERE / "pending-forms.tsv",
-        set(items) | unseen_parents | feature_names, measured, pending)
+        set(items) | unseen_parents | feature_names, measured, pending, ready)
     failures.extend(accounting_errors)
+    failures.extend(d13_inventory.candidate_errors(candidates, pending, scheduled))
+    # A candidate may wait. Whatever is registered has to be there in every run.
+    waiting = [problem for problem in outside_problems if problem.split(": ")[0] in candidates]
+    failures.extend(problem for problem in outside_problems if problem not in waiting)
     remaining -= set(excluded)
     reused = retired & (set(items) | pending)
     if reused:
         failures.append(f"Retired subitem names must not be used again: {sorted(reused)}")
-    if remaining != pending:
-        failures.append(f"unlisted not-run: {sorted(remaining-pending)}; measured but still pending: {sorted(pending-remaining)}")
+    if remaining != pending - ready:
+        failures.append(f"unlisted not-run: {sorted(remaining-pending)}; "
+                        f"measured but still pending: {sorted(pending-ready-remaining)}")
     if args.previous:
         if not args.previous_catalog:
             failures.append("Previous pending list requires its matching subitem catalog")
@@ -2671,6 +2714,13 @@ def summarize(args):
               f"pending or failed **{len(remaining)}**, excluded (not measured) **{len(excluded)}**.",
               "Representatives with required heavy SVC evidence: " + ", ".join(sorted(heavy_groups)) + ".",
               ""]
+    lines += ["## Candidates measured in this run, not registered yet",
+              "Take them out of candidates.txt, not-yet-tested.txt and pending-forms.tsv.", ""]
+    lines += ["- " + item for item in sorted(ready)] or ["None."]
+    lines += ["", "## Candidates that this run did not measure", ""]
+    lines += ["- " + problem for problem in waiting]
+    lines += [f"- {item}" for item in sorted(candidates - ready - {problem.split(": ")[0] for problem in waiting})]
+    lines += [""] if candidates - ready else ["None.", ""]
     for mode in MODES:
         seen = refs.get(mode, {})
         states = [valid_observation(seen.get(key, {}), row, mode, known,

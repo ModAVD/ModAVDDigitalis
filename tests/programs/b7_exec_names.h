@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 /* Ordinary display-name semantics on the single owned test ELF. A path-like
- * display name names only an inert, non-executable text fixture. */
+ * display name names an inert, non-executable text fixture, or a second
+ * executable copy of this ELF, which must not be the one that starts. */
 static const char *b7_exec_name(const char *arg) {
     if (same_string(arg, "exec-argv0-basename") || same_string(arg, "b7-replace-basename"))
         return "arm-target";
@@ -8,6 +9,9 @@ static const char *b7_exec_name(const char *arg) {
         return "ordinary-worker";
     if (same_string(arg, "exec-argv0-text-name") || same_string(arg, "b7-replace-text-name"))
         return "./display-name.txt";
+    if (same_string(arg, "exec-argv0-distinct-executable-name") ||
+        same_string(arg, "b7-replace-distinct-executable-name"))
+        return "./other-program";
     return 0;
 }
 
@@ -17,7 +21,8 @@ static void b7_exec_names(const char *arg, const uintptr_t *initial) {
     if (b6_has_prefix(arg, "exec-argv0-")) {
         const char *selector = same_string(arg, "exec-argv0-basename") ? "b7-replace-basename" :
                                same_string(arg, "exec-argv0-label") ? "b7-replace-label" :
-                               "b7-replace-text-name";
+                               same_string(arg, "exec-argv0-text-name") ? "b7-replace-text-name" :
+                               "b7-replace-distinct-executable-name";
         const char *const av[] = {name, selector, 0};
         const char *const env[] = {"B7_MARKER=ordinary", 0};
         REC(getpid, 410, SYS(getpid, 0, 0, 0, 0, 0, 0));

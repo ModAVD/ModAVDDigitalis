@@ -98,8 +98,9 @@ def excluded_graphics(lines):
 
 def check_catalog_partition(catalog, pending, checked, excluded):
     actual = {k for k in pending if k.startswith(GRAPHICS_PREFIXES)}
-    # A candidate moves to the checked list once it has been measured.
-    registered = {k for k in checked if k in catalog and catalog[k][2].startswith("candidate-")}
+    # A candidate moves to the checked list once it has been measured. The two
+    # glGetVkProcAddrNV entries stand on a unit test of the product instead.
+    registered = {k for k in checked if k in catalog and catalog[k][2].startswith(("candidate-", "host-test"))}
     if registered & pending:
         raise ValueError("A C10 candidate is both checked and pending")
     if excluded & (pending | checked):
@@ -572,6 +573,7 @@ CALLBACK_CASES = {
         "forward:libGLESv2:glDebugMessageCallback":"gles2_debug",
         "forward:libGLESv3:glDebugMessageCallback":"gles3_debug",
         "proc:egl:glDebugMessageCallback":"proc_debug",
+        "proc:egl:glDebugMessageCallbackAMD":"proc_debug_amd",
         "proc:egl:glDebugMessageCallbackARB":"proc_debug_arb",
         "proc:egl:glDebugMessageCallbackKHR":"proc_debug_khr",
     },
@@ -613,8 +615,11 @@ def callback_sources(bt,api,group):
         table=(api/"libEGL/proxy/opengl_trampolines-inl.h").read_text()
         for key in CALLBACK_CASES[group]:
             n=key.rsplit(":",1)[1]
-            if key.startswith("proc:") and not re.search(
-                    r'\{"'+re.escape(n)+r'"\s*,\s*DoCustomTrampolineWithThunk_'+re.escape(n)+r'\s*,',table):
+            # The AMD row has no hand-written wrapper.
+            wrapper=(r'GetTrampolineFunc<void\(void \(\*\)\(uint32_t, uint32_t, uint32_t, uint32_t, intptr_t, '
+                     r'const char\*, void\*\), void\*\)>\(\)' if n.endswith("AMD") else
+                     "DoCustomTrampolineWithThunk_"+re.escape(n))
+            if key.startswith("proc:") and not re.search(r'\{"'+re.escape(n)+r'"\s*,\s*'+wrapper+r'\s*,',table):
                 raise ValueError(f"Ordinary GL debug lookup row changed: {n}")
         egl=source_prefix((api/"libEGL/proxy/egl_trampolines.cc").read_text(),
                           "}  // namespace\n}  // namespace berberis")

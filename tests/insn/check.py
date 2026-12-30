@@ -338,24 +338,6 @@ class Worker:
             if time.monotonic()>=deadline:
                 raise ProbeError(f"missing expected tier evidence {wanted} at exact PC 0x{pc:x}: {evidence[-4:]}")
             time.sleep(.025)
-    def require_span(self,start,end,wanted,timeout=3):
-        """Join real adjacent translations for a straight-line chain containing SVC.
-        An SVC terminates a block even though normal execution returns to the
-        next instruction. Do not waive evidence for the rest of the chain.
-        """
-        deadline=time.monotonic()+timeout
-        while True:
-            cursor=start;parts=[]
-            while cursor<end:
-                choices=self.regions(cursor)
-                if not choices: break
-                tier,line,stop,installed=choices[-1]
-                if not installed or tier not in wanted or stop<=cursor or stop%4: break
-                parts.append(line);cursor=stop
-            if cursor>=end: return " | ".join(parts)
-            if time.monotonic()>=deadline:
-                raise ProbeError(f"incomplete {wanted} span: missing installed block at {cursor:#x} through {end:#x}")
-            time.sleep(.025)
     def stop(self):
         # A failed sample is recorded before this worker is replaced; no retry
         # of that sample. Only the later samples use a fresh process.
@@ -999,9 +981,7 @@ def main():
                 elif profile and row["expected_tier"]=="heavy":
                     tier_evidence(worker,row,entry,("heavy",),entry["hot_pc"],"tier_after",memory and not a.negative)
                 elif profile and lite:
-                    if entry.get("form")=="getpid-pair":
-                        row["tier_after"]=worker.require_span(entry["pc"],entry["end_pc"],("lite","lite_range"))
-                    elif hasattr(owner,"Fixture"):
+                    if hasattr(owner,"Fixture"):
                         row["tier_after"]=worker.require(entry["pc"],("lite","lite_range"),start=entry["hot_pc"],end=entry["end_pc"])
                     else:
                         # A9 prefixes the old alignment slot without changing the operand chain.

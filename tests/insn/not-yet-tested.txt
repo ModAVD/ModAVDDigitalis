@@ -1,5 +1,1 @@
-0e4ef709 fcvtn
-4e54c5d6 fmlalltt
-d503447f smstop
-d503467f smstop
-d503477f smstart
+# Corpus encodings left to measure: word, name. There are none now.

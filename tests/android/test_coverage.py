@@ -258,13 +258,13 @@ class CoveragePolicy(unittest.TestCase):
         checked = names((here / "checked.txt").read_text(), "checked")
         scenarios = names((here / "device-scenarios.txt").read_text(), "scenarios")
         listed = set().union(*map(d12_receipts.items, d12_receipts.SHARDS))
-        self.assertEqual(len(listed), 53)
+        self.assertEqual(len(listed), 58)
         self.assertLessEqual(listed, scenarios)
         self.assertEqual({key for key in scenarios if key.startswith("d12:")}, listed - {d12_receipts.FRAME})
         self.assertFalse(any("mutant" in key.lower() for key in listed))
         self.assertLessEqual(listed, checked | names((here / "not-yet-tested.txt").read_text(), "pending"))
         counts = measured_counts(listed)
-        self.assertEqual((counts["guest-case"], counts["app-scenarios"], counts["other"]), (52, 1, 0))
+        self.assertEqual((counts["guest-case"], counts["app-scenarios"], counts["other"]), (57, 1, 0))
 
         def app(value, name="d12-pixels", code=-1):
             return (f"INSTRUMENTATION_RESULT: case={name}\n"
@@ -367,6 +367,24 @@ class CoveragePolicy(unittest.TestCase):
                                 (dict(guest, cases=["D12.StackTop"]), "expected one source file")):
             with self.assertRaisesRegex(ValueError, message):
                 derived.verify_sources(bt, {"forward:libc:siglongjmp": change})
+        # Both GLES tables must have the row that leads to the tested stub.
+        gles = {key: row for key, row in listed.items() if key.endswith(":glGetVkProcAddrNV")}
+        self.assertEqual(len(gles), 2)
+        table = bt / "android_api/digitalis_extra_proxy/digitalis_extra_libglesv2_trampolines.cc"
+        row = '    {"glGetVkProcAddrNV", DoStub_glGetVkProcAddrNV, nullptr},\n'
+        v2, v3, end = table.read_text().split(row)
+        with tempfile.TemporaryDirectory() as temp:
+            copy = Path(temp) / table.name
+            def registered(text):
+                copy.write_text(text)
+                derived.verify_registered(Path(temp), gles)
+            registered(row.join((v2, v3, end)))
+            other = row.replace("DoStub_glGetVkProcAddrNV", "DoStub_other")
+            for text, lib in ((v2 + other + v3 + row + end, "libGLESv2"), (v2 + row + v3 + other + end, "libGLESv3"),
+                              (v2 + row + v3 + row.replace("glGet", "glGot") + end, "libGLESv3"),
+                              ((v2 + row + v3 + row + end).replace('"libGLESv3.so"', '"libGLESv2.so"'), "libGLESv2")):
+                with self.subTest(text=text), self.assertRaisesRegex(ValueError, f"the extra table of {lib} has"):
+                    registered(text)
         checked = names((Path(__file__).parent / "checked.txt").read_text(), "checked")
         self.assertLessEqual(derived.keys(), checked)
 
@@ -1897,6 +1915,153 @@ class CoveragePolicy(unittest.TestCase):
         self.assertIsNotNone(verdicts(texts={shared: {"field": "empty"}})[shared])
         self.assertIsNotNone(verdicts(texts={callback: {"null": False}})[callback])
 
+    def test_interface_methods_are_the_listed_ones_and_generated_from_the_product(self):
+        sys.path.insert(0, str(Path(__file__).parent / "mock"))
+        import custom_forwarding, d12_audio, d12_known, itf_forwarding, remaining_forwarding
+        from c9_receipts import validate_cpp_sources
+        found = itf_forwarding.all_interfaces()
+        plan = itf_forwarding.cases(found)
+        here = Path(__file__).parent
+        listed = {key for name in ("not-yet-tested.txt", "checked.txt")
+                  for key in names((here / name).read_text(), name) if key.startswith("itf:")}
+        self.assertEqual(set(plan), listed - set(d12_audio.ALL))
+        self.assertEqual([sum(key.startswith(f"itf:{lib}:") for key in plan) for lib in itf_forwarding.LIBS],
+                         [167, 62])
+        self.assertEqual(len({(spec["suite"], spec["test"]) for spec in plan.values()}), 229)
+        self.assertLessEqual(set(plan), d12_known.candidates())
+        self.assertFalse(set(plan) & (set(remaining_forwarding.attempt_cases()) | set(custom_forwarding.cases())))
+        files = itf_forwarding.sources(found, itf_forwarding.API, itf_forwarding.BT)
+        self.assertEqual(sorted(files), sorted(itf_forwarding.FILES))
+        self.assertEqual(validate_cpp_sources(files), 3)
+        text = "\n".join(files.values())
+        self.assertNotIn("DEFINE_INIT_PROXY_LIBRARY", text)
+        self.assertNotIn('#include "trampolines_arm64_to_x86_64-inl.h"', text)
+        for key, spec in plan.items():
+            self.assertEqual(text.count(f'"{key}"'), 1, key)
+            self.assertEqual(text.count(f"TEST_F({spec['suite']}, {spec['test']})"), 1, key)
+        # Each method of every table has a host function with a number of its own.
+        numbers = re.findall(r"\.table\.\w+ = &Itf\w+<(\d+), ", text)
+        self.assertEqual(len(numbers), len(set(numbers)))
+        self.assertEqual(len(numbers) + 2, sum(len(row["methods"]) for rows_ in found.values() for row in rows_))
+        # The product files are compiled as they are, except for the library entry point.
+        for lib in itf_forwarding.LIBS:
+            override = itf_forwarding.product_texts(lib, itf_forwarding.API, itf_forwarding.BT)[1]
+            self.assertIn(override, files[itf_forwarding.LIBS[lib]["out"]])
+        blueprint = (itf_forwarding.BT / "android_api/digitalis_extra_proxy/Android.bp").read_text()
+        module = remaining_forwarding.add_test_sources(custom_forwarding.add_test_sources(blueprint))
+        module = itf_forwarding.add_test_sources(module)
+        for name in itf_forwarding.FILES[1:]:
+            self.assertEqual(module.count(f'"{name}"'), 1)
+        with self.assertRaises(ValueError):
+            itf_forwarding.add_test_sources(custom_forwarding.add_test_sources(blueprint))
+
+        # The tables of the headers and the registrations must be the same.
+        lib, rows_ = next(iter(found.items()))
+        header = "".join(
+            f"struct {row['itf']}_;\nstruct {row['itf']}_ {{\n" + "".join(
+                f"  SLresult (*{method}) (\n    {row['itf']} self, /* in; */\n    SLuint32 *value\n  );\n"
+                for _, _, method in row["methods"]) + "};\n" for row in rows_)
+        declared = itf_forwarding.signatures(lib, rows_, [header])
+        self.assertEqual(declared["itf:libOpenSLES:SLSeek::SetLoop"], "SLSeekItf self, SLuint32 *value")
+        self.assertEqual(len(declared), sum(len(row["methods"]) for row in rows_))
+        for old, new in (("(*SetLoop)", "(*SetLoops)"), ("struct SLSeekItf_ {\n", "struct SLSeekItf_ {\n  int a;\n"),
+                         ("struct SLSeekItf_ {", "struct SLOtherItf_ {"),
+                         ("struct SLSeekItf_ {\n", "struct SLSeekItf_ {\n  void (*Added) (SLSeekItf self);\n")):
+            with self.subTest(new=new), self.assertRaises(ValueError):
+                self.assertIn(old, header)
+                itf_forwarding.signatures(lib, rows_, [header.replace(old, new)])
+
+    def test_interface_method_results_count_only_from_their_raw_output(self):
+        # Made-up output for the parser and the gates. No binary runs here.
+        sys.path.insert(0, str(Path(__file__).parent / "mock"))
+        import d12_known, itf_forwarding
+        from unittest import mock
+        plan = itf_forwarding.cases()
+        good = [7, 1, 0x80000009, 0x1000, 0xffffffffffff92a5, 0xffffffffffff93a6, 5, 6, 7, 8, 9, 10, 0]
+
+        def changed(control, vector):
+            _, _, words = itf_forwarding.CONTROLS[control]
+            return [word ^ (words[i] or 0x30 + vector) if i in words else word for i, word in enumerate(good)]
+
+        def raw(key, actual=None, vectors=(0, 1)):
+            spec = plan[key]
+            name = f"{spec['suite']}.{spec['test']}"
+            encode = lambda words: "".join(f"{word:x}," for word in words)
+            lines, failed = [f"[ RUN      ] {name}"], False
+            for i in vectors:
+                got = actual(i) if actual else good
+                lines.append(f"C_ITF\t{key}\t{i}\t{encode(good)}\t{encode(got)}")
+                if got != good:
+                    failed = True
+                    lines.append("a/digitalis_ci_itf_common.h:12: Failure")
+            lines.append(f"[{'FAILED' if failed else 'OK':>8}  ] {name} (1 ms)")
+            return int(failed), "\n".join(lines) + "\n"
+
+        # A control counts only if exactly the planned words changed in both vectors.
+        for name, (key, _, words) in itf_forwarding.CONTROLS.items():
+            with self.subTest(control=name):
+                def problem(actual=None, vectors=(0, 1)):
+                    code, text = raw(key, actual, vectors)
+                    return itf_forwarding.control_problem(
+                        name, *itf_forwarding.measure(text, key, plan[key], code))
+                self.assertIsNone(problem(lambda i: changed(name, i)))
+                self.assertIsNotNone(problem())
+                self.assertIsNotNone(problem(lambda i: changed(name, i) if i else good))
+                self.assertIsNotNone(problem(lambda i: [*changed(name, i)[:-1], 1]))
+                self.assertIsNotNone(problem(lambda i: changed(name, i)[:-1]))
+                self.assertIsNotNone(problem(lambda i: changed(name, i), vectors=(0,)))
+                if None not in words.values():
+                    first = next(iter(words))
+                    self.assertIsNotNone(problem(
+                        lambda i: [word ^ (2 if j == first else 0) for j, word in enumerate(changed(name, i))]))
+
+        wrong = "itf:libOpenSLES:SLSeek::GetLoop"
+
+        def job(broken=(), controls=True, entries=None):
+            def execute(root, spec, log, control=None):
+                key = next(key for key, value in plan.items() if value == spec)
+                actual = None
+                if control:
+                    name = next(name for name, row in itf_forwarding.CONTROLS.items() if row[1] == control)
+                    actual = (lambda i: changed(name, i)) if controls else None
+                elif key in broken:
+                    actual = lambda i: [*good[:-1], 3]
+                code, text = raw(key, actual)
+                log.write_text(text)
+                return code, text
+            with tempfile.TemporaryDirectory() as temp, contextlib.redirect_stdout(io.StringIO()), \
+                    mock.patch.object(itf_forwarding, "execute", execute), \
+                    mock.patch.object(d12_known, "load", return_value=(entries or {}, "")):
+                out = Path(temp)
+                manifest = out / "plan.json"
+                manifest.write_text(json.dumps({
+                    "cases": plan, "fixture_sha256": dict.fromkeys(itf_forwarding.FILES, "0" * 64),
+                    "signatures": dict.fromkeys(plan, "")}))
+                failed = itf_forwarding.run(out, manifest, out / "itf")
+                results = {row["entry"]: measurement_error(row["entry"], row, set())
+                           for row in itf_forwarding.receipts(out / "itf", set(plan))}
+                self.assertEqual(itf_forwarding.receipts(out / "itf", set()), [])
+                text = next((out / "itf").glob("*SLSeek_SetLoop.txt"))
+                text.write_text(text.read_text().replace(" OK  ]", " NO  ]"))
+                lost = [row["status"] for row in itf_forwarding.receipts(
+                    out / "itf", {"itf:libOpenSLES:SLSeek::SetLoop"})]
+                self.assertEqual(lost, ["error"])
+                return failed, results
+
+        self.assertEqual(job(), (False, dict.fromkeys(plan)))
+        self.assertTrue(job(controls=False)[0])
+        failed, results = job(broken={wrong})
+        self.assertTrue(failed)
+        self.assertTrue(results.pop(wrong).startswith("Unverified: "))
+        self.assertEqual(results, dict.fromkeys(set(plan) - {wrong}))
+        # A registered known error lets the job pass and never counts as tested.
+        code, text = raw(wrong, lambda i: [*good[:-1], 3])
+        receipt = itf_forwarding.measure(text, wrong, plan[wrong], code)[1]
+        failed, results = job(broken={wrong}, entries={wrong: {"receipt": receipt}})
+        self.assertFalse(failed)
+        self.assertTrue(results[wrong].startswith("Unverified: "))
+        self.assertTrue(job(entries={wrong: {"receipt": receipt}})[0])
+
     def test_d12_known_wrong_jni_case_reaches_the_c9_gate(self):
         import d12_known
         sys.path.insert(0, str(Path(__file__).parent / "mock"))
@@ -1957,8 +2122,8 @@ class CoveragePolicy(unittest.TestCase):
         for script in ("c9_jni.py", "c9_procs.py"):
             self.assertLess(install, action.index("tests/android/mock/" + script))
         jni = jni_cases()
-        self.assertEqual(len(jni), 267)
-        self.assertEqual(sum(k.startswith("forward:") for k in jni), 33)
+        self.assertEqual(len(jni), 299)
+        self.assertEqual(sum(k.startswith("forward:") for k in jni), 65)
         self.assertEqual(sum(k.startswith("jnienv:") for k in jni), 229)
         self.assertEqual(sum(k.startswith("javavm:") for k in jni), 5)
         source = generated()
@@ -2039,6 +2204,40 @@ class CoveragePolicy(unittest.TestCase):
         with self.assertRaises(ValueError): parse(unsupported+raw,key,spec,0)
         with self.assertRaises(ValueError): parse(unsupported,key,spec,1)
 
+    def test_extra_forwards_use_the_product_rows_and_real_signatures(self):
+        sys.path.insert(0, str(Path(__file__).parent / "mock"))
+        from unittest import mock
+        import derived, extra_forwards
+        from c9_receipts import negative_ok
+        from coverage import extra_tables
+        here = Path(__file__).resolve().parent
+        bt = here.parents[1] / "src/binary_translation"
+        api = here.parents[1] / "src/native_bridge_support/android_api"
+        cases = extra_forwards.cases()
+        self.assertEqual(len(cases), 32)
+        extra, _ = extra_tables(bt)
+        self.assertEqual(set(cases), {f"forward:{lib}:{name}" for lib in extra_forwards.TABLES for name in extra[lib]}
+                         - derived.keys())
+        self.assertLessEqual(set(cases), names((here / "checked.txt").read_text(), "checked")
+                             | names((here / "not-yet-tested.txt").read_text(), "pending"))
+        text = extra_forwards.source(api)
+        for key, spec in {**cases, **extra_forwards.CONTROLS}.items():
+            suite, test = spec["test"].split(".")
+            self.assertEqual(len(re.findall(rf"^TEST\({suite},\s*{test}\)", text, re.M)), 1, key)
+            self.assertIn(f'"{key}"', text)
+        # A signature that the ARM64 library does not have is refused.
+        for lib, name, wrong in (("libnativehelper", "jniThrowIOException", ("int", "JNIEnv*", "const char*")),
+                                 ("libnativehelper", "jniCreateString", ("jstring", "JNIEnv*", "const jchar*")),
+                                 ("libwebviewchromium_plat_support", "_ZN7android17GraphicBufferImpl7ReleaseEl",
+                                  ("int", "int64_t"))):
+            with (self.subTest(name=name), mock.patch.dict(extra_forwards.PLAIN[lib], {name: wrong}),
+                  self.assertRaisesRegex(ValueError, "another signature")):
+                extra_forwards.verify(api)
+        swap = extra_forwards.CONTROLS["negative:extra_swap"]
+        want, got = [5, 1013, 3, 4, 1, 9], [5, 1013, 4, 3, 1, 9]
+        for actual, rejected in ((got, True), (want, False), ([5, 1013, 4, 4, 1, 9], False), ([5, 1013, 4, 3, 1, 8], False)):
+            self.assertEqual(negative_ok({"status": "mismatch", "expected": [want] * 2, "actual": [actual] * 2}, swap), rejected)
+
     def test_c9_all_generated_cpp_lexical_guards(self):
         sys.path.insert(0, str(Path(__file__).parent / "mock"))
         from c9_jni import fixture_sources as jni_sources
@@ -2050,7 +2249,7 @@ class CoveragePolicy(unittest.TestCase):
         api = root / "src/native_bridge_support/android_api"
         # Exact texts used by hosted Soong generation, including the copied
         # product prefixes, shared headers and every disjoint generated TU.
-        self.assertEqual(validate_cpp_sources(jni_sources(bt)), 5)
+        self.assertEqual(validate_cpp_sources(jni_sources(bt)), 8)
         counts = {"egl0": 21, "egl1": 21, "vulkan": 6}
         for group in GROUPS:
             with self.subTest(group=group):
@@ -2099,7 +2298,7 @@ class CoveragePolicy(unittest.TestCase):
         # Registered candidates are in the checked list; the two ANGLE
         # entries were measured before them.
         platform = {k for k, v in catalog.items() if v[1] == "platform-specific"}
-        self.assertEqual(len(platform), 58)
+        self.assertEqual(len(platform), 61)
         prior_pending = pending | platform | C9_ANGLE
         prior_checked = checked - C9_ANGLE
         check_catalog_partition(catalog, prior_pending, prior_checked, excluded_graphics(""))
@@ -2172,9 +2371,9 @@ class CoveragePolicy(unittest.TestCase):
                 for relative in inputs:
                     if relative!=proxy/"Android.bp":
                         self.assertEqual((libs/relative).read_bytes(),(root/relative).read_bytes())
-        self.assertEqual(len(candidates),598)
+        self.assertEqual(len(candidates),599)
         self.assertEqual(sum(spec["vectors"] for group in GROUPS for key,spec in case_specs(group).items()
-                             if "#" not in key),2726)
+                             if "#" not in key),2728)
         self.assertEqual(len(scenarios),5)
         self.assertTrue({k.partition("#")[0] for k in scenarios} <= candidates)
         self.assertTrue(candidates <= pending | checked)
@@ -2450,7 +2649,8 @@ class CoveragePolicy(unittest.TestCase):
         inputs += [proxy / "Android.bp"]
         inputs += [p.relative_to(root) for p in (root / proxy).glob("digitalis_extra_*_trampolines.cc")]
         import d12_env
-        inputs += [api / p for p in d12_env.inputs()]
+        import extra_forwards
+        inputs += [api / p for p in (*d12_env.inputs(), *extra_forwards.inputs())]
         inputs += [api / lib / TABLE for lib in ("libEGL", "libvulkan")]
         inputs += [api / "libEGL/proxy" / x for x in
                    ("egl_trampolines.cc", "opengl_trampolines-inl.h")]
@@ -2468,7 +2668,7 @@ class CoveragePolicy(unittest.TestCase):
             self.assertLessEqual(len(matches), 1)
             return re.findall(r'"([^"]+)"', matches[0]) if matches else []
 
-        sizes = {"jni": (267, 5, 2), "egl0": (1722, 21, 5),
+        sizes = {"jni": (299, 8, 4), "egl0": (1722, 21, 5),
                  "egl1": (1722, 21, 5), "vulkan": (231, 6, 5)}
         for group in ("jni", *GROUPS):
             with self.subTest(group=group), tempfile.TemporaryDirectory() as temp:
