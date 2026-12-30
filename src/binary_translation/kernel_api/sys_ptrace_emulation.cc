@@ -68,10 +68,12 @@ int PtraceForGuest(int int_request, pid_t pid, void* addr, void* data) {
     case PTRACE_POKETEXT:
       return ptrace(request, pid, addr, data);
     case PTRACE_GETSIGINFO:
-      TRACE("not implemented: ptrace(PTRACE_GETSIGINFO, ...)");
-      errno = EPERM;
-      return -1;
+      // siginfo_t is the same for the guest. Only what the host says about its own instructions is
+      // not translated: si_addr of SIGILL, SIGTRAP and SIGFPE, and the number in SIGSYS.
+      return ptrace(request, pid, 0, data);
     case PTRACE_GETREGSET:
+      // The kernel only knows the host registers of the tracee. The guest's are in its ThreadState,
+      // and out of date there while it runs translated code.
       TRACE("not implemented: ptrace(PTRACE_GETREGSET, ...)");
       if (data) {
         // Even in case of error, kernel sets iov_len to amount of data written.
