@@ -45,6 +45,9 @@
 #include "berberis/guest_os_primitives/guest_signal.h"
 #include "berberis/guest_os_primitives/guest_thread.h"
 #include "berberis/guest_os_primitives/guest_thread_manager.h"
+// region digitalis
+#include "berberis/guest_os_primitives/store_to_guest.h"
+// endregion
 #include "berberis/guest_os_primitives/syscall_numbers.h"
 #include "berberis/guest_state/guest_addr.h"
 #include "berberis/guest_state/guest_state_opaque.h"
@@ -66,6 +69,38 @@
 #endif
 
 namespace berberis {
+
+// region digitalis
+#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64) && defined(__x86_64__)
+// See store_to_guest.h. Only the first two instructions can fault.
+extern "C" __attribute__((__visibility__("hidden"))) const char berberis_StorePairToGuest_second[];
+extern "C" __attribute__((__visibility__("hidden"))) const char berberis_StorePairToGuest_failed[];
+
+__asm__(
+    R"(
+   .pushsection .text
+   .globl berberis_StorePairToGuest
+   .hidden berberis_StorePairToGuest
+   .type berberis_StorePairToGuest, @function
+   .balign 16
+berberis_StorePairToGuest:
+   movq %rsi, (%rdi)
+   .globl berberis_StorePairToGuest_second
+   .hidden berberis_StorePairToGuest_second
+berberis_StorePairToGuest_second:
+   movq %rdx, 8(%rdi)
+   movl $1, %eax
+   ret
+   .globl berberis_StorePairToGuest_failed
+   .hidden berberis_StorePairToGuest_failed
+berberis_StorePairToGuest_failed:
+   xorl %eax, %eax
+   ret
+   .size berberis_StorePairToGuest, .-berberis_StorePairToGuest
+   .popsection
+)");
+#endif
+// endregion
 
 namespace {
 
@@ -187,6 +222,22 @@ void SetHostRegIP(ucontext_t* ucontext, uintptr_t addr) {
 // already handling one (e.g. breakpad's signal handler itself faulted).
 // Used purely for diagnostics — does not change recovery behaviour.
 static thread_local int g_handle_host_signal_depth = 0;
+
+#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64) && defined(__x86_64__)
+// If this is a fault of one of the stores in berberis_StorePairToGuest, has it return false.
+bool RecoverStorePairToGuest(int sig, const siginfo_t* info, ucontext_t* ucontext) {
+  if ((sig != SIGSEGV && sig != SIGBUS) || !SI_FROMKERNEL(info)) {
+    return false;
+  }
+  const uintptr_t pc = GetHostRegIP(ucontext);
+  if (pc != reinterpret_cast<uintptr_t>(&berberis_StorePairToGuest) &&
+      pc != reinterpret_cast<uintptr_t>(berberis_StorePairToGuest_second)) {
+    return false;
+  }
+  SetHostRegIP(ucontext, reinterpret_cast<uintptr_t>(berberis_StorePairToGuest_failed));
+  return true;
+}
+#endif
 // endregion
 
 // Can be interrupted by another HandleHostSignal!
@@ -202,6 +253,15 @@ void HandleHostSignal(int sig, siginfo_t* info, void* context) {
         std::bit_cast<void*>(GetHostRegIP(ucontext)),
         info->si_addr,
         depth);
+
+  // region digitalis
+#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64) && defined(__x86_64__)
+  if (RecoverStorePairToGuest(sig, info, ucontext)) {
+    --g_handle_host_signal_depth;
+    return;
+  }
+#endif
+  // endregion
 
   bool attached;
   GuestThread* thread = AttachCurrentThread(false, &attached);

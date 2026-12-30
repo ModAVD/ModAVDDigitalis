@@ -47,6 +47,7 @@
 
 #include "berberis/guest_os_primitives/gen_syscall_numbers.h"
 #include "berberis/guest_os_primitives/scoped_pending_signals.h"
+#include "berberis/guest_os_primitives/store_to_guest.h"
 #include "berberis/runtime_library/runtime_library.h"
 
 #include "epoll_emulation.h"
@@ -286,15 +287,18 @@ void RunGuestSyscall(ThreadState* state) {
   // the host vDSO and avoid kernel entry (measured ~365ns -> ~70ns per call, a
   // 5x win on a clock_gettime-bound loop). We call the wrapper into a host-local
   // buffer (so the vDSO never dereferences a guest pointer) and then copy the
-  // result into guest memory via ToHostAddr. The arm64 and x86_64 timespec
+  // result into guest memory. The arm64 and x86_64 timespec
   // and timeval layouts are identical under LP64. A null/absent guest pointer falls
   // through to the normal kernel path, which returns EFAULT rather than crashing.
   if (guest_nr == kGuestNrClockGettime && state->cpu.x[1] != 0) {
     struct timespec ts;
     int r = clock_gettime(static_cast<clockid_t>(state->cpu.x[0]), &ts);
     if (r == 0) {
-      *ToHostAddr<struct timespec>(state->cpu.x[1]) = ts;
-      state->cpu.x[0] = 0;
+      static_assert(sizeof(ts) == 16 && sizeof(ts.tv_sec) == 8 && sizeof(ts.tv_nsec) == 8);
+      state->cpu.x[0] = berberis_StorePairToGuest(
+                            ToHostAddr<void>(state->cpu.x[1]), ts.tv_sec, ts.tv_nsec)
+                            ? 0
+                            : -EFAULT;
     } else {
       state->cpu.x[0] = -errno;
     }
