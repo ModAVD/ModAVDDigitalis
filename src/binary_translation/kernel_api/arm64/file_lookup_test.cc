@@ -9,6 +9,7 @@
 #include <sys/stat.h>
 #include <sys/time.h>
 #include <sys/types.h>
+#include <sys/utsname.h>
 #include <unistd.h>
 
 #include <cstdint>
@@ -243,6 +244,21 @@ TEST_F(Arm64BadPointerTest, Gettimeofday) {
     EXPECT_EQ(Call(kGuestGettimeofday, &now, bad), -EFAULT);
     // The kernel does this one.
     EXPECT_EQ(Call(kGuestGettimeofday, nullptr, bad), -EFAULT);
+  }
+}
+
+TEST_F(Arm64BadPointerTest, Uname) {
+  constexpr uint64_t kGuestUname = 160;
+  struct utsname host, guest;
+  char* const last = end() - sizeof(guest);
+  ASSERT_EQ(uname(&host), 0);
+  EXPECT_EQ(Call(kGuestUname, last), 0);
+  memcpy(&guest, last, sizeof(guest));
+  EXPECT_STREQ(guest.sysname, host.sysname);
+  EXPECT_STREQ(guest.release, host.release);
+  EXPECT_STREQ(guest.machine, "aarch64");
+  for (char* bad : {last + 1, end(), static_cast<char*>(nullptr)}) {
+    EXPECT_EQ(Call(kGuestUname, bad), -EFAULT);
   }
 }
 

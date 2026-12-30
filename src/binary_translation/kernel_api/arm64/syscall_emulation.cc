@@ -33,6 +33,7 @@
 #include <optional>
 
 #include "berberis/base/config_globals.h"
+#include "berberis/base/copy_user.h"
 #include "berberis/base/gettid.h"
 #include "berberis/base/macros.h"
 #include "berberis/base/scoped_errno.h"
@@ -389,8 +390,8 @@ void RunGuestSyscall(ThreadState* state) {
     if (r == 0) {
       strncpy(uts.machine, "aarch64", sizeof(uts.machine) - 1);
       uts.machine[sizeof(uts.machine) - 1] = '\0';
-      *ToHostAddr<struct utsname>(state->cpu.x[0]) = uts;
-      state->cpu.x[0] = 0;
+      const bool copied = CopyToUser(ToHostAddr<void>(state->cpu.x[0]), &uts, sizeof(uts));
+      state->cpu.x[0] = copied ? 0 : -errno;
     } else {
       state->cpu.x[0] = -errno;
     }
