@@ -1101,7 +1101,8 @@ built from `binfmt-runner-main.cc` of the same commit.
 ### Tests outside this suite
 
 `elsewhere.tsv` names entries that another test establishes, with the assertion that
-does it. `elsewhere.py` checks in every run that the assertion is still in that test.
+does it. `elsewhere.py` checks in every run that the assertion is still in that test,
+for a GoogleTest case between its own braces.
 For a unit test of the translator it reads the report of the component job of the
 same run. For an Android item it wants the item in `tests/android/checked.txt`; the
 Android summary measures each of those again in the same run, and `all-checks` needs
@@ -1120,7 +1121,12 @@ what they left behind (`upstream_programs.py`).
   measured on Android instead, see `elsewhere.tsv`. Left out are the tests of
   `tests/android/upstream/deferred.tsv` and `File.Getdents` and `File.FdPrintf`,
   which are about 32-bit system calls and symbols.
-- Upstream's `inline_asm_tests`, 860 tests with their own expected values.
+- Upstream's `inline_asm_tests`, 860 tests with their own expected values, and a few
+  with parameters. Each of the two programs runs all its tests in one process, and
+  only that run counts. A test that fails there is run once more in a process of its
+  own. The message shows that result too, but it changes nothing. A program that
+  crashes, runs out of time or exits with another status than its results call for is
+  an error of its own, `inline_asm_tests.all`.
 - CoreMark, unchanged, from https://github.com/eembc/coremark at the commit in
   `build-upstream.sh` (Apache-2.0, with its own terms for published scores). Its four
   documented checksums have to be right and the final one has to be the one of the ARM

@@ -177,8 +177,10 @@ def run(args):
     planned = plan()
     for program in WHOLE:
         one(program, "all", 600)
-        for case, state in results_of(out, receipts, program, planned[program]).items():
-            if state != PASSED:
+        # Once more in a process of its own, to show whether the cases before it matter.
+        # That never changes the result, see whole_results.
+        for case, state in whole_results(out, receipts, program, planned[program]).items():
+            if case != "all" and state != PASSED:
                 one(program, case, 60)
     for case in [*planned[SINGLE], CONTROL]:
         one(SINGLE, case, 60)
@@ -202,36 +204,74 @@ def ending(code):
     return f"signal {-code}" if code < 0 else f"exit {code}"
 
 
-def results_of(out, receipts, program, cases):
-    """What the result files of GoogleTest say about these cases."""
+def recorded(out, name):
+    """case -> state, for every case in the result file of one process. Empty without a file."""
+    try:
+        rows = [row for row in ET.parse(out / (name + ".xml")).iter("testcase") if row.get("status") == "run"]
+    except (OSError, ET.ParseError):
+        return {}
     result = {}
-    everything = {}
-    for case in ("all", *cases):
-        name = f"{program}.{case}"
-        if name not in receipts["exits"]:
-            continue
-        code = receipts["exits"][name]
-        try:
-            rows = [row for row in ET.parse(out / (name + ".xml")).iter("testcase") if row.get("status") == "run"]
-        except (OSError, ET.ParseError):
-            rows = []
-        for row in rows:
-            key = f"{row.get('classname')}.{row.get('name')}"
-            failures = [" ".join(f.get("message", "").split("\n", 1)[-1].split()) for f in row.findall("failure")]
-            if failures:
-                state = "failed: " + " / ".join(failures)
-            elif row.get("result") != "completed" or row.find("skipped") is not None:
-                state = f"not completed: {row.get('result')}"
-            elif case != "all" and code != 0:
-                state = ending(code)
-            else:
-                state = PASSED
-            everything[key] = state
-        if case != "all" and case not in everything:
-            everything[case] = ending(code)
-    for case in cases:
-        result[case] = everything.get(case, "no result")
+    for row in rows:
+        failures = [" ".join(f.get("message", "").split("\n", 1)[-1].split()) for f in row.findall("failure")]
+        if failures:
+            state = "failed: " + " / ".join(failures)
+        elif row.get("result") != "completed" or row.find("skipped") is not None:
+            state = f"not completed: {row.get('result')}"
+        else:
+            state = PASSED
+        result[f"{row.get('classname')}.{row.get('name')}"] = state
     return result
+
+
+def expected_exit(states):
+    return 1 if any(state.startswith("failed: ") for state in states) else 0
+
+
+def result_alone(out, receipts, program, case):
+    """The result of a case that had a process of its own."""
+    name = f"{program}.{case}"
+    if name not in receipts["exits"]:
+        return "no result"
+    code = receipts["exits"][name]
+    state = recorded(out, name).get(case)
+    if state is None:
+        return ending(code) if code != 0 else "no result"
+    if code == expected_exit([state]):
+        return state
+    return ending(code) if state == PASSED else f"{state}; {ending(code)}"
+
+
+def whole_results(out, receipts, program, cases):
+    """The results of a program that ran all its cases in one process, and as "all" how that process ended.
+
+    Only this one process counts. A case that failed in it and passes alone has failed:
+    the cases before it are what makes the difference, such as code that is translated
+    already. Without a result file the cases show what they do alone, and "all" is wrong.
+    """
+    name = f"{program}.all"
+    code = receipts["exits"].get(name, "no result")
+    states = recorded(out, name)
+    if not states:
+        result = {case: result_alone(out, receipts, program, case) for case in cases}
+        return {**result, "all": ending(code) if code != 0 else "no result"}
+    result = {case: states.get(case, "no result") for case in cases}
+    problems = []
+    if code != expected_exit(states.values()):
+        failed = sum(state.startswith("failed: ") for state in states.values())
+        problems.append(f"{ending(code)} with {failed} failed tests")
+    # Tests with parameters, whose names are not in the source.
+    problems += [f"{case} {state}" for case, state in sorted(states.items()) if case not in result and state != PASSED]
+    return {**result, "all": "; ".join(problems) or PASSED}
+
+
+def alone(out, name, state):
+    """For the message about a wrong case of a whole program: what it does in a process of its own."""
+    program, _, case = name.partition(".")
+    receipts = json.loads((out / "receipts.json").read_text())
+    if program not in WHOLE or case == "all" or name not in receipts["exits"]:
+        return ""
+    other = result_alone(out, receipts, program, case)
+    return "" if other == state else f" (alone: {other})"
 
 
 def coremark_state(out, receipts, job, reference=None):
@@ -279,8 +319,9 @@ def judge(out, reference=None):
     receipts = json.loads((out / "receipts.json").read_text())
     states = {}
     for program, cases in plan().items():
-        states.update({f"{program}.{case}": state
-                       for case, state in results_of(out, receipts, program, cases).items()})
+        results = (whole_results(out, receipts, program, cases) if program in WHOLE else
+                   {case: result_alone(out, receipts, program, case) for case in cases})
+        states.update({f"{program}.{case}": state for case, state in results.items()})
     states["coremark"] = coremark_state(out, receipts, "coremark", reference and coremark_final(reference))
     jobs = zlib_jobs()
     for job, (argument, data) in jobs.items():
@@ -289,7 +330,7 @@ def judge(out, reference=None):
             if reference and argument != "d" and (out / (job + ".out")).read_bytes() != (reference / (job + ".out")).read_bytes():
                 states["zlib." + job] = "other compressed bytes than on ARM"
     # The controls go the same way and have to be refused.
-    control = results_of(out, receipts, SINGLE, [CONTROL])[CONTROL]
+    control = result_alone(out, receipts, SINGLE, CONTROL)
     states["control.test"] = PASSED if control == CONTROL_RESULT else f"not refused as expected: {control}"
     control = coremark_state(out, receipts, "coremark-control")
     states["control.coremark"] = PASSED if "seedcrc is" in control else f"not refused as expected: {control}"
@@ -322,9 +363,10 @@ def known_results(here):
 def item_results():
     """Item -> the result names that it stands on."""
     planned = plan()
-    result = {item: [f"{program}.{case}" for case in cases] for item, (program, cases) in items().items()}
+    result = {item: [f"{program}.{case}" for case in (*cases, *(["all"] if program in WHOLE else []))]
+              for item, (program, cases) in items().items()}
     result["target/ndk_program_tests_static"] = [f"{SINGLE}.{case}" for case in planned[SINGLE]]
-    result["target/inline_asm_tests"] = [f"{program}.{case}" for program in WHOLE for case in planned[program]]
+    result["target/inline_asm_tests"] = [f"{program}.{case}" for program in WHOLE for case in (*planned[program], "all")]
     result["real/coremark"] = ["coremark"]
     result["real/zlib"] = [f"zlib.compress-{level}" for level in LEVELS] + ["zlib.decompress"]
     return result
@@ -356,7 +398,8 @@ def coverage(reports, here=HERE):
             elif state == (PASSED if side == "native" else known.get(("native", name), PASSED)):
                 states[name] = PASSED
             else:
-                errors.append(f"whole programs, {side} {name}: {state}")
+                note = alone(reports / f"programs-whole-{side}", name, state)
+                errors.append(f"whole programs, {side} {name}: {state}{note}")
                 states[name] = "failed"
     for key in sorted(known.keys() - seen):
         if sides[key[0]]:

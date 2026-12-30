@@ -4,7 +4,8 @@
 host: a unit test of the component job. Its report from the same run is read here.
 android: an item of tests/android/checked.txt. The Android summary of the same run
 measures each of those again, and all-checks needs both summaries.
-In both cases the assertion named in the list still has to be in that test.
+In both cases the assertion named in the list still has to be in that test. For a
+GoogleTest case that means between its own braces, and not in a comment.
 """
 from pathlib import Path
 import re
@@ -32,13 +33,17 @@ def rows(path):
     return result
 
 
+def without_comments(text):
+    return re.sub(r"/\*.*?\*/|//[^\n]*", "", text, flags=re.S)
+
+
 def test_body(text, case):
-    """The source text of one unit test, up to the next one."""
+    """What is between the braces of one test. Its last one is the first at the start of a line."""
     group, name = case.split(".")
-    parts = re.split(rf"^TEST(?:_F)?\(\s*{group}\s*,\s*{name}\s*\)", text, flags=re.M)
-    if len(parts) != 2:
-        raise ValueError(f"{case} is there {len(parts) - 1} times")
-    return re.split(r"^TEST(?:_F)?\(", parts[1], flags=re.M)[0]
+    bodies = re.findall(rf"^TEST(?:_F)?\(\s*{group}\s*,\s*{name}\s*\)\s*\{{(.*?)^\}}", text, re.M | re.S)
+    if len(bodies) != 1:
+        raise ValueError(f"{case} is there {len(bodies)} times")
+    return bodies[0]
 
 
 def flat(text):
@@ -47,12 +52,15 @@ def flat(text):
 
 def assertion_problem(row, repository):
     try:
-        text = (repository / row["source"]).read_text(encoding="utf-8")
-        if row["kind"] == "host":
-            text = test_body(text, row["cases"][0])
+        text = without_comments((repository / row["source"]).read_text(encoding="utf-8"))
+        # Android items without such a name are programs and app cases with a source of their own.
+        tests = [case.split(":")[-1] for case in row["cases"] if re.search(r"(^|:ndk:)\w+\.\w+$", case)]
+        places = [test_body(text, case) for case in tests] or [text]
     except (OSError, ValueError) as error:
         return str(error)
-    return None if flat(row["assertion"]) in flat(text) else f"{row['source']} no longer has {row['assertion']!r}"
+    if any(flat(row["assertion"]) in flat(place) for place in places):
+        return None
+    return f"{' and '.join(tests) or row['source']} no longer has {row['assertion']!r}"
 
 
 def host_result(report, case):
@@ -79,7 +87,7 @@ def file_problem(item, row, repository):
     source = repository / "src/binary_translation" / item.removeprefix("upstream/")
     if source != repository / row["source"]:
         return f"{row['source']} is not the file of this item"
-    text = re.sub(r"/\*.*?\*/|//[^\n]*", "", source.read_text(encoding="utf-8"), flags=re.S)
+    text = without_comments(source.read_text(encoding="utf-8"))
     there = {f"upstream-case:ndk:{group}.{name}" for group, name in
              re.findall(r"\bTEST(?:_F)?\(\s*(\w+)\s*,\s*(\w+)\s*\)", text)}
     deferred = {line.split("\t")[0] for line in names(repository / "tests/android/upstream/deferred.tsv")}
