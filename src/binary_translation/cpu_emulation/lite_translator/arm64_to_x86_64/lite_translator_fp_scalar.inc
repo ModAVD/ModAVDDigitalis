@@ -484,6 +484,56 @@
     }
   }
 
+  // FCVTAS/FCVTAU of an S or D input, see GetFcvtAwayRange. `helper` handles
+  // everything outside of that range but zeros. It must leave the result in the
+  // register it is given, which is the one returned here.
+  template <typename Helper>
+  Register EmitFcvtAway(unsigned rn, bool is_double, bool wide, bool is_unsigned, Helper helper) {
+    SimdRegister value = AllocTempSimdReg();
+    Register result = AllocTempReg();
+    if (!success()) return result;
+    const FcvtAwayRange range = GetFcvtAwayRange(is_double, wide, is_unsigned);
+    const int32_t offset = VRegOffset(rn);
+    auto* special = as_.MakeLabel();
+    auto* done = as_.MakeLabel();
+    as_.Movl(result, {.base = as_.rbp, .disp = offset + (is_double ? 4 : 0)});
+    if (!is_unsigned) as_.Andl(result, int32_t{0x7fffffff});
+    as_.Subl(result, range.first);
+    as_.Cmpl(result, range.size);
+    as_.Jcc(Condition::kAboveEqual, *special);
+    if (is_double) {
+      as_.Movsd(value, {.base = as_.rbp, .disp = offset});
+      as_.Cvttsd2siq(as_.rax, value);
+      as_.Addsd(value, value);
+      as_.Cvttsd2siq(result, value);
+    } else {
+      as_.Movss(value, {.base = as_.rbp, .disp = offset});
+      as_.Cvttss2siq(as_.rax, value);
+      as_.Addss(value, value);
+      as_.Cvttss2siq(result, value);
+    }
+    if (wide) {
+      as_.Subq(result, as_.rax);
+    } else {
+      as_.Subl(result, as_.rax);
+    }
+    as_.Jmp(*done);
+
+    // Doubling the bits drops the sign, and leaves the result for a zero.
+    as_.Bind(special);
+    if (is_double) {
+      as_.Movq(result, {.base = as_.rbp, .disp = offset});
+      as_.Addq(result, result);
+    } else {
+      as_.Movl(result, {.base = as_.rbp, .disp = offset});
+      as_.Addl(result, result);
+    }
+    as_.Jcc(Condition::kZero, *done);
+    helper(result);
+    as_.Bind(done);
+    return result;
+  }
+
   void FpIntConversion(const Decoder::FpIntConvArgs& args) {
     // JIT support for FMOV GP↔FP conversions
     uint8_t rmode = args.rmode;
@@ -1042,7 +1092,19 @@
 
     // FCVTAS/FCVTAU update FPSR even for WZR/XZR. The helper writes the
     // context, so refresh any live mapping of the destination afterwards.
-    if (rmode == 0 && (opcode == 4 || opcode == 5) && args.ftype != 2) {
+    if (rmode == 0 && (opcode == 4 || opcode == 5) && args.ftype < 2) {
+      Register result =
+          EmitFcvtAway(args.rn, args.ftype == 1, args.sf, opcode == 5, [&](Register value) {
+            CallFpHelper(RunFcvtAway, PackFcvtAwayArgs(args), CaptureCallerSavedRegs());
+            if (args.rd != 31) {
+              const int32_t offset = offsetof(ThreadState, cpu.x[0]) + args.rd * 8;
+              as_.Movq(value, {.base = as_.rbp, .disp = offset});
+            }
+          });
+      if (args.rd != 31) SetRegNoRename(args.rd, result);
+      return;
+    }
+    if (rmode == 0 && (opcode == 4 || opcode == 5) && args.ftype == 3) {
       CallFpHelper(RunFcvtAway, PackFcvtAwayArgs(args), CaptureCallerSavedRegs());
       if (args.rd != 31 && IsRegMappingEnabled() && gp_maintainer_.IsMapped(args.rd)) {
         const Register dst = gp_maintainer_.GetMapped(args.rd);

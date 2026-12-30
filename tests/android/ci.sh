@@ -78,7 +78,7 @@ elif [[ "$ANDROID_SHARD" == program ]]; then
   tar xzf "$ref/programs-reference.tar.gz" -C "$ref"
   (cd "$ref/reference" && sha256sum --quiet -c SHA256SUMS)
   python3 -I tests/android/app_check.py --component "${zips[0]}" \
-    --program-reference "$ref/reference" --report "$out/receipt.json"
+    --program-reference "$ref/reference" --d12-program-artifacts "$RUNNER_TEMP/android-apk" --report "$out/receipt.json"
   exit
 elif [[ "$ANDROID_SHARD" == upstream-* ]]; then
   python3 -I tests/android/app_check.py --component "${zips[0]}" --upstream-suite "${ANDROID_SHARD#upstream-}" \

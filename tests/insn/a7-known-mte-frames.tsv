@@ -1,5 +1,4 @@
 # SPDX-License-Identifier: Apache-2.0
-# IRG with every tag excluded. Physical Arm and QEMU agree on tag 0; all three guest modes return the
-# source register unchanged. The trailing BRK reports TRAP_BRKPT.
+# MTE frames where physical Arm and QEMU agree and all three guest modes differ. None now: IRG with every tag
+# excluded returns tag 0. Active only through a line in ../known-failures.txt, which also gives the number of rows.
 # word, both references (X0:NZCV:intact per input), complete guest frame (tab separated)
-9ac21020	0000000000004200:a0000000:1 0000000000004204:a0000000:1 00000000000041fc:a0000000:1 0000000000004210:a0000000:1	hwcap=0 cpuinfo=-1 0100000000004200:a0000000:0 0400000000004204:a0000000:0 07000000000041fc:a0000000:0 0a00000000004210:a0000000:0 runs=1 | observed-signo=5 observed-code=1 pc-offset=4 addr-matches-pc=1

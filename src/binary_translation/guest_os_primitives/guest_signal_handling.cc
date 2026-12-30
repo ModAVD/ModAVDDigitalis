@@ -24,6 +24,10 @@
 #include <mutex>
 // region digitalis
 #include <android/log.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+
+#include <cstdint>
 #if defined(__x86_64__)
 #include <xmmintrin.h>
 #endif
@@ -95,14 +99,43 @@ std::mutex* GetSignalActionsGuardMutex() {
 
 // region digitalis
 #if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
+void HandleHostSignal(int sig, siginfo_t* info, void* context);
+
+// The kernel resets a one-shot action on signal entry, together with choosing it. Only the handler
+// changes, the flags and the mask stay. Call with the lock of the actions.
+bool ResetHandler(GuestSignalAction& entry, int signal) {
+  // In an app some signals, SIGSEGV for one, belong to ART's libsigchain, which passes them on to
+  // the app's action and ignores SA_RESETHAND. So on a device such a handler stays, and here it
+  // has to stay as well: libsigchain would call the null handler. Its sigaction() shows the app's
+  // action, only the kernel knows who gets the signal.
+  uintptr_t kernel_action[4]{};  // The handler comes first, the mask has 8 bytes.
+  if (syscall(SYS_rt_sigaction, signal, nullptr, kernel_action, _NSIG / 8) == 0 &&
+      kernel_action[0] != reinterpret_cast<uintptr_t>(&HandleHostSignal)) {
+    return true;
+  }
+  Guest_sigaction reset = *entry.TryGetGuestAction();
+  reset.guest_sa_sigaction = Guest_SIG_DFL;
+  int error;
+  return entry.Change(signal, &reset, HandleHostSignal, nullptr, &error);
+}
+
 // For ARM64, return a nullable pointer so unclaimed signals get the kernel
 // default action (terminate) instead of CHECK-failing.
-const Guest_sigaction* FindSignalHandler(const GuestSignalActionsTable& signal_actions,
-                                         int signal) {
+// A one-shot action is reset here (see ResetHandler), and *one_shot has the copy to run.
+const Guest_sigaction* TakeSignalHandler(GuestSignalActionsTable& signal_actions,
+                                         int signal,
+                                         Guest_sigaction* one_shot) {
   CHECK_GT(signal, 0);
   CHECK_LE(signal, Guest__KERNEL__NSIG);
   std::lock_guard<std::mutex> lock(*GetSignalActionsGuardMutex());
-  return signal_actions.at(signal - 1).TryGetGuestAction();
+  GuestSignalAction& entry = signal_actions.at(signal - 1);
+  const Guest_sigaction* sa = entry.TryGetGuestAction();
+  if (sa && (sa->sa_flags & SA_RESETHAND)) {
+    *one_shot = *sa;
+    ResetHandler(entry, signal);
+    return one_shot;
+  }
+  return sa;
 }
 #else
 // endregion
@@ -437,13 +470,8 @@ void DeliverInstructionTrap(GuestThread* thread, int signo) {
     if (sa && sa->guest_sa_sigaction != kFatalGuestHandlerStub &&
         !sigismember(blocked.old_mask(), signo)) {
       action = *sa;
-      // The kernel normally resets a one-shot handler on signal entry.
-      if (action.sa_flags & SA_RESETHAND) {
-        Guest_sigaction reset{};
-        int error;
-        if (!entry.Change(signo, &reset, HandleHostSignal, nullptr, &error)) {
-          action = {};
-        }
+      if ((action.sa_flags & SA_RESETHAND) && !ResetHandler(entry, signo)) {
+        action = {};
       }
     }
   }
@@ -649,9 +677,11 @@ void GuestThread::ProcessPendingSignalsImpl() {
 
   siginfo_t* signal_info;
   while ((signal_info = pending_signals_.DequeueSignalUnsafe())) {
-    const Guest_sigaction* sa = FindSignalHandler(*signal_actions_.get(), signal_info->si_signo);
     // region digitalis
 #if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
+    Guest_sigaction one_shot;
+    const Guest_sigaction* sa =
+        TakeSignalHandler(*signal_actions_, signal_info->si_signo, &one_shot);
     // Android 16 converted the host siginfo as the signal was enqueued, so both
     // paths below saw guest values. Upstream converts at dequeue instead, in the
     // branch this one replaces, so convert here -- once, ahead of both paths,
@@ -730,6 +760,7 @@ void GuestThread::ProcessPendingSignalsImpl() {
     }
 #else
     // endregion
+    const Guest_sigaction* sa = FindSignalHandler(*signal_actions_.get(), signal_info->si_signo);
     if (sa->guest_sa_sigaction == kFatalGuestHandlerStub) {
       auto* host_ucontext = pending_signals_.GetUcontext(signal_info);
       CHECK(host_ucontext->has_value());

@@ -580,11 +580,22 @@ class HeavyOptimizerFrontend {
                  uint8_t fbits = 0,
                  bool dest_to_simd = false);
 
+  // FCVTAS/FCVTAU of S or D. Returns the integer, zero-extended from 32 bits if not `wide`.
+  Register EmitFcvtAway(uint8_t rn, bool is_double, bool wide, bool is_unsigned);
+
   //
   // Advanced SIMD (Args-struct forms).
   //
 
-  void EmitFmaFlush(FpRegister a, FpRegister n, FpRegister m, uint32_t kind);
+  // FNMSUB or FMLS .4S. The result replaces the addend a.
+  void EmitFmaFlush(uint8_t rd, FpRegister a, FpRegister n, FpRegister m, uint32_t kind);
+  // One bit for each lane with a nonzero input below 2^-40 (S) or 2^-459 (D).
+  // Only then can a fused multiply-add of the lane be tiny. For D this compares
+  // the upper words only, so inputs from 0x233fffff80000001 on count as 2^-459.
+  [[nodiscard]] Register EmitSmallFmaInputs(FpRegister a,
+                                            FpRegister n,
+                                            FpRegister m,
+                                            bool is_double);
   void EmitSoftFcmla(uint32_t args);
   void EmitFcmla(FpRegister d, FpRegister n, FpRegister m, bool is_double, bool q);
   void AdvSimdFcma(const Decoder::FcmaArgs& args);

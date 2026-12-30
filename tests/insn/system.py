@@ -142,6 +142,7 @@ def inventory(rows):
             w=f"{0x5ac00020 | width<<31 | op<<10:08x}"
             out[w]=Form(("cssc-ctz","cssc-cnt","cssc-abs")[op-6] if op<9 else "dp1-unallocated",CAT_TRAP)
     out["9ac23020"]=Form("pacga-property",CAT_SYS)
+    out["d53bd060"]=Form("mrs",CAT_SYS)  # TPIDRRO_EL0: Linux keeps zero there for 64-bit programs
     for n,op in MTE.items(): out[f"{n:08x}"]=Form("mte-"+op,CAT_TRAP)
     for n in SYS:
         for rt in (0, 30, 31):

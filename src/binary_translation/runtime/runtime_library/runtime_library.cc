@@ -16,9 +16,14 @@
 
 #include "berberis/runtime_library/runtime_library.h"
 
+#include <sys/mman.h>
 #include <sys/syscall.h>
 
+#include <cerrno>
+
+#include "berberis/base/bit_util.h"
 #include "berberis/base/checks.h"
+#include "berberis/base/page_size.h"
 #include "berberis/base/tracing.h"
 #include "berberis/guest_os_primitives/guest_map_shadow.h"
 #include "berberis/guest_os_primitives/guest_thread_manager.h"
@@ -32,6 +37,14 @@ namespace berberis {
 // region digitalis
 namespace {
 HandleNoExecHook g_handle_no_exec_hook = nullptr;
+
+// The kernel reports SEGV_MAPERR for an address without a mapping, and SEGV_ACCERR for a mapping
+// that is not executable.
+bool IsMapped(GuestAddr addr) {
+  unsigned char resident;
+  return mincore(ToHostAddr<void>(AlignDown(addr, kPageSize)), 1, &resident) == 0 ||
+         errno != ENOMEM;
+}
 }  // namespace
 
 void SetHandleNoExecHook(HandleNoExecHook hook) {
@@ -74,7 +87,9 @@ extern "C" __attribute__((used, __visibility__("hidden"))) void berberis_HandleN
   ScopedPendingSignalsDisabler disable_pending_signals(GetGuestThread(*state));
   siginfo_t info{};
   info.si_signo = SIGSEGV;
-  info.si_code = SEGV_ACCERR;
+  // region digitalis
+  info.si_code = IsMapped(GetInsnAddr(cpu)) ? SEGV_ACCERR : SEGV_MAPERR;
+  // endregion
   info.si_addr = ToHostAddr<void>(GetInsnAddr(cpu));
   syscall(SYS_rt_tgsigqueueinfo, GetpidSyscall(), GettidSyscall(), SIGSEGV, &info);
 }

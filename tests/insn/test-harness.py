@@ -279,7 +279,7 @@ def word_list_checks():
                     f"e8000820\tstp\tFEAT_X\tqemu\tvalues {first} {first}\n"):
             table.write_text(bad)
             refused("malformed",known_outcomes.read,table)
-    assert len(known_outcomes.ROWS)==335
+    assert len(known_outcomes.ROWS)==34
     # After a fix: a listed encoding that only QEMU runs may be refused, while its extension is not declared.
     def refusing(entry,fault,**changes):
         row={"word":entry["word"],"pc":entry["pc"],"guest_fault_pc":fault["pc"],"guest_fault_word":fault["word"],"guest_fault_number":4,
@@ -304,7 +304,7 @@ def word_list_checks():
     assert not right(kind=None) and not right(source="native+qemu") and not right(entry={**swp,"key":"19ba82a9-consumer"})
     assert not right(listed={**listed_swp,"outcome":f"values {'0'*64} {'1'*64}"})        # still listed as an error
     assert not known_outcomes.accepts({"guest_fault_number":4},swp,"qemu","value",listed_swp)  # and never as a value
-    assert not any(known_outcomes.expects_undefined(key) for key in known_outcomes.ROWS)
+    assert all(known_outcomes.expects_undefined(key) for key in known_outcomes.ROWS)
     with tempfile.TemporaryDirectory() as tmp:
         table=Path(tmp)/"rows.tsv"
         good="19ba82a9\tswppa\tFEAT_LSE128\tqemu\tundefined\n"
@@ -998,6 +998,13 @@ with tempfile.TemporaryDirectory() as tmp:
     for line in subprocess.check_output(["aarch64-linux-gnu-nm",path/"branch"],text=True).splitlines():
         bits=line.split()
         if len(bits)==3: symbols[bits[2]]=int(bits[0],16)
+    # The heavy tier follows a forward jump for up to 800 bytes, see Fixture.assembly.
+    flow_ends=[]
+    for i,(key,_,chain) in enumerate(entries):
+        if isinstance(chain,dict) and "flow" in chain:
+            if symbols[f"flow_start_{i}"]>=symbols[f"entry_{i}"]:raise AssertionError(f"{key}: forward jump to the flow")
+            flow_ends.append(symbols[f"end_{i}"])
+    if symbols["branch_land0"]-max(flow_ends)<4096:raise AssertionError("landing code close behind a flow")
     worker=check.Worker(["qemu-aarch64","-cpu","max",str(path/"branch")])
     worker.auth_indices={i for i,(_,w,_) in enumerate(entries) if branch.branch_auth.kind(int(w,16))}
     try:

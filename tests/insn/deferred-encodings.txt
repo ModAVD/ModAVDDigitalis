@@ -6,7 +6,8 @@
 9ac20020 subp pending-a7: X0/NZCV match in interpret-only and lite, integrity unresolved, two-gear timeout
 bac20020 subps pending-a7: X0/NZCV match in interpret-only and lite, integrity unresolved, two-gear timeout
 9ac21420 gmi pending-a7: X0/NZCV match in all three modes, integrity unresolved
-# FP8 forms that only QEMU runs. The guest returns another value, last measured with older inputs (run 52261284106).
+# FP8 forms that only QEMU runs. The guest returned another value in run 52261284106. The decoder refuses them since;
+# not measured again yet.
 0e4ef700 synthetic-vector vector-single-reference-value-mismatch-native-unsupported
 0e4ef709 fcvtn vector-single-reference-value-mismatch-native-unsupported
 0e4ef70e synthetic-vector vector-single-reference-value-mismatch-native-unsupported

@@ -261,7 +261,7 @@
       "call_method": "default",
       "comment": "performance optimization",
       "is_compatible": true,
-      "signature": "ippi"
+      "signature": "ippz"
     },
     "native_bridge___cxa_thread_atexit_impl": {
       "call_method": "custom_trampoline",

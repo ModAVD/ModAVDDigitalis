@@ -517,8 +517,6 @@ class SemanticsPlayer {
   // by ±90°" and FCMLA's four-rot table) since exposing every variant via
   // GetSimd*/SetSimd* would mean four method shapes on this template.
   void AdvSimdFcma(const typename Decoder::FcmaArgs& args) {
-    // Do not send overlapping FP8 encodings to half arithmetic. Their
-    // earlier decoder and tier behavior stays separate from this change.
     if (args.u && args.size == 1) {
       const unsigned lanes = args.q ? 8u : 4u;
       if (args.opcode == Decoder::FcmaOpcode::kFcadd) {

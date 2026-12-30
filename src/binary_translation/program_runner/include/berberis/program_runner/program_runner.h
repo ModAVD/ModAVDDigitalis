@@ -21,7 +21,10 @@
 
 namespace berberis {
 
-bool Run(const char* vdso_path,
+// Runs the program at executable_path. argv, including argv[0], goes to the program as it is: its
+// caller may choose any name for argv[0].
+bool Run(const char* executable_path,
+         const char* vdso_path,
          const char* loader_path,
          int argc,
          const char* argv[],
