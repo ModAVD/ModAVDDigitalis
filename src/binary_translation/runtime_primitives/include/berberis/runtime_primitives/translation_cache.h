@@ -88,9 +88,6 @@ struct GuestCodeEntry {
   // read by the promotion owner after acquiring the entry lock.
   IndirectCallProfile* indirect_call_profile = nullptr;
 
-  // Sampled under the shard mutex before promotion. A hint, never a saved PC.
-  GuestAddr return_hint = 0;
-
   // The lowest address behind the guest pc that was updated during the translation in progress.
   GuestAddr updated_from = ~GuestAddr{0};
 };
@@ -187,7 +184,7 @@ class TranslationCache {
 
   // Call when the lite translation of pc has counted to config::kGearCheckPeriod. Returns whether to
   // optimize it now. If not, it counts again.
-  [[nodiscard]] bool IsGearUpDue(GuestAddr pc, GuestAddr return_hint = 0);
+  [[nodiscard]] bool IsGearUpDue(GuestAddr pc);
 
   // The clock starts again every 18 hours. The worst that can happen is that a region has to run
   // more often to gear up.

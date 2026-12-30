@@ -415,12 +415,6 @@ void HeavyOptimizerFrontend::BranchRegister(Register target, bool is_link) {
     return;
   }
   is_uncond_branch_ = true;
-  // Only RET X30. The link register may have changed since region entry.
-  if (!is_link && return_hint_ &&
-      *static_cast<const uint32_t*>(GetInsnPtr(GetInsnAddr())) == 0xd65f03c0) {
-    builder_.Gen<IndirectJump>(target, return_hint_, GuestAddr{0});
-    return;
-  }
   if (is_link && indirect_call_profile_) {
     auto [first, second] = indirect_call_profile_->PredictionsAt(GetInsnAddr());
     if (first) {

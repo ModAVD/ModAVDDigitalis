@@ -225,7 +225,7 @@ void TranslationCache::PutOffGearUp(GuestAddr pc) {
   }
 }
 
-bool TranslationCache::IsGearUpDue(GuestAddr pc, GuestAddr return_hint) {
+bool TranslationCache::IsGearUpDue(GuestAddr pc) {
   Shard& shard = GetShard(pc);
   std::lock_guard lock(shard.mutex);
   auto* entry = shard.LookupGuestCodeEntryUnsafe(pc);
@@ -233,9 +233,6 @@ bool TranslationCache::IsGearUpDue(GuestAddr pc, GuestAddr return_hint) {
     // LockForGearUpTranslation deals with it.
     return true;
   }
-  // Only the lite state is writable here. LockForGearUpTranslation changes
-  // the kind under this same mutex before the optimizer reads the sample.
-  entry->return_hint = return_hint;
   const uint16_t age = GetSeconds() - entry->translation_time;
   if (age >= config::kSteadyRegionSeconds || entry->num_gear_checks + 1 >= kMaxGearChecks) {
     return true;

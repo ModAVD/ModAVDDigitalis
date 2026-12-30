@@ -54,7 +54,6 @@ struct LiteTranslateParams {
   // immutable profile identity and a snapshot of its atomic observations.
   IndirectCallProfile** indirect_call_profile_out = nullptr;
   const IndirectCallProfile* indirect_call_profile = nullptr;
-  GuestAddr return_hint = 0;
 };
 
 std::tuple<bool, GuestAddr> TryLiteTranslateRegion(GuestAddr start_pc,

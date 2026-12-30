@@ -3506,44 +3506,6 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, ProfiledBlrHasMutableSlotFastPaths) {
   for (auto& target : targets) cache->TestingClearStop(ToGuestAddr(target));
 }
 
-TEST_F(Arm64HeavyOptimizerFrontendTest, RetHintChecksActualLinkAndSignals) {
-  if (IsConfigFlagSet(kOptimizedInterRegionABI) ||
-      IsConfigFlagSet(kDisableLinkJumpsBetweenRegions)) {
-    GTEST_SKIP();
-  }
-  static const uint32_t code[] = {0xd65f03c0};  // RET X30
-  static uint32_t targets[2];
-  auto pc = ToGuestAddr(code);
-  auto* cache = TranslationCache::GetInstance();
-  for (auto& target : targets) {
-    ASSERT_TRUE(cache->SetStop(ToGuestAddr(&target)));
-  }
-  MachineCode mc, control;
-  auto [stop, ok, count] = HeavyOptimizeRegion(
-      pc, &mc, {.end_pc = pc + 4, .return_hint = ToGuestAddr(targets)});
-  auto [end, plain, n] = HeavyOptimizeRegion(pc, &control, {.end_pc = pc + 4});
-  ASSERT_TRUE(ok && plain);
-  EXPECT_EQ(stop, end);
-  EXPECT_EQ(count, n);
-  EXPECT_GT(mc.code_offset(), control.code_offset());
-  ScopedExecRegion exec(&mc);
-  for (auto& target : targets) {
-    for (bool pending : {false, true}) {
-      state_.cpu.insn_addr = pc;
-      state_.cpu.x[30] = ToGuestAddr(&target);
-      state_.cpu.flags = CPUState::kFlagCarry;
-      state_.pending_signals_status.store(pending ? kPendingSignalsPresent : kPendingSignalsEnabled);
-      berberis_RunGeneratedCode(&state_, exec.get());
-      EXPECT_EQ(state_.cpu.insn_addr, ToGuestAddr(&target));
-      EXPECT_EQ(state_.cpu.x[30], ToGuestAddr(&target));
-      EXPECT_EQ(state_.cpu.flags, CPUState::kFlagCarry);
-    }
-  }
-  for (auto& target : targets) {
-    cache->TestingClearStop(ToGuestAddr(&target));
-  }
-}
-
 TEST_F(Arm64HeavyOptimizerFrontendTest, BranchRegisterBr) {
   static const uint32_t code[] = {
       MovzHwX(5, 0xBEEF, 0),  // [0] X5 = 0xBEEF (a sentinel target address)

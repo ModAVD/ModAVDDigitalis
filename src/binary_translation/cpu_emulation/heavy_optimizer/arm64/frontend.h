@@ -118,7 +118,6 @@ class HeavyOptimizerFrontend {
         code_(static_cast<const uint8_t*>(params.code ? params.code : ToHostAddr<const void>(pc))),
         pc_(pc),
         indirect_call_profile_(params.indirect_call_profile),
-        return_hint_(params.return_hint),
         success_(true),
         builder_(machine_ir),
         flag_register_(machine_ir->AllocVReg()),
@@ -1426,7 +1425,6 @@ class HeavyOptimizerFrontend {
   const uint8_t* const code_;
   GuestAddr pc_;
   const IndirectCallProfile* indirect_call_profile_;
-  GuestAddr return_hint_;
   bool success_;
   x86_64::MachineIRBuilder builder_;
   MachineReg flag_register_;

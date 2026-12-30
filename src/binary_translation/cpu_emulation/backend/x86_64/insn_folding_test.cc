@@ -1641,40 +1641,6 @@ TEST(InsnFoldingTest, ReadContextFoldingCancelledIfIncreasesMemoryAccesses) {
   ASSERT_EQ(folding_type, FoldingType::kImpossible);
 }
 
-// region digitalis
-#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
-TEST(InsnFoldingTest, ContextReadLiveThroughCopyUnlessOverwritten) {
-  for (bool overwrite : {false, true}) {
-    Arena arena;
-    MachineIR ir(&arena);
-    MachineIRBuilder builder(&ir);
-    auto* bb = ir.NewBasicBlock();
-    auto* next = ir.NewBasicBlock();
-    ir.AddEdge(bb, next);
-    auto read = ir.AllocVReg();
-    auto copy = ir.AllocVReg();
-    auto flags = ir.AllocVReg();
-    builder.StartBasicBlock(bb);
-    builder.Gen<MovqRegOp>(read, {.base = kCPUStatePointer, .disp = 8});
-    builder.Gen<CmplRegImm>(read, 6, flags);
-    builder.Gen<Copy>(copy, read, kMeta<&kGeneralReg64>);
-    if (overwrite) builder.Gen<MovqRegImm>(copy, 42);
-    builder.Gen<Branch>(next);
-    bb->live_out() = {copy};
-    builder.StartBasicBlock(next);
-    next->live_in() = {copy};
-    builder.Gen<MovqOpReg>({.base = kCPUStatePointer, .disp = 16}, copy);
-    builder.Gen<Jump>(kNullGuestAddr);
-
-    FoldInsns(&ir);
-    ASSERT_EQ(CheckMachineIR(ir), kMachineIRCheckSuccess);
-    EXPECT_EQ((*std::next(bb->insn_list().begin()))->opcode(),
-              overwrite ? kMachineOpCmplMemBaseDispImm : kMachineOpCmplRegImm);
-  }
-}
-#endif
-// endregion
-
 // Both blocks read the same slot. What the first one does with the value must neither add to the
 // uses in the second one nor stand for them.
 TEST(InsnFoldingTest, ContextReadUsesAreCountedPerBasicBlock) {
@@ -1710,14 +1676,7 @@ TEST(InsnFoldingTest, ContextReadUsesAreCountedPerBasicBlock) {
     ASSERT_EQ(CheckMachineIR(machine_ir), kMachineIRCheckSuccess);
 
     auto it = std::next(bb1->insn_list().begin(), 2);
-    // region digitalis
-#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
-    // other_read is also consumed by bb2, so its load must survive.
-    EXPECT_EQ((*it)->opcode(), kMachineOpAddqRegReg);
-#else
     EXPECT_EQ((*it)->opcode(), kMachineOpAddqRegMemBaseDisp);
-#endif
-    // endregion
     it = std::next(bb2->insn_list().begin(), 2);
     EXPECT_EQ((*it)->opcode(), num_uses == 1 ? kMachineOpAddqRegMemBaseDisp : kMachineOpAddqRegReg);
   }

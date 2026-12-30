@@ -164,12 +164,6 @@ class ContextAccessInfo {
     return context_read_usage_map_.at(disp);
   }
 
-  // region digitalis
-#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
-  void CountLiveOutUses(const MachineBasicBlock& bb);
-#endif
-  // endregion
-
   // Counts the uses in the rest of a basic block from its first context read.
   void Initialize(MachineInsnList::const_iterator first_read_it,
                   MachineInsnList::const_iterator end_it);
