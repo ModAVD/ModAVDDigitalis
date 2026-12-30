@@ -648,18 +648,20 @@ lookup/host identity, result, raw receipt and CI gates remain unchanged.
 
 These cases run in the jobs that were there before. Each one has to give its
 expected value or have a registered known error, so a wrong value fails its job.
-All of the guest cases and all 151 forwarding and JNI entries are in
+All 151 forwarding and JNI entries and all of the guest cases are in
 `checked.txt`: they had their expected values in run
 [52621461148](https://github.com/ModAVD/ModAVDDigitalis/actions/runs/52621461148),
 three camera registrations only in [52638379785](https://github.com/ModAVD/ModAVDDigitalis/actions/runs/52638379785),
-after the product was corrected, and five later guest cases in
-[52676873004](https://github.com/ModAVD/ModAVDDigitalis/actions/runs/52676873004).
+after the product was corrected, five later guest cases in
+[52676873004](https://github.com/ModAVD/ModAVDDigitalis/actions/runs/52676873004)
+and `D12.AbortHandler` in
+[52742310348](https://github.com/ModAVD/ModAVDDigitalis/actions/runs/52742310348).
 The summary computes them again from the raw output of every run, and a missing
 or different one fails it.
 
 A guest case is an item under the name of its case, `d12:app:*`,
 `d12:program:*` or `d12:ndk:*` (`d12_receipts.py`); only the EGL frame has an
-older name, `gfx:gles-readback`. That makes 57 more device scenarios. 25 libc
+older name, `gfx:gles-readback`. That makes 58 more device scenarios. 25 libc
 functions that had no case of their own stand on the `d12:ndk:D12.*` cases, see
 `derived.tsv` for what each of them establishes. The changed-input controls are
 no items. They must fail in their own way, or the shard fails.
@@ -676,6 +678,9 @@ no items. They must fail in their own way, or the shard fails.
   exported `android_unsafe_frame_pointer_chase` calls it: `D12.FrameWalk` lets it
   walk through three functions on the main thread and on another one, and compares
   the return addresses. The forward stands on this case, see `derived.tsv`.
+  `D12.AbortHandler` calls `abort()` in a child whose own `SIGABRT` handler ends it
+  with exit code 73, before the system would report a crash. Its control,
+  `D12.AbortHandlerMutant`, ends the child with another code.
 * Forwarding mocks: the remaining callbacks, the camera callback structures,
   OpenSL ES and OpenMAX AL. The C9 JNI group has the 33 functions that take a
   `JNIEnv` or an `ARect`.
@@ -692,19 +697,19 @@ In the first run the two extended registrations left both fields unset, and the
 shared callback did not reach the host. The corrected product passed all three.
 
 `d12-known-wrong.json` holds the known errors of these cases, in the form of the
-C10 file `mock/c10-known-wrong.json`. There is one now, `jniThrowExceptionFmt`.
+C10 file `mock/c10-known-wrong.json`. There is none now.
 Add an entry only from a CI run: the key, the receipt that the failed job prints,
 the reason and the link to the run. A case that then fails in another way, does
 not fail any more or does not finish is an error. A known error stays in
 `not-yet-tested.txt`. Negative controls cannot have an entry. `d12_known.py` lists
 the receipts.
 
-中文：D12 的用例都放在原有作业里，值不对就会让所在作业失败。客体用例和转发、JNI 的 151 条
-全部登记为已测，每次运行都从原始输出重算，缺一条或不一致就失败。
+中文：D12 的用例都放在原有作业里，值不对就会让所在作业失败。转发、JNI 的 151 条和客体用例
+都已登记为已测，每次运行都从原始输出重算，缺一条或不一致就失败。
 客体用例用自己的名字（`d12:app:*`、`d12:program:*`、`d12:ndk:*`）作条目，读回像素沿用
-`gfx:gles-readback`，场景因此多 57 条（其中 5 条后加的客体用例在运行 52676873004 量过后登记）；另有 25 个 libc 函数由 `d12:ndk:D12.*` 用例推出，见 `derived.tsv`，`__get_thread_stack_top` 靠的是 `D12.FrameWalk`。相机的两条扩展注册
+`gfx:gles-readback`，场景因此多 58 条（其中 5 条后加的客体用例在运行 52676873004 量过后登记，`D12.AbortHandler` 在运行 52742310348 量过）；另有 25 个 libc 函数由 `d12:ndk:D12.*` 用例推出，见 `derived.tsv`，`__get_thread_stack_top` 靠的是 `D12.FrameWalk`。相机的两条扩展注册
 和 `ACameraManager_openSharedCamera` 首轮量到产品错，修好后在运行 52638379785 量过。
-`d12-known-wrong.json` 登记已知错，格式和 C10 的一样，现在有 `jniThrowExceptionFmt` 一条，只按 CI 实测
+`d12-known-wrong.json` 登记已知错，格式和 C10 的一样，现在是空的，只按 CI 实测
 登记：现象变了、没了、修好了或没跑完，都算失败。登记过的仍留在待测名单。
 
 ### Forwards that only the Digitalis tables have
@@ -713,8 +718,8 @@ The upstream tables stop the program for 13 `jni*` functions of `libnativehelper
 the 17 functions of `libwebviewchromium_plat_support` and two of `libbinder_ndk`.
 The Digitalis tables provide them. `mock/extra_forwards.py` adds these 32 to the C9
 JNI group. 31 of them had their expected values in run [52676873004](https://github.com/ModAVD/ModAVDDigitalis/actions/runs/52676873004)
-and are in `checked.txt`. `jniThrowExceptionFmt` was wrong there: it is registered in
-`d12-known-wrong.json` and stays pending. Each case takes the row out
+and are in `checked.txt`. `jniThrowExceptionFmt` was wrong there, and right with the corrected
+product in run [52686698420](https://github.com/ModAVD/ModAVDDigitalis/actions/runs/52686698420). Each case takes the row out
 of the product's own table and gives it a local host function. The signatures come
 from the AOSP headers and must match the platform's description of the ARM64 library.
 
@@ -728,8 +733,10 @@ from the AOSP headers and must match the platform's description of the ARM64 lib
   call: the pending exception with its class and text, and the result. An exception that
   was pending before is replaced. If the class is missing or the throw fails, the result
   is -1 and the exception of that failure stays pending. The library formats with
-  `vsnprintf`. The product has a formatter of its own that knows no `%i`, `%X`, `%f`,
-  precision or `%-5s` and drops the rest of the text there, so each of them has a call.
+  `vsnprintf`. The product had a formatter of its own that knew no `%i`, `%X`, `%f`,
+  precision or `%-5s` and dropped the rest of the text there, so each of them has a call.
+  Now it converts the list and calls the library. Three calls have more arguments than
+  registers, two of them from functions with fewer than two named arguments.
 * `AServiceManager_registerForServiceNotifications` delivers one notification to a
   guest callback, and passes a missing callback on as missing.
 
@@ -738,9 +745,10 @@ swapped. A wrong value of these cases can be listed in `d12-known-wrong.json`.
 
 中文：上游表里直接终止程序、由 Digitalis 表补上的 32 个转发：`libnativehelper` 的 `jni*` 13 个、
 WebView 支持库 17 个、`libbinder_ndk` 2 个。用例取产品自己表里的那一行，换上本地的宿主函数，并进 C9 的
-JNI 组。31 个在运行 52676873004 和期望一致，已登记为已测；`jniThrowExceptionFmt` 那次量到产品错，登记为已知错，留在待测。它按库的真实声明用 `va_list` 调，核应用看得见的结果：
-挂着的异常是哪个类、什么文本，返回值是多少。真库用 `vsnprintf`；产品自己的格式化不认 `%i`、`%X`、`%f`、精度和
-`%-5s`，遇到就把后面的文字丢掉，这几种各有一次调用，修好之前这一条不能登记。
+JNI 组。31 个在运行 52676873004 和期望一致；`jniThrowExceptionFmt` 那次量到产品错，修好后在运行 52686698420 一致，32 个都已登记为已测。它按库的真实声明用 `va_list` 调，核应用看得见的结果：
+挂着的异常是哪个类、什么文本，返回值是多少。真库用 `vsnprintf`；产品原来自己格式化，不认 `%i`、`%X`、`%f`、精度和
+`%-5s`，遇到就把后面的文字丢掉，这几种各有一次调用。现在产品把参数列表转成宿主的格式再调真库；
+另有三次调用的参数比寄存器多，其中两次来自只有一个或没有具名参数的函数。
 
 `program:exec-argv0-distinct-executable-name` was right in the same run and is registered:
 argv[0] names a second executable in the working directory, and the file that was started must

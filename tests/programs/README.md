@@ -1068,8 +1068,13 @@ Run [52676873004](https://github.com/ModAVD/ModAVDDigitalis/actions/runs/5267687
 measured 339 of the 346 candidates: 298 with the right value in every mode, 41 with
 exact known errors, which are measured but no passes. They have left the lists. The
 other seven stand on `d12:ndk:D12.*` cases that were registered in
-`tests/android/checked.txt` from that same run, so the summary of a later run is the
-first that can list them.
+`tests/android/checked.txt` from that same run, so run
+[52688410941](https://github.com/ModAVD/ModAVDDigitalis/actions/runs/52688410941) was
+the first that could list them.
+
+Two entries came later, `syscall/rt_sigaction/SA_SIGINFO-SIG_IGN` and
+`syscall/rt_sigaction/SIGABRT-ignored`. Run [52742310348](https://github.com/ModAVD/ModAVDDigitalis/actions/runs/52742310348)
+measured them, the second one with a known error.
 
 ### Cases
 
@@ -1105,8 +1110,15 @@ end with an event and have a limit, and times are only compared with "not before
 - `last-patch-while-running` changes one instruction between `nop` and `b` while
   another thread runs it. Arm allows that for these two. Every call has to give the
   old or the new value, and after both threads have met only the new one.
+- `last-siginfo-without-handler` sets `SIG_IGN` and `SIG_DFL` together with
+  `SA_SIGINFO`. The process goes on after the ignored signal and reads the action and
+  its flags back. The default action ends a child by that signal.
+- `last-abort-ignored` is a test ahead of its correction. A child ignores `SIGABRT`,
+  sends it to itself and has to go on. The translator leaves the host's action for
+  this signal in place, so the child ends by it in every mode, as run
+  [52742310348](https://github.com/ModAVD/ModAVDDigitalis/actions/runs/52742310348) measured.
 
-The known errors of these cases are in `known-failures.txt`, with the run that
+The other known errors of these cases are in `known-failures.txt` with the run that
 measured them. They came from trial runs on a fork with the component of the base
 commit, not from a full CI run, and were the same in every repeated run. `last-exec-environment` needs the test runner that is
 built from `binfmt-runner-main.cc` of the same commit.

@@ -73,6 +73,8 @@ static void last_named_case(const char *arg) {
     else if (same_string(arg, "last-sigaction-bad-new")) last_sigaction_bad_new();
     else if (same_string(arg, "last-sigaction-bad-old")) last_sigaction_bad_old();
     else if (same_string(arg, "last-abort-handler")) last_abort_handler();
+    else if (same_string(arg, "last-abort-ignored")) last_abort_ignored();
+    else if (same_string(arg, "last-siginfo-without-handler")) last_siginfo_without_handler();
     else if (same_string(arg, "last-signal-restorers")) last_signal_restorers();
     else if (same_string(arg, "last-counting-restorer")) last_counting_restorer_case();
     else if (same_string(arg, "last-explicit-return")) last_explicit_return();

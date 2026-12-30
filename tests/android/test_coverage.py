@@ -258,13 +258,13 @@ class CoveragePolicy(unittest.TestCase):
         checked = names((here / "checked.txt").read_text(), "checked")
         scenarios = names((here / "device-scenarios.txt").read_text(), "scenarios")
         listed = set().union(*map(d12_receipts.items, d12_receipts.SHARDS))
-        self.assertEqual(len(listed), 58)
+        self.assertEqual(len(listed), 59)
         self.assertLessEqual(listed, scenarios)
         self.assertEqual({key for key in scenarios if key.startswith("d12:")}, listed - {d12_receipts.FRAME})
         self.assertFalse(any("mutant" in key.lower() for key in listed))
         self.assertLessEqual(listed, checked | names((here / "not-yet-tested.txt").read_text(), "pending"))
         counts = measured_counts(listed)
-        self.assertEqual((counts["guest-case"], counts["app-scenarios"], counts["other"]), (57, 1, 0))
+        self.assertEqual((counts["guest-case"], counts["app-scenarios"], counts["other"]), (58, 1, 0))
 
         def app(value, name="d12-pixels", code=-1):
             return (f"INSTRUMENTATION_RESULT: case={name}\n"
@@ -1795,6 +1795,7 @@ class CoveragePolicy(unittest.TestCase):
 
         guests = {case: guest(case, 0) for case in d12_ndk.ACTIVE}
         guests["D12.Mutant"] = guest("D12.Mutant", 1, fail.format("d12-owned-byte=86"))
+        guests["D12.AbortHandlerMutant"] = guest("D12.AbortHandlerMutant", 1, fail.format("d12-abort-status=18944"))
         lost = {"error": "no connection"}
         with contextlib.redirect_stdout(io.StringIO()):
             for module, rows, case, section, bad in (
@@ -1825,7 +1826,8 @@ class CoveragePolicy(unittest.TestCase):
                     self.assertEqual(len(module.problems({**rows, case: unfinished}, entries)), 1)
                     self.assertTrue(module.problems({k: v for k, v in rows.items() if k != case}, entries))
             for module, rows, mutant in ((d12_oracle, good, "pixels-mutant"), (d12_oracle, good, "asset-mutant"),
-                                         (d12_program, programs, "lib-mutant"), (d12_ndk, guests, "D12.Mutant")):
+                                         (d12_program, programs, "lib-mutant"), (d12_ndk, guests, "D12.Mutant"),
+                                         (d12_ndk, guests, "D12.AbortHandlerMutant")):
                 self.assertEqual(len(module.problems({**rows, mutant: {"status": "error", **lost}}, {})), 1)
                 self.assertTrue(module.problems({"setup": "no fixture"}, {}))
         for case, code, inner, text in (("D12.Stack", 124, "", None), ("D12.Stack", 137, "", None),

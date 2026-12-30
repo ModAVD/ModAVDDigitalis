@@ -51,6 +51,8 @@ class ScopedVirtualGuestCallFrame {
   static void SetReturnAddress(GuestAddr ra) { g_return_address_ = ra; }
 
   // region digitalis
+  static GuestAddr GetReturnAddress() { return g_return_address_; }
+
   // Where a guest signal handler returns to if no host code waits for it, see
   // GuestThread::ProcessPendingSignals. This is the instruction after the return address of guest
   // calls, so the unwind info there holds for both: the handler finds the same frame at x29.

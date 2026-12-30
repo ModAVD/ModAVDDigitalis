@@ -1,8 +1,1 @@
 # Pending supported syscall subitems/unsplit parents and program features.
-syscall/close/android-fdsan-untagged-already-closed-EBADF
-syscall/openat/EROFS
-syscall/openat/proc-cpuinfo-android-alias
-syscall/openat/proc-cpuinfo-android-nofollow
-syscall/openat/proc-self-maps-hide-host-linker
-syscall/openat/proc-self-maps-linker-mapping-consistency
-syscall/openat/proc-self-maps-replace-guest-linker-path

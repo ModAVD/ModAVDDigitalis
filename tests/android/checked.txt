@@ -3417,6 +3417,7 @@ forward:libnativehelper:ExpandableStringRelease
 forward:libnativehelper:JNI_GetDefaultJavaVMInitArgs
 forward:libnativehelper:JniInvocationGetLibrary
 forward:libnativehelper:JniInvocationGetLibraryWith
+forward:libnativehelper:jniThrowExceptionFmt
 forward:libnativehelper:jniUninitializeConstants
 forward:libnativewindow:AHardwareBuffer_acquire
 forward:libnativewindow:AHardwareBuffer_allocate
@@ -15830,6 +15831,7 @@ proc:vulkan:vkCreateBuffer
 forward:libcamera2ndk:ACameraManager_registerExtendedAvailabilityCallback
 forward:libcamera2ndk:ACameraManager_unregisterExtendedAvailabilityCallback
 forward:libcamera2ndk:ACameraManager_openSharedCamera
+d12:ndk:D12.AbortHandler
 d12:ndk:D12.CloseTwice
 d12:ndk:D12.CpuinfoThroughOtherNames
 d12:ndk:D12.FrameWalk

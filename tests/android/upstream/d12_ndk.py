@@ -12,7 +12,7 @@ from d12_program import exit_and_output
 from . import check
 
 FILE = frozenset(["File.Mkstemp","File.Mkstemps","File.Fdopen","File.ReadWrite","File.PReadWrite","File.fileno","File.Ftell","File.Lseek","File.Ftruncate","File.Reopen","File.ODirectoryFlag","File.TempFile","File.Stat","File.PrintfScanf","File.PositionalPrintf","File.FdPrintf","File.GetPut","File.Feof","File.Ungetc","File.Setvbuf","File.SetBuffer","File.StringPrintfScanf","File.Select","File.Pipe","File.TempDir","File.Readdir","File.Getdents","File.Readdir_r","File.Rewinddir","File.Scandir","File.FlockAlwaysSucceeds","File.Funopen","File.UmaskActsSanely"])
-BIONIC = frozenset(["D12.Stack","D12.FrameWalk","D12.DetachedHandshake","D12.ThreadIdentity","D12.Scheduling","D12.SignalPayload","D12.Jumps","D12.Aligned","D12.Resize","D12.AllocatorXml","D12.Property","D12.TlsDtor","D12.HeapControlQuery","D12.CpuinfoThroughOtherNames","D12.OwnMapsShowTheGuestLinker","D12.ReadOnlyFileSystem","D12.CloseTwice","D12.Mutant"])
+BIONIC = frozenset(["D12.Stack","D12.FrameWalk","D12.DetachedHandshake","D12.ThreadIdentity","D12.Scheduling","D12.SignalPayload","D12.Jumps","D12.Aligned","D12.Resize","D12.AllocatorXml","D12.Property","D12.TlsDtor","D12.HeapControlQuery","D12.CpuinfoThroughOtherNames","D12.OwnMapsShowTheGuestLinker","D12.ReadOnlyFileSystem","D12.CloseTwice","D12.AbortHandler","D12.AbortHandlerMutant","D12.Mutant"])
 # D12.FrameWalk is how a guest reaches __get_thread_stack_top, which the ARM64
 # libc.so does not export. That forward stands on this case, see ../derived.tsv.
 # The stock suite includes ARM32-only getdents and fdprintf symbols.
@@ -20,11 +20,13 @@ BIONIC = frozenset(["D12.Stack","D12.FrameWalk","D12.DetachedHandshake","D12.Thr
 ACTIVE = (FILE | BIONIC) - {"File.Getdents", "File.FdPrintf"}
 
 
-MUTANT = "D12.Mutant"
+# The changed-input controls, with what the one failed assertion of each has to say.
+MUTANTS = {"D12.Mutant": "d12-owned-byte=86", "D12.AbortHandlerMutant": "d12-abort-status=18944"}
+CASES = ACTIVE.difference(MUTANTS)
 
 
 def keys():
-    return {"d12:ndk:" + case for case in ACTIVE - {MUTANT}}
+    return {"d12:ndk:" + case for case in CASES}
 
 
 def failure_messages(raw, case):
@@ -101,7 +103,7 @@ def problems(rows, entries):
     if set(rows) != ACTIVE:
         return [f"D12 NDK cases missing: {rows.get('setup', sorted(ACTIVE - set(rows)))}"]
     bad = []
-    for case in sorted(ACTIVE - {MUTANT}):
+    for case in sorted(CASES):
         key, row = "d12:ndk:" + case, rows[case]
         if row["status"] == "error":
             bad.append(f"{key}: {row['error']}")
@@ -110,8 +112,9 @@ def problems(rows, entries):
         d12_known.describe(key, row["status"], row["receipt"], state, entries)
         if state not in d12_known.ACCEPTED:
             bad.append(f"{key}: {state}")
-    # The case changes its own byte. Only that one failed assertion is right.
-    messages = (rows[MUTANT].get("receipt") or {}).get("messages", [])
-    if rows[MUTANT]["status"] != "failure" or len(messages) != 1 or "d12-owned-byte=86" not in messages[0]:
-        bad.append(f"{MUTANT}: the changed byte was not rejected as expected: {rows[MUTANT]}")
+    # Each changes its own input. Only that one failed assertion is right.
+    for case, wrong in MUTANTS.items():
+        messages = (rows[case].get("receipt") or {}).get("messages", [])
+        if rows[case]["status"] != "failure" or len(messages) != 1 or wrong not in messages[0]:
+            bad.append(f"{case}: the changed input was not rejected as expected: {rows[case]}")
     return bad

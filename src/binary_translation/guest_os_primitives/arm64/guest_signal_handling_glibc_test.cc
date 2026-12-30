@@ -25,6 +25,8 @@
 
 #include <cstdint>
 #include <cstring>
+#include <optional>
+#include <span>
 
 #include "berberis/base/gettid.h"
 #include "berberis/guest_abi/function_wrappers.h"
@@ -577,6 +579,41 @@ TEST(GuestSignalHandlingGlibcTest, SigactionRoundTripPreservesFlagsOnGlibc) {
   EXPECT_EQ(prev.sa_flags, static_cast<unsigned long>(SA_SIGINFO | SA_RESTART));
 }
 
+// What clone3 does in the child for CLONE_CLEAR_SIGHAND.
+TEST(GuestSignalHandlingGlibcTest, ClearedHandlersAreDefaultAndIgnoredSignalsStay) {
+  pthread_t worker;
+  auto body = [](void*) -> void* {
+    InitBerberis();
+    GuestThread* thread = GetCurrentGuestThread();
+    ScopedGuestSignalAction restore_handled(SIGUSR1);
+    ScopedGuestSignalAction restore_ignored(SIGUSR2);
+    alignas(16) static const uint32_t handler[] = {
+        0xd65f03c0,  // ret
+    };
+    Guest_sigaction handled{}, ignored{}, fault{}, queried{};
+    handled.guest_sa_sigaction = ToGuestAddr(&handler[0]);
+    handled.sa_flags = SA_SIGINFO;
+    ignored.guest_sa_sigaction = Guest_SIG_IGN;
+    int error = 0;
+    EXPECT_TRUE(SetGuestSignalHandler(SIGUSR1, &handled, nullptr, &error));
+    EXPECT_TRUE(SetGuestSignalHandler(SIGUSR2, &ignored, nullptr, &error));
+    EXPECT_TRUE(SetGuestSignalHandler(SIGSEGV, nullptr, &fault, &error));
+
+    ClearGuestSignalHandlers(thread);
+
+    EXPECT_TRUE(SetGuestSignalHandler(SIGUSR1, nullptr, &queried, &error));
+    EXPECT_EQ(queried.guest_sa_sigaction, Guest_SIG_DFL);
+    EXPECT_EQ(queried.sa_flags, 0u);
+    EXPECT_TRUE(SetGuestSignalHandler(SIGUSR2, nullptr, &queried, &error));
+    EXPECT_EQ(queried.guest_sa_sigaction, Guest_SIG_IGN);
+    // The translator still needs its own handler of faults.
+    EXPECT_TRUE(SetGuestSignalHandler(SIGSEGV, nullptr, &queried, &error));
+    EXPECT_EQ(queried.guest_sa_sigaction, fault.guest_sa_sigaction);
+    return nullptr;
+  };
+  ASSERT_EQ(0, pthread_create(&worker, nullptr, body, nullptr));
+  ASSERT_EQ(0, pthread_join(worker, nullptr));
+}
 TEST(GuestSignalHandlingGlibcTest, OneShotHandlerIsResetWhenItRuns) {
   pthread_t worker;
   auto body = [](void*) -> void* {
@@ -629,6 +666,419 @@ TEST(GuestSignalHandlingGlibcTest, OneShotHandlerIsResetWhenItRuns) {
   };
   ASSERT_EQ(0, pthread_create(&worker, nullptr, body, nullptr));
   ASSERT_EQ(0, pthread_join(worker, nullptr));
+}
+
+constexpr unsigned long kSaRestorer = 0x0400'0000;  // Not in glibc.
+
+// Where the handler of a signal starts: at the dispatcher, or in the middle of a system call, which
+// waits for it.
+enum class Arrival { kAtDispatcher, kInSyscall };
+
+// The handlers find it in x21.
+struct alignas(16) SignalRun {
+  uint64_t handled;    // 0
+  uint64_t restored;   // 8
+  uint64_t came_back;  // 16
+  uint64_t x27;        // 24, of the interrupted code: 10 if it got its registers back
+  uint64_t mask;       // 32
+  uint64_t pid;        // 40
+  uint64_t tid;        // 48
+  uint64_t unused;
+  uint64_t seen[8];  // 64
+};
+
+static_assert(offsetof(SignalRun, came_back) == 16);
+static_assert(offsetof(SignalRun, mask) == 32);
+static_assert(offsetof(SignalRun, tid) == 48);
+static_assert(offsetof(SignalRun, seen) == 64);
+
+// Guest code gets SIGUSR1 in one of the two ways and goes on once its handler is done. The thread
+// has alt_stack as its alternate stack, which is replaced by what the thread has in the end.
+SignalRun DeliverSignal(Arrival arrival,
+                        unsigned long flags,
+                        std::span<const uint32_t> handler,
+                        std::span<const uint32_t> restorer = {},
+                        stack_t* alt_stack = nullptr) {
+  struct Args {
+    Arrival arrival;
+    unsigned long flags;
+    std::span<const uint32_t> handler;
+    std::span<const uint32_t> restorer;
+    stack_t* alt_stack;
+    SignalRun run;
+  };
+  Args args{arrival, flags, handler, restorer, alt_stack, {}};
+  auto body = [](void* arg) -> void* {
+    InitBerberis();
+    auto* args = static_cast<Args*>(arg);
+    SignalRun& run = args->run;
+    run.mask = uint64_t{1} << (SIGUSR1 - 1);
+    run.pid = getpid();
+    run.tid = GettidSyscall();
+    alignas(16) static const uint32_t sends_signal[] = {
+        0xa9bf7bfd,  // stp x29, x30, [sp, #-16]!
+        0x910003fd,  // mov x29, sp
+        0xaa0003f5,  // mov x21, x0
+        0xd280015b,  // mov x27, #10
+        0xa94286a0,  // ldp x0, x1, [x21, #40]
+        0xd2800142,  // mov x2, #10 (SIGUSR1)
+        0xd2801068,  // mov x8, #131 (tgkill)
+        0xd4000001,  // svc #0
+        0xf9000ebb,  // str x27, [x21, #24]
+        0xa8c17bfd,  // ldp x29, x30, [sp], #16
+        0xd65f03c0,  // ret
+    };
+    alignas(16) static const uint32_t unblocks_signal[] = {
+        0xa9bf7bfd,  // stp x29, x30, [sp, #-16]!
+        0x910003fd,  // mov x29, sp
+        0xaa0003f5,  // mov x21, x0
+        0xd280015b,  // mov x27, #10
+        0xd2800020,  // mov x0, #1 (SIG_UNBLOCK)
+        0x910082a1,  // add x1, x21, #32
+        0xd2800002,  // mov x2, #0
+        0xd2800103,  // mov x3, #8
+        0xd28010e8,  // mov x8, #135 (rt_sigprocmask)
+        0xd4000001,  // svc #0
+        0xf9000ebb,  // str x27, [x21, #24]
+        0xa8c17bfd,  // ldp x29, x30, [sp], #16
+        0xd65f03c0,  // ret
+    };
+    ScopedExecutableCode exec_sends_signal(sends_signal, sizeof(sends_signal));
+    ScopedExecutableCode exec_unblocks_signal(unblocks_signal, sizeof(unblocks_signal));
+    ScopedExecutableCode exec_handler(args->handler.data(), args->handler.size_bytes());
+    ScopedGuestSignalAction restore(SIGUSR1);
+    Guest_sigaction action{};
+    action.guest_sa_sigaction = ToGuestAddr(args->handler.data());
+    action.sa_flags = SA_SIGINFO | args->flags;
+    std::optional<ScopedExecutableCode> exec_restorer;
+    if (!args->restorer.empty()) {
+      exec_restorer.emplace(args->restorer.data(), args->restorer.size_bytes());
+      action.sa_flags |= kSaRestorer;
+      action.sa_restorer = ToGuestAddr(args->restorer.data());
+    }
+    int err = 0;
+    EXPECT_TRUE(SetGuestSignalHandler(SIGUSR1, &action, nullptr, &err));
+    if (args->alt_stack != nullptr) {
+      EXPECT_TRUE(GetCurrentGuestThread()->SigAltStack(args->alt_stack, nullptr, &err));
+    }
+    const bool is_in_syscall = args->arrival == Arrival::kInSyscall;
+    if (is_in_syscall) {
+      sigset_t mask;
+      sigemptyset(&mask);
+      sigaddset(&mask, SIGUSR1);
+      EXPECT_EQ(pthread_sigmask(SIG_BLOCK, &mask, nullptr), 0);
+      EXPECT_EQ(syscall(SYS_tgkill, getpid(), GettidSyscall(), SIGUSR1), 0);
+    }
+    GuestCall call;
+    call.AddArgGuestAddr(ToGuestAddr(&run));
+    call.RunVoid(ToGuestAddr(is_in_syscall ? &unblocks_signal[0] : &sends_signal[0]));
+    if (args->alt_stack != nullptr) {
+      EXPECT_TRUE(GetCurrentGuestThread()->SigAltStack(nullptr, args->alt_stack, &err));
+    }
+    return nullptr;
+  };
+  pthread_t worker;
+  EXPECT_EQ(pthread_create(&worker, nullptr, body, &args), 0);
+  EXPECT_EQ(pthread_join(worker, nullptr), 0);
+  return args.run;
+}
+
+// Unwinders and crash reporters rely on what is where: siginfo at SP, ucontext behind it, and on
+// top a record with the interrupted x29 and x30 that x29 points to.
+TEST(GuestSignalHandlingGlibcTest, FrameHasLayoutOfKernel) {
+  alignas(16) static const uint32_t handler[] = {
+      0x910003e9,  // mov x9, sp
+      0xa90406a9,  // stp x9, x1, [x21, #64]
+      0xa90576a2,  // stp x2, x29, [x21, #80]
+      0xa9402ba9,  // ldp x9, x10, [x29]
+      0xa9062aa9,  // stp x9, x10, [x21, #96]
+      0xf940d049,  // ldr x9, [x2, #416] (saved x29)
+      0xf940d44a,  // ldr x10, [x2, #424] (saved x30)
+      0xa9072aa9,  // stp x9, x10, [x21, #112]
+      0xd65f03c0,  // ret
+  };
+  constexpr uint64_t kSiginfoSize = 128;
+  constexpr uint64_t kUcontextSize = 4560;
+  for (Arrival arrival : {Arrival::kAtDispatcher, Arrival::kInSyscall}) {
+    SCOPED_TRACE(arrival == Arrival::kInSyscall ? "in syscall" : "at dispatcher");
+    const SignalRun run = DeliverSignal(arrival, 0, handler);
+    const uint64_t sp = run.seen[0];
+    EXPECT_NE(sp, 0u);
+    EXPECT_EQ(sp % 16, 0u);
+    EXPECT_EQ(run.seen[1], sp);
+    EXPECT_EQ(run.seen[2], sp + kSiginfoSize);
+    EXPECT_EQ(run.seen[3], sp + kSiginfoSize + kUcontextSize);
+    EXPECT_EQ(run.seen[4], run.seen[6]);
+    EXPECT_EQ(run.seen[5], run.seen[7]);
+    EXPECT_GT(run.seen[4], run.seen[3]) << "x29 of the interrupted code";
+    EXPECT_EQ(run.x27, 10u);
+  }
+}
+
+// Code that brings its own way out of a handler, as runtimes and static libraries do.
+TEST(GuestSignalHandlingGlibcTest, HandlerEndsWithSigreturn) {
+  alignas(16) static const uint32_t handler[] = {
+      0xf94002a9,  // ldr x9, [x21]
+      0x91000529,  // add x9, x9, #1
+      0xf90002a9,  // str x9, [x21] (handled)
+      0xd280001b,  // mov x27, #0
+      0xd2801168,  // mov x8, #139 (rt_sigreturn)
+      0xd4000001,  // svc #0
+      0xf9000aa9,  // str x9, [x21, #16] (came_back)
+      0xd65f03c0,  // ret
+  };
+  for (Arrival arrival : {Arrival::kAtDispatcher, Arrival::kInSyscall}) {
+    SCOPED_TRACE(arrival == Arrival::kInSyscall ? "in syscall" : "at dispatcher");
+    const SignalRun run = DeliverSignal(arrival, 0, handler);
+    EXPECT_EQ(run.handled, 1u);
+    EXPECT_EQ(run.came_back, 0u);
+    EXPECT_EQ(run.x27, 10u);
+  }
+}
+
+// The kernel has the handler return to sa_restorer, which may do something else before it ends the
+// signal.
+TEST(GuestSignalHandlingGlibcTest, HandlerReturnsToRestorer) {
+  alignas(16) static const uint32_t handler[] = {
+      0xf94002a9,  // ldr x9, [x21]
+      0x91000529,  // add x9, x9, #1
+      0xf90002a9,  // str x9, [x21] (handled)
+      0xd280001b,  // mov x27, #0
+      0xd65f03c0,  // ret
+  };
+  alignas(16) static const uint32_t restorer[] = {
+      0xf94006a9,  // ldr x9, [x21, #8]
+      0x91000529,  // add x9, x9, #1
+      0xf90006a9,  // str x9, [x21, #8] (restored)
+      0xd2801168,  // mov x8, #139 (rt_sigreturn)
+      0xd4000001,  // svc #0
+      0xf9000aa9,  // str x9, [x21, #16] (came_back)
+      0xd65f03c0,  // ret
+  };
+  for (Arrival arrival : {Arrival::kAtDispatcher, Arrival::kInSyscall}) {
+    SCOPED_TRACE(arrival == Arrival::kInSyscall ? "in syscall" : "at dispatcher");
+    const SignalRun run = DeliverSignal(arrival, 0, handler, restorer);
+    EXPECT_EQ(run.handled, 1u);
+    EXPECT_EQ(run.restored, 1u);
+    EXPECT_EQ(run.came_back, 0u);
+    EXPECT_EQ(run.x27, 10u);
+  }
+}
+
+// The handler of a signal that arrived in a system call jumps away, as siglongjmp of a static libc
+// does. The host still waits for it when the next handler starts at the same place of the alternate
+// stack, and must not take the end of that one for the end of the first.
+TEST(GuestSignalHandlingGlibcTest, SigreturnAfterHandlerInSyscallWasLeftByJump) {
+  alignas(16) static const uint32_t handler[] = {
+      0xf94002a9,  // ldr x9, [x21]
+      0x9100052a,  // add x10, x9, #1
+      0xf90002aa,  // str x10, [x21] (handled)
+      0x910003ea,  // mov x10, sp
+      0xb5000169,  // cbnz x9, 1f
+      0xf90022aa,  // str x10, [x21, #64]
+      0xf94003bd,  // ldr x29, [x29] (of the interrupted code, the same as its sp)
+      0x910003bf,  // mov sp, x29
+      0xa94286a0,  // ldp x0, x1, [x21, #40]
+      0xd2800142,  // mov x2, #10 (SIGUSR1)
+      0xd2801068,  // mov x8, #131 (tgkill)
+      0xd4000001,  // svc #0
+      0xf9002abb,  // str x27, [x21, #80]
+      0xa8c17bfd,  // ldp x29, x30, [sp], #16
+      0xd65f03c0,  // ret (from the interrupted code)
+      0xf90026aa,  // 1: str x10, [x21, #72]
+      0xd280001b,  // mov x27, #0
+      0xd2801168,  // mov x8, #139 (rt_sigreturn)
+      0xd4000001,  // svc #0
+      0xf9000aa9,  // str x9, [x21, #16] (came_back)
+      0xd65f03c0,  // ret
+  };
+  alignas(16) static uint8_t memory[16 * 1024];
+  stack_t stack{};
+  stack.ss_sp = memory;
+  stack.ss_size = sizeof(memory);
+  const SignalRun run =
+      DeliverSignal(Arrival::kInSyscall, SA_ONSTACK | SA_NODEFER, handler, {}, &stack);
+  EXPECT_EQ(run.handled, 2u);
+  EXPECT_NE(run.seen[0], 0u);
+  EXPECT_EQ(run.seen[0], run.seen[1]) << "the case under test";
+  EXPECT_EQ(run.came_back, 0u);
+  EXPECT_EQ(run.seen[2], 10u) << "did not go on behind the second system call";
+  EXPECT_EQ(run.x27, 0u) << "went on behind the first system call";
+}
+
+// The kernel refuses a frame that it does not understand, and the thread gets SIGSEGV.
+alignas(16) const uint32_t kDamagesFrame[] = {
+    0x52800029,  // mov w9, #1
+    0xb901d049,  // str w9, [x2, #464] (fpsimd_context.head.magic)
+    0xd65f03c0,  // ret
+};
+
+TEST(GuestSignalHandlingGlibcTest, DamagedFrameEndsWithSigsegv) {
+  for (Arrival arrival : {Arrival::kAtDispatcher, Arrival::kInSyscall}) {
+    SCOPED_TRACE(arrival == Arrival::kInSyscall ? "in syscall" : "at dispatcher");
+    EXPECT_EXIT(
+        {
+          DeliverSignal(arrival, 0, kDamagesFrame);
+          _exit(0);
+        },
+        ::testing::KilledBySignal(SIGSEGV),
+        "");
+  }
+}
+
+TEST(GuestSignalHandlingGlibcTest, GuestCannotIgnoreSigsegvOfDamagedFrame) {
+  for (Arrival arrival : {Arrival::kAtDispatcher, Arrival::kInSyscall}) {
+    SCOPED_TRACE(arrival == Arrival::kInSyscall ? "in syscall" : "at dispatcher");
+    EXPECT_EXIT(
+        {
+          InitBerberis();
+          Guest_sigaction action{};
+          action.guest_sa_sigaction = Guest_SIG_IGN;
+          int err = 0;
+          if (!SetGuestSignalHandler(SIGSEGV, &action, nullptr, &err)) {
+            _exit(1);
+          }
+          DeliverSignal(arrival, 0, kDamagesFrame);
+          _exit(0);
+        },
+        ::testing::KilledBySignal(SIGSEGV),
+        "");
+  }
+}
+
+TEST(GuestSignalHandlingGlibcTest, GuestCanHandleSigsegvOfDamagedFrame) {
+  alignas(16) static const uint32_t sigsegv_handler[] = {
+      0xb9400829,  // ldr w9, [x1, #8] (si_code)
+      0xf940082a,  // ldr x10, [x1, #16] (si_addr)
+      0xa9042aa9,  // stp x9, x10, [x21, #64]
+      0xf940d849,  // ldr x9, [x2, #432] (saved sp)
+      0xf9002aa9,  // str x9, [x21, #80]
+      0xd65f03c0,  // ret
+  };
+  InitBerberis();
+  ScopedExecutableCode exec_sigsegv_handler(sigsegv_handler, sizeof(sigsegv_handler));
+  ScopedGuestSignalAction restore(SIGSEGV);
+  Guest_sigaction action{};
+  action.guest_sa_sigaction = ToGuestAddr(&sigsegv_handler[0]);
+  action.sa_flags = SA_SIGINFO;
+  int err = 0;
+  ASSERT_TRUE(SetGuestSignalHandler(SIGSEGV, &action, nullptr, &err));
+  const SignalRun run = DeliverSignal(Arrival::kAtDispatcher, 0, kDamagesFrame);
+  EXPECT_EQ(run.seen[0], static_cast<uint64_t>(SEGV_ACCERR));
+  EXPECT_NE(run.seen[1], 0u);
+  EXPECT_EQ(run.seen[1], run.seen[2]);
+  EXPECT_EQ(run.x27, 10u);
+}
+
+// The stack is switched off while the handler runs on it, and the signal frame brings it back.
+TEST(GuestSignalHandlingGlibcTest, AutodisarmedAltStackComesBack) {
+  constexpr int kSsAutodisarm = static_cast<int>(1u << 31);  // Not in glibc.
+  alignas(16) static const uint32_t handler[] = {
+      0x910003e9,  // mov x9, sp
+      0xf90022a9,  // str x9, [x21, #64]
+      0xd2800000,  // mov x0, #0
+      0x910142a1,  // add x1, x21, #80
+      0xd2801088,  // mov x8, #132 (sigaltstack)
+      0xd4000001,  // svc #0
+      0xd65f03c0,  // ret
+  };
+  alignas(16) static uint8_t memory[16 * 1024];
+  for (Arrival arrival : {Arrival::kAtDispatcher, Arrival::kInSyscall}) {
+    SCOPED_TRACE(arrival == Arrival::kInSyscall ? "in syscall" : "at dispatcher");
+    for (int flags : {0, kSsAutodisarm}) {
+      stack_t stack{};
+      stack.ss_sp = memory;
+      stack.ss_size = sizeof(memory);
+      stack.ss_flags = flags;
+      const SignalRun run = DeliverSignal(arrival, SA_ONSTACK, handler, {}, &stack);
+      EXPECT_EQ(run.x27, 10u);
+      EXPECT_GE(run.seen[0], ToGuestAddr(&memory[0]));
+      EXPECT_LT(run.seen[0], ToGuestAddr(&memory[0]) + sizeof(memory));
+      stack_t in_handler;
+      static_assert(sizeof(in_handler) == 3 * sizeof(run.seen[0]));
+      memcpy(&in_handler, &run.seen[2], sizeof(in_handler));
+      if (flags == 0) {
+        EXPECT_EQ(in_handler.ss_sp, static_cast<void*>(memory));
+        EXPECT_EQ(in_handler.ss_flags, SS_ONSTACK);
+      } else {
+        EXPECT_EQ(in_handler.ss_sp, nullptr);
+        EXPECT_EQ(in_handler.ss_flags, SS_DISABLE);
+      }
+      EXPECT_EQ(stack.ss_sp, static_cast<void*>(memory));
+      EXPECT_EQ(stack.ss_size, sizeof(memory));
+      EXPECT_EQ(stack.ss_flags, flags);
+    }
+  }
+}
+
+// abort() of guest code gets to the guest's handler. The action of the host stays, so that a failed
+// check of the translator ends and is reported as if there was no such handler.
+TEST(GuestSignalHandlingGlibcTest, GuestHandlesItsOwnAbort) {
+  auto run = [] {
+    InitBerberis();
+    alignas(16) static const uint32_t handler[] = {
+        0xf94002a9,  // ldr x9, [x21]
+        0x91000529,  // add x9, x9, #1
+        0xf90002a9,  // str x9, [x21] (handled)
+        0xb9400829,  // ldr w9, [x1, #8] (si_code)
+        0xf90022a9,  // str x9, [x21, #64]
+        0xd65f03c0,  // ret
+    };
+    alignas(16) static const uint32_t code[] = {
+        0xa9bf7bfd,  // stp x29, x30, [sp, #-16]!
+        0x910003fd,  // mov x29, sp
+        0xaa0503f5,  // mov x21, x5
+        0xaa0003e8,  // mov x8, x0
+        0xaa0103e0,  // mov x0, x1
+        0xaa0203e1,  // mov x1, x2
+        0xaa0303e2,  // mov x2, x3
+        0xaa0403e3,  // mov x3, x4
+        0xd4000001,  // svc #0
+        0xa8c17bfd,  // ldp x29, x30, [sp], #16
+        0xd65f03c0,  // ret
+    };
+    ScopedExecutableCode exec_handler(handler, sizeof(handler));
+    ScopedExecutableCode exec_code(code, sizeof(code));
+    struct sigaction host_before{}, host_after{};
+    sigaction(SIGABRT, nullptr, &host_before);
+    siginfo_t info{};
+    info.si_code = SI_QUEUE;
+    struct Call {
+      uint64_t nr;
+      int si_code;
+    };
+    bool ok = true;
+    // tgkill, and rt_tgsigqueueinfo, which bionic's abort() uses.
+    for (const Call& call : {Call{131, SI_TKILL}, Call{240, SI_QUEUE}}) {
+      for (unsigned long flags : {0ul, static_cast<unsigned long>(SA_RESETHAND)}) {
+        Guest_sigaction action{}, now{};
+        action.guest_sa_sigaction = ToGuestAddr(&handler[0]);
+        action.sa_flags = SA_SIGINFO | flags;
+        int err = 0;
+        ok &= SetGuestSignalHandler(SIGABRT, &action, nullptr, &err);
+        ok &= SetGuestSignalHandler(SIGABRT, nullptr, &now, &err);
+        ok &= now.guest_sa_sigaction == action.guest_sa_sigaction;
+        ok &= now.sa_flags == action.sa_flags;
+        SignalRun result{};
+        GuestCall guest_call;
+        guest_call.AddArgInt64(call.nr);
+        guest_call.AddArgInt64(getpid());
+        guest_call.AddArgInt64(GettidSyscall());
+        guest_call.AddArgInt64(SIGABRT);
+        guest_call.AddArgGuestAddr(ToGuestAddr(&info));
+        guest_call.AddArgGuestAddr(ToGuestAddr(&result));
+        ok &= guest_call.RunResInt64(ToGuestAddr(&code[0])) == 0;
+        ok &= result.handled == 1;
+        ok &= result.seen[0] == static_cast<uint32_t>(call.si_code);
+        ok &= SetGuestSignalHandler(SIGABRT, nullptr, &now, &err);
+        ok &= (now.guest_sa_sigaction == action.guest_sa_sigaction) == (flags == 0);
+      }
+    }
+    sigaction(SIGABRT, nullptr, &host_after);
+    ok &= host_before.sa_handler == host_after.sa_handler;
+    _exit(ok ? 0 : 1);
+  };
+  EXPECT_EXIT(run(), ::testing::ExitedWithCode(0), "");
 }
 
 }  // namespace

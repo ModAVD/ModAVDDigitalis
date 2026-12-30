@@ -1,10 +1,4 @@
 {
   "schema": 1,
-  "entries": {
-    "forward:libnativehelper:jniThrowExceptionFmt": {
-      "receipt": {"failures": ["digitalis_ci_c9_jni_test.cc:7395", "digitalis_ci_c9_jni_test.cc:7395", "digitalis_ci_c9_jni_test.cc:7395", "digitalis_ci_c9_jni_test.cc:7395", "digitalis_ci_c9_jni_test.cc:7395", "digitalis_ci_c9_jni_test.cc:7395", "digitalis_ci_c9_jni_test.cc:7395", "digitalis_ci_c9_jni_test.cc:7395", "digitalis_ci_c9_common.h:129", "digitalis_ci_c9_jni_test.cc:7395", "digitalis_ci_c9_jni_test.cc:7395", "digitalis_ci_c9_jni_test.cc:7395", "digitalis_ci_c9_jni_test.cc:7395", "digitalis_ci_c9_jni_test.cc:7395", "digitalis_ci_c9_jni_test.cc:7395", "digitalis_ci_c9_jni_test.cc:7395", "digitalis_ci_c9_jni_test.cc:7395", "digitalis_ci_c9_common.h:129"], "kind": "mismatch", "planned_vectors": 2, "vectors": [{"actual_length": 46, "differences": [[4, 1, 0], [9, 1, 0], [14, 1, 0], [19, 1, 0], [24, 1, 0], [29, 1, 0], [34, 1, 0], [37, 1, 0], [38, 1, 0], [39, 1, 0]], "expected_length": 46, "vector": 0}, {"actual_length": 46, "differences": [[4, 1, 0], [9, 1, 0], [14, 1, 0], [19, 1, 0], [24, 1, 0], [29, 1, 0], [34, 1, 0], [37, 1, 0], [38, 1, 0], [39, 1, 0]], "expected_length": 46, "vector": 1}]},
-      "reason": "The library takes a va_list. The product's trampoline takes the function for a variadic one and reads the values from the registers, so the text is wrong. Its own formatter also stops at %i, %X, %f, a precision and %-5s, and it clears the exception that a missing class leaves.",
-      "evidence": "https://github.com/ModAVD/ModAVDDigitalis/actions/runs/52676873004/job/163034581639"
-    }
-  }
+  "entries": {}
 }

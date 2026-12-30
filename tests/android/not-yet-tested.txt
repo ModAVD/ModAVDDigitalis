@@ -1,2 +1,1 @@
-forward:libnativehelper:jniThrowExceptionFmt
 resolve:libwebviewchromium_plat_support:JNI_OnLoad

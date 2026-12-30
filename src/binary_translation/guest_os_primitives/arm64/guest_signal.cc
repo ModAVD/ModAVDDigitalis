@@ -29,7 +29,7 @@ size_t GetGuest_MINSIGSTKSZ() {
 
 void CheckSigactionRestorer(const Guest_sigaction* guest_sa) {
   // ARM64 sigaction has sa_restorer field.
-  // Check that the restorer is the kernel-provided one.
+  // It need not be the kernel-provided one: the handler returns to it, see PushSignalFrame.
   TRACE("Checking arm64 sa_restorer in guest sigaction");
   if (guest_sa->sa_restorer != 0) {
     TRACE("Guest sigaction has non-zero sa_restorer: 0x%lx",

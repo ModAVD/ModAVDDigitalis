@@ -471,7 +471,8 @@ TEST(GuestSignal, AddressOfDcZvaFault) {
   EXPECT_EXIT(run(), ::testing::ExitedWithCode(0x55), "");  // The low byte of the address.
 }
 
-// Executing data and executing nothing at all differ in si_code only.
+// Executing data and executing nothing at all differ in si_code only. An address that is no multiple
+// of 4 is another signal, whatever is there.
 TEST(GuestSignal, CodeOfNoExecFault) {
   auto run = [] {
     InitBerberis();
@@ -488,6 +489,17 @@ TEST(GuestSignal, CodeOfNoExecFault) {
     if (!SetGuestSignalHandler(SIGSEGV, &action, &old_action, &error)) {
       _exit(99);
     }
+    alignas(8) static const uint32_t bus_handler[] = {
+        0xb9400820,  // ldr w0, [x1, #8] (si_code)
+        0x11010000,  // add w0, w0, #64
+        0xd2800bc8,  // mov x8, #94 (exit_group)
+        0xd4000001,  // svc #0
+    };
+    GuestMapShadow::GetInstance()->SetExecutable(ToGuestAddr(bus_handler), sizeof(bus_handler));
+    action.guest_sa_sigaction = ToGuestAddr(bus_handler);
+    if (!SetGuestSignalHandler(SIGBUS, &action, &old_action, &error)) {
+      _exit(99);
+    }
   };
   auto run_mapped = [run] {
     run();
@@ -500,6 +512,12 @@ TEST(GuestSignal, CodeOfNoExecFault) {
     GuestCall().RunVoid(0);
     _exit(98);
   };
+  auto run_misaligned = [run] {
+    run();
+    GuestCall().RunVoid(4095);
+    _exit(98);
+  };
+  EXPECT_EXIT(run_misaligned(), ::testing::ExitedWithCode(64 + BUS_ADRALN), "");
   EXPECT_EXIT(run_mapped(), ::testing::ExitedWithCode(SEGV_ACCERR), "");
   EXPECT_EXIT(run_null(), ::testing::ExitedWithCode(SEGV_MAPERR), "");
 }

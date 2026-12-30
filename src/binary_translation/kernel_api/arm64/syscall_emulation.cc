@@ -33,6 +33,7 @@
 #include <optional>
 
 #include "berberis/base/config_globals.h"
+#include "berberis/base/copy_user.h"
 #include "berberis/base/gettid.h"
 #include "berberis/base/macros.h"
 #include "berberis/base/scoped_errno.h"
@@ -46,7 +47,9 @@
 #include "berberis/kernel_api/syscall_emulation_common.h"
 
 #include "berberis/guest_os_primitives/gen_syscall_numbers.h"
+#include "berberis/guest_os_primitives/guest_signal.h"
 #include "berberis/guest_os_primitives/scoped_pending_signals.h"
+#include "berberis/guest_os_primitives/store_to_guest.h"
 #include "berberis/runtime_library/runtime_library.h"
 
 #include "epoll_emulation.h"
@@ -223,6 +226,77 @@ long RunGuestSyscall___NR_openat2(long arg_1, long arg_2, long arg_3, long arg_4
 #error "Unsupported host arch"
 #endif
 
+// SIGABRT that the guest sends to its own thread, as abort() does. Returns false for everything
+// else, and if the guest has no handler for it.
+bool RaiseOwnAbortInGuest(ThreadState* state) {
+  auto& x = state->cpu.x;
+  const auto nr = x[8];
+  const bool has_tgid = nr == GUEST_NR_tgkill || nr == GUEST_NR_rt_tgsigqueueinfo;
+  if (static_cast<int>(x[has_tgid ? 2 : 1]) != SIGABRT) {
+    return false;
+  }
+  ScopedErrno scoped_errno;
+  const pid_t pid = GetpidSyscall();
+  const pid_t tid = GettidSyscall();
+  if (static_cast<pid_t>(x[0]) != (nr == GUEST_NR_tkill ? tid : pid) ||
+      (has_tgid && static_cast<pid_t>(x[1]) != tid)) {
+    return false;
+  }
+  siginfo_t info{};
+  if (nr == GUEST_NR_rt_tgsigqueueinfo) {
+    const iovec local{&info, sizeof(info)};
+    const iovec remote{std::bit_cast<void*>(x[3]), sizeof(info)};
+    if (process_vm_readv(tid, &local, 1, &remote, 1, 0) != static_cast<ssize_t>(sizeof(info))) {
+      return false;
+    }
+  } else {
+    info.si_code = nr == GUEST_NR_kill ? int{SI_USER} : int{SI_TKILL};
+    info.si_pid = pid;
+    info.si_uid = getuid();
+  }
+  info.si_signo = SIGABRT;
+  if (!RaiseAbortInGuest(state->thread, info)) {
+    return false;
+  }
+  x[0] = 0;
+  return true;
+}
+
+// futex BSS workaround
+// Bionic's pthread_mutex uses 16-bit atomics for the state field (offset 0-1),
+// leaving the adjacent __pad field (offset 2-3) untouched. When __futex_wait_ex
+// passes the 16-bit state as the expected 32-bit value, it assumes __pad is zero.
+// However, if the mutex is in a .bss section whose partial page wasn't zeroed by
+// the guest linker's memset (e.g., file data left behind), the __pad bytes contain
+// garbage, causing the kernel's 32-bit comparison to fail (EAGAIN) and the thread
+// to spin instead of sleeping.
+//
+// Fix: after such an EAGAIN of FUTEX_WAIT/FUTEX_WAIT_BITSET, if the lower 16 bits
+// of the expected value match the actual 32-bit word but the upper 16 bits differ
+// (expected has upper=0, actual has upper=garbage), wait once more with the actual
+// value so the kernel comparison succeeds and the thread properly sleeps.
+//
+// Only after EAGAIN: the kernel has read the word then, so it can be read here.
+// For a bad address the kernel has returned EFAULT already.
+long RetryFutexWait(const ThreadState* state) {
+  const int op = static_cast<int>(state->cpu.x[1]) & FUTEX_CMD_MASK;
+  if (op != FUTEX_WAIT && op != FUTEX_WAIT_BITSET) {
+    return -1;
+  }
+  const uint32_t actual = *reinterpret_cast<const volatile uint32_t*>(state->cpu.x[0]);
+  const uint32_t expected = static_cast<uint32_t>(state->cpu.x[2]);
+  if ((actual & 0xFFFF) != (expected & 0xFFFF) || (expected >> 16) != 0 || (actual >> 16) == 0) {
+    return -1;
+  }
+  return RunGuestSyscallImpl(kGuestNrFutex,
+                             state->cpu.x[0],
+                             state->cpu.x[1],
+                             static_cast<long>(static_cast<int32_t>(actual)),
+                             state->cpu.x[3],
+                             state->cpu.x[4],
+                             state->cpu.x[5]);
+}
+
 }  // namespace
 
 void RunGuestSyscall(ThreadState* state) {
@@ -232,7 +306,16 @@ void RunGuestSyscall(ThreadState* state) {
   // Blocking calls still need immediate delivery, e.g. with SA_RESTART.
   std::optional<ScopedPendingSignalsDisabler> disabler;
   const auto nr = state->cpu.x[8];
-  if (nr != GUEST_NR_kill && nr != GUEST_NR_tkill && nr != GUEST_NR_tgkill) {
+  if (nr == GUEST_NR_rt_sigreturn) {
+    // It replaces the whole guest state, and the caller will still set the PC.
+    state->thread->RequestSigreturn();
+    return;
+  }
+  const bool is_kill = nr == GUEST_NR_kill || nr == GUEST_NR_tkill || nr == GUEST_NR_tgkill;
+  if ((is_kill || nr == GUEST_NR_rt_tgsigqueueinfo) && RaiseOwnAbortInGuest(state)) {
+    return;
+  }
+  if (!is_kill) {
     disabler.emplace(state->thread);
   }
   ScopedErrno scoped_errno;
@@ -251,15 +334,18 @@ void RunGuestSyscall(ThreadState* state) {
   // the host vDSO and avoid kernel entry (measured ~365ns -> ~70ns per call, a
   // 5x win on a clock_gettime-bound loop). We call the wrapper into a host-local
   // buffer (so the vDSO never dereferences a guest pointer) and then copy the
-  // result into guest memory via ToHostAddr. The arm64 and x86_64 timespec
+  // result into guest memory. The arm64 and x86_64 timespec
   // and timeval layouts are identical under LP64. A null/absent guest pointer falls
   // through to the normal kernel path, which returns EFAULT rather than crashing.
   if (guest_nr == kGuestNrClockGettime && state->cpu.x[1] != 0) {
     struct timespec ts;
     int r = clock_gettime(static_cast<clockid_t>(state->cpu.x[0]), &ts);
     if (r == 0) {
-      *ToHostAddr<struct timespec>(state->cpu.x[1]) = ts;
-      state->cpu.x[0] = 0;
+      static_assert(sizeof(ts) == 16 && sizeof(ts.tv_sec) == 8 && sizeof(ts.tv_nsec) == 8);
+      state->cpu.x[0] = berberis_StorePairToGuest(
+                            ToHostAddr<void>(state->cpu.x[1]), ts.tv_sec, ts.tv_nsec)
+                            ? 0
+                            : -EFAULT;
     } else {
       state->cpu.x[0] = -errno;
     }
@@ -273,11 +359,14 @@ void RunGuestSyscall(ThreadState* state) {
     struct timezone tz;
     int r = gettimeofday(&tv, &tz);
     if (r == 0) {
-      *ToHostAddr<struct timeval>(state->cpu.x[0]) = tv;
-      if (state->cpu.x[1] != 0) {
-        *ToHostAddr<struct timezone>(state->cpu.x[1]) = tz;
-      }
-      state->cpu.x[0] = 0;
+      static_assert(sizeof(tv) == 16 && sizeof(tv.tv_sec) == 8 && sizeof(tv.tv_usec) == 8);
+      static_assert(sizeof(tz) == 8);
+      const bool stored =
+          berberis_StorePairToGuest(
+              ToHostAddr<void>(state->cpu.x[0]), tv.tv_sec, tv.tv_usec) &&
+          (state->cpu.x[1] == 0 || berberis_StoreWordToGuest(ToHostAddr<void>(state->cpu.x[1]),
+                                                             std::bit_cast<uint64_t>(tz)));
+      state->cpu.x[0] = stored ? 0 : -EFAULT;
     } else {
       state->cpu.x[0] = -errno;
     }
@@ -301,8 +390,8 @@ void RunGuestSyscall(ThreadState* state) {
     if (r == 0) {
       strncpy(uts.machine, "aarch64", sizeof(uts.machine) - 1);
       uts.machine[sizeof(uts.machine) - 1] = '\0';
-      *ToHostAddr<struct utsname>(state->cpu.x[0]) = uts;
-      state->cpu.x[0] = 0;
+      const bool copied = CopyToUser(ToHostAddr<void>(state->cpu.x[0]), &uts, sizeof(uts));
+      state->cpu.x[0] = copied ? 0 : -errno;
     } else {
       state->cpu.x[0] = -errno;
     }
@@ -350,34 +439,6 @@ void RunGuestSyscall(ThreadState* state) {
     }
   }
 
-  // futex BSS workaround
-  // Bionic's pthread_mutex uses 16-bit atomics for the state field (offset 0-1),
-  // leaving the adjacent __pad field (offset 2-3) untouched. When __futex_wait_ex
-  // passes the 16-bit state as the expected 32-bit value, it assumes __pad is zero.
-  // However, if the mutex is in a .bss section whose partial page wasn't zeroed by
-  // the guest linker's memset (e.g., file data left behind), the __pad bytes contain
-  // garbage, causing the kernel's 32-bit comparison to fail (EAGAIN) and the thread
-  // to spin instead of sleeping.
-  //
-  // Fix: for FUTEX_WAIT/FUTEX_WAIT_BITSET, if the lower 16 bits of the expected
-  // value match the actual 32-bit word but the upper 16 bits differ (expected has
-  // upper=0, actual has upper=garbage), substitute the actual value so the kernel
-  // comparison succeeds and the thread properly sleeps.
-  long futex_arg3 = state->cpu.x[2];
-  if (guest_nr == kGuestNrFutex) {
-    long uaddr = state->cpu.x[0];
-    int futex_op = static_cast<int>(state->cpu.x[1]) & FUTEX_CMD_MASK;
-    if ((futex_op == FUTEX_WAIT || futex_op == FUTEX_WAIT_BITSET) && uaddr != 0) {
-      uint32_t actual = *reinterpret_cast<volatile uint32_t*>(uaddr);
-      uint32_t expected = static_cast<uint32_t>(futex_arg3);
-      if (actual != expected &&
-          (actual & 0xFFFF) == (expected & 0xFFFF) &&
-          (expected >> 16) == 0 && (actual >> 16) != 0) {
-        futex_arg3 = static_cast<long>(static_cast<int32_t>(actual));
-      }
-    }
-  }
-
   // ARM64 swaps O_DIRECT and O_DIRECTORY. Translate both directions so
   // pipe2 still rejects O_DIRECTORY, and leave unknown bits for the kernel.
   long arg2 = state->cpu.x[1];
@@ -387,10 +448,13 @@ void RunGuestSyscall(ThreadState* state) {
   long result = RunGuestSyscallImpl(guest_nr,
                                     state->cpu.x[0],
                                     arg2,
-                                    (guest_nr == kGuestNrFutex) ? futex_arg3 : state->cpu.x[2],
+                                    state->cpu.x[2],
                                     state->cpu.x[3],
                                     state->cpu.x[4],
                                     state->cpu.x[5]);
+  if (result == -1 && errno == EAGAIN && guest_nr == kGuestNrFutex) {
+    result = RetryFutexWait(state);
+  }
   if (result == -1) {
     state->cpu.x[0] = -errno;
   } else {

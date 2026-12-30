@@ -23,11 +23,13 @@
 
 #include <bit>
 #include <cerrno>
+#include <cstddef>
 #include <cstring>
 
 #include "berberis/base/bit_util.h"
 #include "berberis/base/gettid.h"
 #include "berberis/base/tracing.h"
+#include "berberis/guest_os_primitives/store_to_guest.h"
 
 #include "guest_types.h"
 
@@ -38,24 +40,24 @@ namespace {
 // Note that we are doing somewhat dangerous operation here. We are converting array of epoll_event
 // structs into array of Guest_epoll_event structs in place. This works because Guest_epoll_event
 // is larger than epoll_event but contain the same data types, only alignment differs.
-void ConvertHostEPollEventArrayToGuestInPlace(Guest_epoll_event* guest_events, int count) {
-  auto host_events = reinterpret_cast<epoll_event*>(guest_events);
+//
+// So the end of the guest's array may be behind what the kernel could write. Returns the number of
+// events before the first that the guest cannot have, like ep_send_events in Linux.
+int ConvertHostEPollEventArrayToGuestInPlace(Guest_epoll_event* guest_events, int count) {
+  static_assert(sizeof(Guest_epoll_event) == 16 && offsetof(Guest_epoll_event, data) == 8);
+  auto host_events = reinterpret_cast<const epoll_event*>(guest_events);
+  int num_converted = count;
 
-  // Handle negative count safely!
+  // From the last to the first, and each one read before it is stored: then a guest event only
+  // overwrites host events that are converted already.
   while (count-- > 0) {
-    // Use memmove to guarantee that there wouldn't any aliasing issues.
-    //
-    // Copy "data" first, "event" second because this guarantees that we always copy
-    // data "down" and don't rely on padding.
-    //
-    // CHECK_FIELD_LAYOUT checks in epoll_emulation.h guarantee that offsetof "data"
-    // is larger than offsetof "event" and that offsetof fields on host are not
-    // larger than offsetof fields on guest.
-    memmove(&guest_events[count].data, &host_events[count].data, sizeof(guest_events[count].data));
-    memmove(&guest_events[count].events,
-            &host_events[count].events,
-            sizeof(guest_events[count].events));
+    epoll_event event;
+    memcpy(&event, &host_events[count], sizeof(event));
+    if (!berberis_StorePairToGuest(&guest_events[count], event.events, event.data.u64)) {
+      num_converted = count;
+    }
   }
+  return num_converted;
 }
 
 }  // namespace
@@ -89,8 +91,12 @@ long RunGuestSyscall___NR_epoll_pwait(long arg_1,
                                       long arg_6) {
   long res = syscall(__NR_epoll_pwait, arg_1, arg_2, arg_3, arg_4, arg_5, arg_6);
   if (res > 0) {
-    ConvertHostEPollEventArrayToGuestInPlace(std::bit_cast<Guest_epoll_event*>(arg_2),
-                                            static_cast<int>(res));
+    res = ConvertHostEPollEventArrayToGuestInPlace(std::bit_cast<Guest_epoll_event*>(arg_2),
+                                                   static_cast<int>(res));
+    if (res == 0) {
+      errno = EFAULT;
+      return -1;
+    }
   }
   return res;
 }

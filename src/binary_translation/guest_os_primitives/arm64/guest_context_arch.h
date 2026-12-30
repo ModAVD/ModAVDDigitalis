@@ -85,9 +85,12 @@ class GuestContext {
   void SetSignalMask(const HostSigset& mask) { ConvertToSmallSigset(mask, &ctx_.uc_sigmask); }
   void GetSignalMask(HostSigset* mask) const { ConvertToBigSigset(ctx_.uc_sigmask, mask); }
 
+  void SetSigAltStack(const stack_t& stack) { ctx_.uc_stack = stack; }
+  const stack_t& GetSigAltStack() const { return ctx_.uc_stack; }
+
   // The guest gets a copy of ptr() to size(), and Load is all there is later. So put what else
   // Restore needs into it: behind the empty record at which readers of __reserved stop. This does not
-  // make the frame larger, unlike a place outside of the ucontext. And it is some 2.8 KB below the
+  // make the frame larger, unlike a place outside of the ucontext. And it is some 2.7 KB below the
   // interrupted SP, in case a handler pushes something there for the code it returns to.
   void SaveHostPart() {
     HostPart part{};
@@ -97,6 +100,14 @@ class GuestContext {
 #endif
     part.cpu = cpu_;
     memcpy(&ctx_.uc_mcontext.__reserved[kHostPartOffset], &part, sizeof(part));
+  }
+
+  // Whether the ucontext in a signal frame has what SaveHostPart adds.
+  static bool HasHostPart(const void* ucontext) {
+    const auto* ctx = static_cast<const Guest_ucontext*>(ucontext);
+    uint64_t magic;  // The first field of HostPart.
+    memcpy(&magic, &ctx->uc_mcontext.__reserved[kHostPartOffset], sizeof(magic));
+    return magic == kHostPartMagic;
   }
 
   // Takes a ucontext back from the guest, for Restore. A handler may have replaced it by one of its
@@ -115,6 +126,11 @@ class GuestContext {
     }
   }
 
+  // Whether rt_sigreturn would accept what is in __reserved: records one behind the other up to an
+  // empty one, exactly one of them with the FPSIMD state, and none that the guest cannot know. See
+  // parse_user_sigframe and restore_fpsimd_context in the kernel's arch/arm64/kernel/signal.c.
+  bool IsValid() const { return FindFpsimd() != nullptr; }
+
   void Restore(CPUState* cpu) const {
     // Restore everything.
     *cpu = cpu_;
@@ -129,13 +145,11 @@ class GuestContext {
                  (pstate & 1u << 29 ? CPUState::kFlagCarry : 0) |
                  (pstate & 1u << 28 ? CPUState::kFlagOverflow : 0);
 
-    // Restore FPSIMD from the chained block at the start of __reserved.
-    // If the guest handler clobbered or unchained the FPSIMD context, the
-    // magic check fails and we leave cpu->v / fpsr / fpcr at the values
-    // copied from cpu_.
-    const auto* fpsimd =
-        reinterpret_cast<const Guest_fpsimd_context*>(ctx_.uc_mcontext.__reserved);
-    if (fpsimd->head.magic == FPSIMD_MAGIC) {
+    // Restore FPSIMD from its record in __reserved.
+    // If the guest handler clobbered it, we leave cpu->v / fpsr / fpcr at the
+    // values copied from cpu_. See IsValid.
+    const auto* fpsimd = FindFpsimd();
+    if (fpsimd != nullptr) {
       memcpy(cpu->v, fpsimd->vregs, sizeof(fpsimd->vregs));
       cpu->emulated_fpsr = fpsimd->fpsr;
       cpu->cached_fpcr = fpsimd->fpcr;
@@ -162,6 +176,7 @@ class GuestContext {
 
  private:
   static constexpr uint32_t FPSIMD_MAGIC = 0x46508001;
+  static constexpr uint32_t ESR_MAGIC = 0x45535201;
 
   // See bionic/libc/kernel/uapi/asm-arm64/asm/sigcontext.h
   struct Guest_sigcontext {
@@ -243,6 +258,33 @@ class GuestContext {
   static constexpr size_t kHostPartOffset =
       (sizeof(Guest_fpsimd_context) + sizeof(Guest_aarch64_ctx) + 15) / 16 * 16;
   static_assert(kHostPartOffset + sizeof(HostPart) <= sizeof(Guest_sigcontext::__reserved));
+
+  // nullptr if the context is not valid.
+  const Guest_fpsimd_context* FindFpsimd() const {
+    const uint8_t* reserved = ctx_.uc_mcontext.__reserved;
+    constexpr size_t kSize = sizeof(ctx_.uc_mcontext.__reserved);
+    const Guest_fpsimd_context* fpsimd = nullptr;
+    size_t offset = 0;
+    while (offset % 16 == 0 && offset + sizeof(Guest_aarch64_ctx) <= kSize) {
+      const auto* head = reinterpret_cast<const Guest_aarch64_ctx*>(reserved + offset);
+      if (head->magic == 0) {
+        return head->size == 0 ? fpsimd : nullptr;
+      }
+      if (head->size < sizeof(*head) || head->size > kSize - offset) {
+        return nullptr;
+      }
+      if (head->magic == FPSIMD_MAGIC) {
+        if (fpsimd != nullptr || head->size != sizeof(*fpsimd)) {
+          return nullptr;
+        }
+        fpsimd = reinterpret_cast<const Guest_fpsimd_context*>(head);
+      } else if (head->magic != ESR_MAGIC) {
+        return nullptr;
+      }
+      offset += head->size;
+    }
+    return nullptr;
+  }
 
   Guest_ucontext ctx_;
   CPUState cpu_;

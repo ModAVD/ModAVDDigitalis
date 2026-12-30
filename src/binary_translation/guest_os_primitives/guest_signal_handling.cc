@@ -40,11 +40,17 @@
 #include "berberis/base/checks.h"
 #include "berberis/base/config_globals.h"
 #include "berberis/base/forever_alloc.h"
+// region digitalis
+#include "berberis/base/gettid.h"
+// endregion
 #include "berberis/base/host_signal.h"
 #include "berberis/base/tracing.h"
 #include "berberis/guest_os_primitives/guest_signal.h"
 #include "berberis/guest_os_primitives/guest_thread.h"
 #include "berberis/guest_os_primitives/guest_thread_manager.h"
+// region digitalis
+#include "berberis/guest_os_primitives/store_to_guest.h"
+// endregion
 #include "berberis/guest_os_primitives/syscall_numbers.h"
 #include "berberis/guest_state/guest_addr.h"
 #include "berberis/guest_state/guest_state_opaque.h"
@@ -66,6 +72,48 @@
 #endif
 
 namespace berberis {
+
+// region digitalis
+#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64) && defined(__x86_64__)
+// See store_to_guest.h. Only the stores to (%rdi) and 8(%rdi) can fault.
+extern "C" __attribute__((__visibility__("hidden"))) const char berberis_StorePairToGuest_second[];
+extern "C" __attribute__((__visibility__("hidden"))) const char berberis_StorePairToGuest_failed[];
+
+__asm__(
+    R"(
+   .pushsection .text
+   .globl berberis_StorePairToGuest
+   .hidden berberis_StorePairToGuest
+   .type berberis_StorePairToGuest, @function
+   .balign 16
+berberis_StorePairToGuest:
+   movq %rsi, (%rdi)
+   .globl berberis_StorePairToGuest_second
+   .hidden berberis_StorePairToGuest_second
+berberis_StorePairToGuest_second:
+   movq %rdx, 8(%rdi)
+   movl $1, %eax
+   ret
+   .globl berberis_StorePairToGuest_failed
+   .hidden berberis_StorePairToGuest_failed
+berberis_StorePairToGuest_failed:
+   xorl %eax, %eax
+   ret
+   .size berberis_StorePairToGuest, .-berberis_StorePairToGuest
+
+   .globl berberis_StoreWordToGuest
+   .hidden berberis_StoreWordToGuest
+   .type berberis_StoreWordToGuest, @function
+   .balign 16
+berberis_StoreWordToGuest:
+   movq %rsi, (%rdi)
+   movl $1, %eax
+   ret
+   .size berberis_StoreWordToGuest, .-berberis_StoreWordToGuest
+   .popsection
+)");
+#endif
+// endregion
 
 namespace {
 
@@ -101,16 +149,27 @@ std::mutex* GetSignalActionsGuardMutex() {
 #if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
 void HandleHostSignal(int sig, siginfo_t* info, void* context);
 
+// In an app some signals, SIGSEGV for one, belong to ART's libsigchain, which passes them on to
+// the app's action. Its sigaction() shows the app's action, only the kernel knows who gets the
+// signal.
+bool BelongsToLibsigchain(int signal) {
+  uintptr_t kernel_action[4]{};  // The handler comes first, the mask has 8 bytes.
+  return syscall(SYS_rt_sigaction, signal, nullptr, kernel_action, _NSIG / 8) == 0 &&
+         kernel_action[0] != reinterpret_cast<uintptr_t>(&HandleHostSignal);
+}
+
 // The kernel resets a one-shot action on signal entry, together with choosing it. Only the handler
 // changes, the flags and the mask stay. Call with the lock of the actions.
 bool ResetHandler(GuestSignalAction& entry, int signal) {
-  // In an app some signals, SIGSEGV for one, belong to ART's libsigchain, which passes them on to
-  // the app's action and ignores SA_RESETHAND. So on a device such a handler stays, and here it
-  // has to stay as well: libsigchain would call the null handler. Its sigaction() shows the app's
-  // action, only the kernel knows who gets the signal.
-  uintptr_t kernel_action[4]{};  // The handler comes first, the mask has 8 bytes.
-  if (syscall(SYS_rt_sigaction, signal, nullptr, kernel_action, _NSIG / 8) == 0 &&
-      kernel_action[0] != reinterpret_cast<uintptr_t>(&HandleHostSignal)) {
+  if (signal == SIGABRT) {
+    // The host does not have this handler, see SetGuestSignalHandler.
+    const Guest_sigaction reset{};
+    int error;
+    return entry.ChangeGuestOnly(signal, &reset, nullptr, &error);
+  }
+  // libsigchain ignores SA_RESETHAND. So on a device such a handler stays, and here it has to stay
+  // as well: libsigchain would call the null handler.
+  if (BelongsToLibsigchain(signal)) {
     return true;
   }
   Guest_sigaction reset = *entry.TryGetGuestAction();
@@ -187,6 +246,23 @@ void SetHostRegIP(ucontext_t* ucontext, uintptr_t addr) {
 // already handling one (e.g. breakpad's signal handler itself faulted).
 // Used purely for diagnostics — does not change recovery behaviour.
 static thread_local int g_handle_host_signal_depth = 0;
+
+#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64) && defined(__x86_64__)
+// If this is a fault of one of the stores in store_to_guest.h, has that function return false.
+bool RecoverStoreToGuest(int sig, const siginfo_t* info, ucontext_t* ucontext) {
+  if ((sig != SIGSEGV && sig != SIGBUS) || !SI_FROMKERNEL(info)) {
+    return false;
+  }
+  const uintptr_t pc = GetHostRegIP(ucontext);
+  if (pc != reinterpret_cast<uintptr_t>(&berberis_StorePairToGuest) &&
+      pc != reinterpret_cast<uintptr_t>(berberis_StorePairToGuest_second) &&
+      pc != reinterpret_cast<uintptr_t>(&berberis_StoreWordToGuest)) {
+    return false;
+  }
+  SetHostRegIP(ucontext, reinterpret_cast<uintptr_t>(berberis_StorePairToGuest_failed));
+  return true;
+}
+#endif
 // endregion
 
 // Can be interrupted by another HandleHostSignal!
@@ -202,6 +278,15 @@ void HandleHostSignal(int sig, siginfo_t* info, void* context) {
         std::bit_cast<void*>(GetHostRegIP(ucontext)),
         info->si_addr,
         depth);
+
+  // region digitalis
+#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64) && defined(__x86_64__)
+  if (RecoverStoreToGuest(sig, info, ucontext)) {
+    --g_handle_host_signal_depth;
+    return;
+  }
+#endif
+  // endregion
 
   bool attached;
   GuestThread* thread = AttachCurrentThread(false, &attached);
@@ -452,6 +537,15 @@ void ConvertHostSiginfoToGuest(siginfo_t* signal_info, const ThreadState* state)
   }
 }
 
+// region digitalis
+#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
+// SS_AUTODISARM, which glibc does not define.
+constexpr int kSsAutodisarm = static_cast<int>(1u << 31);
+#else
+constexpr int kSsAutodisarm = 0;  // Not supported.
+#endif
+// endregion
+
 GuestSignalActionsTable* g_default_signal_actions;
 
 const GuestAddr kFatalGuestHandlerStub = ToGuestAddr(&kFatalGuestHandlerStub);
@@ -459,9 +553,19 @@ const GuestAddr kFatalGuestHandlerStub = ToGuestAddr(&kFatalGuestHandlerStub);
 #if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
 // Only deliver a decoded instruction trap to a guest handler. Keep default
 // dispositions and the crash reporter on the existing host signal path.
+// SIGSEGV is for a damaged signal frame, see arm64_notify_segfault in the kernel.
 // Returns the same as GuestThread::ProcessPendingSignalsImpl.
 bool DeliverInstructionTrap(GuestThread* thread, int signo, bool from_dispatcher) {
   const GuestAddr pc = GetInsnAddr(GetCPUState(*thread->state()));
+  Guest_siginfo_t info{};
+  info.si_signo = signo;
+  if (signo == SIGSEGV) {
+    info.si_code = SEGV_ACCERR;
+    info.si_addr = ToHostAddr<void>(GetStackRegister(GetCPUState(*thread->state())));
+  } else {
+    info.si_code = signo == SIGTRAP ? int{TRAP_BRKPT} : int{ILL_ILLOPC};
+    info.si_addr = ToHostAddr<void>(pc);
+  }
   Guest_sigaction action{};
   {
     ScopedSignalBlocker blocked;
@@ -479,15 +583,25 @@ bool DeliverInstructionTrap(GuestThread* thread, int signo, bool from_dispatcher
   if (action.guest_sa_sigaction == Guest_SIG_DFL) {
     if (signo == SIGTRAP) {
       BreakpointInsn(pc);
+    } else if (signo == SIGSEGV) {
+      // The kernel does not let the thread ignore or block it, see force_sig_info_to_task.
+      struct sigaction host_action {};
+      if (sigaction(SIGSEGV, nullptr, &host_action) == 0 && host_action.sa_handler == SIG_IGN) {
+        host_action = {};
+        host_action.sa_handler = SIG_DFL;
+        sigaction(SIGSEGV, &host_action, nullptr);
+      }
+      // Unless the guest has set SIG_IGN or SIG_DFL, HandleHostSignal takes it for a fault without
+      // recovery code and reports the crash.
+      HostSigset mask{};
+      HostSigaddset(&mask, SIGSEGV);
+      RTSigprocmaskSyscallOrDie(SIG_UNBLOCK, &mask, nullptr);
+      syscall(SYS_rt_tgsigqueueinfo, GetpidSyscall(), GettidSyscall(), SIGSEGV, &info);
     } else {
       UndefinedInsn(pc);
     }
     return false;
   }
-  Guest_siginfo_t info{};
-  info.si_signo = signo;
-  info.si_code = signo == SIGTRAP ? int{TRAP_BRKPT} : int{ILL_ILLOPC};
-  info.si_addr = ToHostAddr<void>(pc);
   if (from_dispatcher) {
     return EnterGuestSignalHandler(thread, &action, &info);
   }
@@ -499,6 +613,10 @@ bool DeliverInstructionTrap(GuestThread* thread, int signo, bool from_dispatcher
 }  // namespace
 
 void InitGuestSignalHandling() {
+  // region digitalis
+  // NewForever has less than a page for it, and only checks that at run time.
+  static_assert(sizeof(GuestSignalActionsTable) < 4096);
+  // endregion
   g_default_signal_actions = NewForever<GuestSignalActionsTable>();
 
   // Let crash reporter memorize the original sigactions before we redefine them.
@@ -588,16 +706,18 @@ bool GuestThread::SigAltStack(const stack_t* ss, stack_t* old_ss, int* error) {
     } else {
       previous.ss_flags = SS_DISABLE;
     }
+    previous.ss_flags |= sig_alt_stack_flags_ & kSsAutodisarm;
   }
   if (ss) {
     if (sig_alt_stack_ && IsOnSigAltStack()) {
       *error = EPERM;
       return false;
     }
-    if (ss->ss_flags == SS_DISABLE) {
+    const int mode = ss->ss_flags & ~kSsAutodisarm;
+    if (mode == SS_DISABLE) {
       sig_alt_stack_ = nullptr;
       sig_alt_stack_size_ = 0;
-    } else if (ss->ss_flags != 0) {
+    } else if (mode != 0 && mode != SS_ONSTACK) {
       *error = EINVAL;
       return false;
     } else if (ss->ss_size < GetGuest_MINSIGSTKSZ()) {
@@ -607,10 +727,37 @@ bool GuestThread::SigAltStack(const stack_t* ss, stack_t* old_ss, int* error) {
       sig_alt_stack_ = ss->ss_sp;
       sig_alt_stack_size_ = ss->ss_size;
     }
+    sig_alt_stack_flags_ = ss->ss_flags;
   }
   if (old_ss) *old_ss = previous;
   return true;
 }
+
+// region digitalis
+stack_t GuestThread::GetSigAltStack() const {
+  stack_t stack{};
+  stack.ss_sp = sig_alt_stack_;
+  stack.ss_size = sig_alt_stack_size_;
+  stack.ss_flags = sig_alt_stack_flags_;
+  return stack;
+}
+
+void GuestThread::DisarmSigAltStack() {
+  if (sig_alt_stack_flags_ & kSsAutodisarm) {
+    sig_alt_stack_ = nullptr;
+    sig_alt_stack_size_ = 0;
+    sig_alt_stack_flags_ = SS_DISABLE;
+  }
+}
+
+void GuestThread::RestoreSigAltStack(const stack_t& stack) {
+  if (stack.ss_sp != sig_alt_stack_ || stack.ss_size != sig_alt_stack_size_ ||
+      stack.ss_flags != sig_alt_stack_flags_) {
+    int error;  // The kernel ignores it as well.
+    SigAltStack(&stack, nullptr, &error);
+  }
+}
+// endregion
 
 void GuestThread::SwitchToSigAltStack() {
   if (sig_alt_stack_ && !IsOnSigAltStack()) {
@@ -622,6 +769,12 @@ void GuestThread::SwitchToSigAltStack() {
 
 bool GuestThread::IsOnSigAltStack() const {
   CHECK_NE(sig_alt_stack_, nullptr);
+  // region digitalis
+  if (sig_alt_stack_flags_ & kSsAutodisarm) {
+    // See on_sig_stack in the kernel: the handler that runs there has disarmed it.
+    return false;
+  }
+  // endregion
   const char* ss_start = static_cast<const char*>(sig_alt_stack_);
   const char* ss_curr = ToHostAddr<const char>(GetStackRegister(GetCPUState(*state_)));
   return ss_curr >= ss_start && ss_curr < ss_start + sig_alt_stack_size_;
@@ -649,6 +802,11 @@ void GuestThread::ProcessPendingSignals() {
 void GuestThread::ReturnFromSignalHandler() {
   LeaveGuestSignalHandler(state_);
   // Signals that were pending together with the one of this handler are still in the queue.
+  GetPendingSignalsStatusAtomic(*state_).store(kPendingSignalsPresent, std::memory_order_relaxed);
+}
+
+void GuestThread::RequestSigreturn() {
+  is_sigreturn_requested_ = true;
   GetPendingSignalsStatusAtomic(*state_).store(kPendingSignalsPresent, std::memory_order_relaxed);
 }
 #endif
@@ -694,6 +852,11 @@ bool GuestThread::ProcessPendingSignalsImpl([[maybe_unused]] bool from_dispatche
   GetPendingSignalsStatusAtomic(*state_).store(kPendingSignalsEnabled, std::memory_order_relaxed);
 
 #if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
+  // Before the signals in the queue: the frame may unblock them.
+  if (is_sigreturn_requested_) {
+    is_sigreturn_requested_ = false;
+    RunGuestSigreturn(this);
+  }
   // Consume before entering the handler, which may itself trap or longjmp.
   if (int signo = state_->instruction_signal) {
     state_->instruction_signal = 0;
@@ -826,6 +989,20 @@ bool SetGuestSignalHandler(int signal,
     return false;
   }
 
+  // region digitalis
+#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
+  if (signal == SIGABRT) {
+    // The host keeps its own action, whatever the guest sets. So a failed check of the translator
+    // or of other host code is always reported, and not by guest code that may need what is broken.
+    // The guest's handler gets the signals that the guest sends, see RaiseAbortInGuest.
+    ScopedSignalBlocker signal_blocker;
+    std::lock_guard<std::mutex> lock(*GetSignalActionsGuardMutex());
+    GuestSignalAction& action = GetCurrentGuestThread()->GetSignalActionsTable()->at(signal - 1);
+    return action.ChangeGuestOnly(signal, act, old_act, error);
+  }
+#endif
+  // endregion
+
   if (act && IsReservedSignal(signal)) {
     TRACE("sigaction for reserved signal %d not set", signal);
     act = nullptr;
@@ -841,6 +1018,21 @@ bool SetGuestSignalHandler(int signal,
 }
 
 // region digitalis
+#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
+bool RaiseAbortInGuest(GuestThread* thread, const siginfo_t& info) {
+  {
+    ScopedSignalBlocker blocked;
+    std::lock_guard<std::mutex> lock(*GetSignalActionsGuardMutex());
+    if (sigismember(blocked.old_mask(), SIGABRT) ||
+        thread->GetSignalActionsTable()->at(SIGABRT - 1).TryGetGuestAction() == nullptr) {
+      return false;
+    }
+  }
+  thread->EnqueueSignalFromHost(info, nullptr);
+  return true;
+}
+#endif
+
 void LockSignalActionsForFork() {
   GetSignalActionsGuardMutex()->lock();
 }
@@ -850,6 +1042,27 @@ void UnlockSignalActionsAfterFork() {
 }
 
 #if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
+void ClearGuestSignalHandlers(GuestThread* thread) {
+  // A signal that is handled right here would lock the mutex again.
+  ScopedSignalBlocker signal_blocker;
+  std::lock_guard<std::mutex> lock(*GetSignalActionsGuardMutex());
+  for (int signal = 1; signal <= Guest__KERNEL__NSIG; signal++) {
+    GuestSignalAction& entry = thread->GetSignalActionsTable()->at(signal - 1);
+    const Guest_sigaction* sa = entry.TryGetGuestAction();
+    // The stub stands for the default action already. libsigchain has its own idea of the actions,
+    // which a child that shares the memory must not change: there the handler stays.
+    if (sa == nullptr || sa->guest_sa_sigaction == kFatalGuestHandlerStub ||
+        BelongsToLibsigchain(signal)) {
+      continue;
+    }
+    const Guest_sigaction default_action{};
+    int error;
+    if (!entry.Change(signal, &default_action, HandleHostSignal, nullptr, &error)) {
+      TRACE("Clearing the handler of signal %d failed with error=%d", signal, error);
+    }
+  }
+}
+
 namespace {
 
 // Fault handler for FaultyLoad/FaultyStore recovery.

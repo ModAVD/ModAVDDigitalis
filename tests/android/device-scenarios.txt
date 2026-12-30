@@ -8,6 +8,7 @@ d12:app:bitmap
 d12:app:pfd
 d12:app:shared
 d12:app:window
+d12:ndk:D12.AbortHandler
 d12:ndk:D12.Aligned
 d12:ndk:D12.AllocatorXml
 d12:ndk:D12.CloseTwice

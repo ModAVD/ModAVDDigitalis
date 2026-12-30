@@ -24,8 +24,16 @@
 #include <linux/sched.h>
 
 #include "berberis/base/config.h"
+// region digitalis
+#include "berberis/base/copy_user.h"
+// endregion
 #include "berberis/base/tracing.h"
 #include "berberis/guest_os_primitives/guest_signal.h"
+// region digitalis
+#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
+#include "berberis/guest_os_primitives/guest_signal_arch.h"
+#endif
+// endregion
 #include "berberis/guest_os_primitives/guest_thread.h"
 #include "berberis/guest_os_primitives/guest_thread_manager.h"
 // region digitalis
@@ -58,7 +66,8 @@ long CloneCurrentGuestThread(int flags,
                              GuestAddr guest_stack_top,
                              GuestAddr parent_tid,
                              GuestAddr new_tls,
-                             GuestAddr child_tid) {
+                             GuestAddr child_tid,
+                             bool clear_signal_handlers = false) {
   return CloneGuestThread(
       GetCurrentGuestThread(),
       flags,
@@ -66,7 +75,8 @@ long CloneCurrentGuestThread(int flags,
       parent_tid,
       new_tls,
       child_tid,
-      {LockEmulatedFileDescriptorsForFork, UnlockEmulatedFileDescriptorsAfterFork});
+      {LockEmulatedFileDescriptorsForFork, UnlockEmulatedFileDescriptorsAfterFork},
+      clear_signal_handlers);
 }
 // endregion
 
@@ -88,29 +98,83 @@ long RunGuestSyscall___NR_rt_sigaction(long sig_num_arg,
   }
 
   int error;
+  // region digitalis
+#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
+  // Like the kernel, copy before and after: a bad pointer is EFAULT, and if it is the one for the
+  // old action, the new action stays.
+  Guest_sigaction new_action{}, old_action{};
+  if (act != nullptr && !CopyFromUser(&new_action, act, sizeof(new_action))) {
+    return -1;
+  }
+  if (!SetGuestSignalHandler(sig_num,
+                             act != nullptr ? &new_action : nullptr,
+                             old_act != nullptr ? &old_action : nullptr,
+                             &error)) {
+    errno = error;
+    return -1;
+  }
+  if (old_act != nullptr && !CopyToUser(old_act, &old_action, sizeof(old_action))) {
+    return -1;
+  }
+  return 0;
+#else
+  // endregion
   if (SetGuestSignalHandler(sig_num, act, old_act, &error)) {
     return 0;
   }
   errno = error;
   return -1;
+  // region digitalis
+#endif
+  // endregion
 }
 
 long RunGuestSyscall___NR_sigaltstack(long stack, long old_stack) {
   int error;
-  if (GetCurrentGuestThread()->SigAltStack(
-          std::bit_cast<const stack_t*>(stack), std::bit_cast<stack_t*>(old_stack), &error)) {
-    return 0;
+  // region digitalis
+  // if (GetCurrentGuestThread()->SigAltStack(
+  //         std::bit_cast<const stack_t*>(stack), std::bit_cast<stack_t*>(old_stack), &error)) {
+  //   return 0;
+  // }
+  // errno = error;
+  // return -1;
+  // See rt_sigaction.
+  stack_t new_ss{}, old_ss{};
+  if (stack != 0 && !CopyFromUser(&new_ss, std::bit_cast<const void*>(stack), sizeof(new_ss))) {
+    return -1;
   }
-  errno = error;
-  return -1;
+  if (!GetCurrentGuestThread()->SigAltStack(
+          stack != 0 ? &new_ss : nullptr, old_stack != 0 ? &old_ss : nullptr, &error)) {
+    errno = error;
+    return -1;
+  }
+  if (old_stack != 0 && !CopyToUser(std::bit_cast<void*>(old_stack), &old_ss, sizeof(old_ss))) {
+    return -1;
+  }
+  return 0;
+  // endregion
 }
 
 long RunGuestSyscall___NR_timer_create(long arg_1, long arg_2, long arg_3) {
   struct sigevent host_sigevent;
-  return syscall(__NR_timer_create,
-                 arg_1,
-                 ConvertGuestSigeventToHost(std::bit_cast<struct sigevent*>(arg_2), &host_sigevent),
-                 arg_3);
+  // region digitalis
+  // return syscall(__NR_timer_create,
+  //                arg_1,
+  //                ConvertGuestSigeventToHost(std::bit_cast<struct sigevent*>(arg_2),
+  //                                           &host_sigevent),
+  //                arg_3);
+  // See rt_sigaction.
+  struct sigevent guest_sigevent{};
+  if (arg_2 != 0 &&
+      !CopyFromUser(&guest_sigevent, std::bit_cast<const void*>(arg_2), sizeof(guest_sigevent))) {
+    return -1;
+  }
+  return syscall(
+      __NR_timer_create,
+      arg_1,
+      ConvertGuestSigeventToHost(arg_2 != 0 ? &guest_sigevent : nullptr, &host_sigevent),
+      arg_3);
+  // endregion
 }
 
 long RunGuestSyscall___NR_exit(long code) {
@@ -131,10 +195,19 @@ long RunGuestSyscall___NR_clone3(long arg_1, long arg_2) {
   GuestAddr guest_args_addr = static_cast<GuestAddr>(arg_1);
   size_t guest_args_size = static_cast<size_t>(arg_2);
 
-  if (guest_args_size == 0) {
-    errno = EINVAL;
+  // region digitalis
+  // if (guest_args_size == 0) {
+  //   errno = EINVAL;
+  //   return -1;
+  // }
+  // Like copy_clone_args_from_user in Linux.
+  constexpr size_t kMaxArgsSize = 4096;
+  constexpr size_t kMinArgsSize = 64;  // CLONE_ARGS_SIZE_VER0
+  if (guest_args_size > kMaxArgsSize || guest_args_size < kMinArgsSize) {
+    errno = guest_args_size > kMaxArgsSize ? E2BIG : EINVAL;
     return -1;
   }
+  // endregion
 
   Guest_clone_args local_args = {};
   size_t copy_size = std::min(guest_args_size, sizeof(Guest_clone_args));
@@ -146,7 +219,14 @@ long RunGuestSyscall___NR_clone3(long arg_1, long arg_2) {
 
   // Copy to ensure that when copy_size is less than sizeof(Guest_clone_args)
   // the rest of the struct is zero-initialized.
-  memcpy(&local_args, std::bit_cast<void*>(guest_args_addr), copy_size);
+  // region digitalis
+  // memcpy(&local_args, std::bit_cast<void*>(guest_args_addr), copy_size);
+  char guest_args[kMaxArgsSize];
+  if (!CopyFromUser(guest_args, std::bit_cast<const void*>(guest_args_addr), guest_args_size)) {
+    return -1;
+  }
+  memcpy(&local_args, guest_args, copy_size);
+  // endregion
 
   // If guest_args_size is larger than the size we know about, we must verify
   // that all additional bytes are zero, following the extensible system call
@@ -154,8 +234,11 @@ long RunGuestSyscall___NR_clone3(long arg_1, long arg_2) {
   // If any extra byte is non-zero, it means the guest is trying to use a newer
   // feature that we don't support, so we must fail with E2BIG.
   if (guest_args_size > sizeof(Guest_clone_args)) {
-    const char* extra_bytes =
-        std::bit_cast<const char*>(guest_args_addr) + sizeof(Guest_clone_args);
+    // region digitalis
+    // const char* extra_bytes =
+    //     std::bit_cast<const char*>(guest_args_addr) + sizeof(Guest_clone_args);
+    const char* extra_bytes = guest_args + sizeof(Guest_clone_args);
+    // endregion
     size_t extra_size = guest_args_size - sizeof(Guest_clone_args);
     for (size_t i = 0; i < extra_size; ++i) {
       if (extra_bytes[i] != 0) {
@@ -165,8 +248,25 @@ long RunGuestSyscall___NR_clone3(long arg_1, long arg_2) {
     }
   }
 
+  // region digitalis
+  // The upper half has the flags that only clone3 knows. Not all headers have them.
+  constexpr uint64_t kCloneClearSighand = uint64_t{1} << 32;  // CLONE_CLEAR_SIGHAND
+  constexpr uint64_t kCloneIntoCgroup = uint64_t{1} << 33;    // CLONE_INTO_CGROUP
+  const bool clear_signal_handlers = (local_args.flags & kCloneClearSighand) != 0;
+  // Like clone3_args_valid in Linux.
+  if ((local_args.flags & ~(uint64_t{0xffff'ffff} | kCloneClearSighand | kCloneIntoCgroup)) != 0 ||
+      (clear_signal_handlers && (local_args.flags & CLONE_SIGHAND) != 0)) {
+    errno = EINVAL;
+    return -1;
+  }
+  // endregion
+
   // Check for unsupported features.
-  if (local_args.set_tid != 0 || local_args.cgroup != 0) {
+  // region digitalis
+  // if (local_args.set_tid != 0 || local_args.cgroup != 0) {
+  if (local_args.set_tid != 0 || local_args.cgroup != 0 ||
+      (local_args.flags & kCloneIntoCgroup) != 0) {
+    // endregion
     TRACE("clone3: set_tid or cgroup is not supported");
     errno = ENOSYS;
     return -1;
@@ -216,8 +316,12 @@ long RunGuestSyscall___NR_clone3(long arg_1, long arg_2) {
   //                         parent_tid_arg,
   //                         tls_arg,
   //                         child_tid_arg);
-  return CloneCurrentGuestThread(
-      legacy_flags, guest_stack_top, parent_tid_arg, tls_arg, child_tid_arg);
+  return CloneCurrentGuestThread(legacy_flags,
+                                 guest_stack_top,
+                                 parent_tid_arg,
+                                 tls_arg,
+                                 child_tid_arg,
+                                 clear_signal_handlers);
   // endregion
 }
 

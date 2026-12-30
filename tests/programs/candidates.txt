@@ -1,9 +1,2 @@
 # Pending items that have a test. They leave this list, not-yet-tested.txt and pending-forms.tsv together,
 # once the summary of a CI run lists them as measured.
-syscall/close/android-fdsan-untagged-already-closed-EBADF
-syscall/openat/EROFS
-syscall/openat/proc-cpuinfo-android-alias
-syscall/openat/proc-cpuinfo-android-nofollow
-syscall/openat/proc-self-maps-hide-host-linker
-syscall/openat/proc-self-maps-linker-mapping-consistency
-syscall/openat/proc-self-maps-replace-guest-linker-path

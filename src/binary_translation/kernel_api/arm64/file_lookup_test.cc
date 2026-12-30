@@ -5,13 +5,22 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <signal.h>
+#include <sys/eventfd.h>
 #include <sys/mman.h>
+#include <sys/ptrace.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
+#include <sys/time.h>
 #include <sys/types.h>
+#include <sys/uio.h>
+#include <sys/utsname.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <memory>
 #include <string>
 
@@ -19,6 +28,7 @@
 #include "berberis/guest_os_primitives/guest_thread.h"
 #include "berberis/guest_state/guest_state.h"
 #include "berberis/kernel_api/run_guest_syscall.h"
+#include "berberis/runtime/berberis.h"
 #include "guest_types.h"
 
 namespace berberis {
@@ -164,6 +174,223 @@ TEST_F(Arm64FileLookupTest, GuestBuffersAtPageBoundary) {
   EXPECT_EQ(epoll_ctl_guest(EPOLL_CTL_MOD, end), -EFAULT);
   EXPECT_EQ(epoll_ctl_guest(EPOLL_CTL_DEL, end), -EBADF);
   EXPECT_EQ(munmap(mapping, page * 2), 0);
+}
+
+// For system calls that the translator does itself. Nothing from end() on can be accessed.
+class Arm64BadPointerTest : public ::testing::Test {
+ protected:
+  void SetUp() override {
+    // Some results are stored directly, and HandleHostSignal finds out that the guest cannot have
+    // them.
+    InitBerberis();
+    thread_.reset(GuestThread::CreateForTest(&state_));
+    ASSERT_NE(thread_.get(), nullptr);
+    state_.thread = thread_.get();
+    void* mapping =
+        mmap(nullptr, 2 * page_, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    ASSERT_NE(mapping, MAP_FAILED);
+    mapping_ = static_cast<char*>(mapping);
+    ASSERT_EQ(mprotect(end(), page_, PROT_NONE), 0);
+  }
+
+  void TearDown() override {
+    if (mapping_ != nullptr) {
+      munmap(mapping_, 2 * page_);
+    }
+  }
+
+  char* end() const { return mapping_ + page_; }
+
+  template <typename... Args>
+  int64_t Call(uint64_t nr, Args... args) {
+    const uint64_t values[6] = {ToRegister(args)...};
+    for (int i = 0; i < 6; i++) {
+      state_.cpu.x[i] = values[i];
+    }
+    state_.cpu.x[8] = nr;
+    RunGuestSyscall(&state_);
+    return static_cast<int64_t>(state_.cpu.x[0]);
+  }
+
+ private:
+  static uint64_t ToRegister(const void* pointer) { return reinterpret_cast<uint64_t>(pointer); }
+  static uint64_t ToRegister(int64_t value) { return static_cast<uint64_t>(value); }
+
+  const size_t page_ = getpagesize();
+  char* mapping_ = nullptr;
+  ThreadState state_{};
+  std::unique_ptr<GuestThread, decltype(&GuestThread::Destroy)> thread_{nullptr,
+                                                                        GuestThread::Destroy};
+};
+
+TEST_F(Arm64BadPointerTest, Gettimeofday) {
+  constexpr uint64_t kGuestGettimeofday = 169;
+  struct timeval before, now, after;
+  struct timezone host_zone, zone;
+  char* const last_time = end() - sizeof(now);
+  char* const last_zone = end() - sizeof(zone);
+  ASSERT_EQ(gettimeofday(&before, &host_zone), 0);
+  ASSERT_EQ(Call(kGuestGettimeofday, last_time, nullptr), 0);
+  ASSERT_EQ(gettimeofday(&after, nullptr), 0);
+  memcpy(&now, last_time, sizeof(now));
+  EXPECT_FALSE(timercmp(&now, &before, <));
+  EXPECT_FALSE(timercmp(&now, &after, >));
+
+  memset(last_zone, 0x55, sizeof(zone));
+  EXPECT_EQ(Call(kGuestGettimeofday, &now, last_zone), 0);
+  memcpy(&zone, last_zone, sizeof(zone));
+  EXPECT_EQ(zone.tz_minuteswest, host_zone.tz_minuteswest);
+  EXPECT_EQ(zone.tz_dsttime, host_zone.tz_dsttime);
+
+  for (char* bad : {last_time + 1, last_time + 8, end(), reinterpret_cast<char*>(1)}) {
+    EXPECT_EQ(Call(kGuestGettimeofday, bad, nullptr), -EFAULT);
+    EXPECT_EQ(Call(kGuestGettimeofday, bad, &zone), -EFAULT);
+  }
+  for (char* bad : {last_zone + 1, end(), reinterpret_cast<char*>(1)}) {
+    EXPECT_EQ(Call(kGuestGettimeofday, &now, bad), -EFAULT);
+    // The kernel does this one.
+    EXPECT_EQ(Call(kGuestGettimeofday, nullptr, bad), -EFAULT);
+  }
+}
+
+TEST_F(Arm64BadPointerTest, Uname) {
+  constexpr uint64_t kGuestUname = 160;
+  struct utsname host, guest;
+  char* const last = end() - sizeof(guest);
+  ASSERT_EQ(uname(&host), 0);
+  EXPECT_EQ(Call(kGuestUname, last), 0);
+  memcpy(&guest, last, sizeof(guest));
+  EXPECT_STREQ(guest.sysname, host.sysname);
+  EXPECT_STREQ(guest.release, host.release);
+  EXPECT_STREQ(guest.machine, "aarch64");
+  for (char* bad : {last + 1, end(), static_cast<char*>(nullptr)}) {
+    EXPECT_EQ(Call(kGuestUname, bad), -EFAULT);
+  }
+}
+
+TEST_F(Arm64BadPointerTest, TimerCreate) {
+  constexpr uint64_t kGuestTimerCreate = 107;
+  struct sigevent event = {};
+  event.sigev_notify = SIGEV_NONE;
+  char* const last = end() - sizeof(event);
+  memcpy(last, &event, sizeof(event));
+  int timer = -1;
+  // Without an event the timer has the default one.
+  for (char* good : {last, static_cast<char*>(nullptr)}) {
+    ASSERT_EQ(Call(kGuestTimerCreate, CLOCK_MONOTONIC, good, &timer), 0);
+    EXPECT_EQ(syscall(SYS_timer_delete, timer), 0);
+  }
+  for (char* bad : {last + 1, end() - 16, end(), reinterpret_cast<char*>(1)}) {
+    EXPECT_EQ(Call(kGuestTimerCreate, CLOCK_MONOTONIC, bad, &timer), -EFAULT);
+  }
+  EXPECT_EQ(Call(kGuestTimerCreate, CLOCK_MONOTONIC, last, end()), -EFAULT);
+}
+
+// No call here makes a process: the only arguments that can be read have an unknown flag.
+TEST_F(Arm64BadPointerTest, Clone3) {
+  constexpr uint64_t kGuestClone3 = 435;
+  constexpr size_t kArgsSize = 88;
+  constexpr uint64_t kUnknownFlag = uint64_t{1} << 40;
+  char* const last = end() - kArgsSize;
+  memcpy(last, &kUnknownFlag, sizeof(kUnknownFlag));
+  EXPECT_EQ(Call(kGuestClone3, last, kArgsSize), -EINVAL);
+  EXPECT_EQ(Call(kGuestClone3, last + 1, kArgsSize), -EFAULT);
+  EXPECT_EQ(Call(kGuestClone3, end(), kArgsSize), -EFAULT);
+  EXPECT_EQ(Call(kGuestClone3, nullptr, kArgsSize), -EFAULT);
+  EXPECT_EQ(Call(kGuestClone3, reinterpret_cast<char*>(1), kArgsSize), -EFAULT);
+
+  // The first version of the arguments had 64 bytes, and the size is checked before the address.
+  EXPECT_EQ(Call(kGuestClone3, last, 64), -EINVAL);
+  EXPECT_EQ(Call(kGuestClone3, end(), 64), -EFAULT);
+  EXPECT_EQ(Call(kGuestClone3, end(), 63), -EINVAL);
+  EXPECT_EQ(Call(kGuestClone3, end(), 0), -EINVAL);
+
+  // What a later version has added has to be zero, and there is at most a page of it.
+  EXPECT_EQ(Call(kGuestClone3, last, kArgsSize + 8), -EFAULT);
+  memcpy(last - 8, &kUnknownFlag, sizeof(kUnknownFlag));
+  EXPECT_EQ(Call(kGuestClone3, last - 8, kArgsSize + 8), -EINVAL);
+  end()[-1] = 1;
+  EXPECT_EQ(Call(kGuestClone3, last - 8, kArgsSize + 8), -E2BIG);
+  EXPECT_EQ(Call(kGuestClone3, last, 4097), -E2BIG);
+}
+
+TEST_F(Arm64BadPointerTest, ReadlinkatOfOwnExecutable) {
+  constexpr uint64_t kGuestReadlinkat = 78;
+  const char* const saved = GetMainExecutableRealPath();
+  constexpr char kPath[] = "/main/executable";
+  constexpr int64_t kLength = sizeof(kPath) - 1;
+  *GetMainExecutableRealPathPointer() = kPath;
+  auto read_link = [&](char* buffer, size_t size) {
+    return Call(kGuestReadlinkat, AT_FDCWD, "/proc/self/exe", buffer, size);
+  };
+  // The kernel only needs the room for the path, however long the guest says the buffer is.
+  char* const last = end() - kLength;
+  EXPECT_EQ(read_link(last, 4096), kLength);
+  EXPECT_EQ(memcmp(last, kPath, kLength), 0);
+  memset(last, 0, kLength);
+  EXPECT_EQ(read_link(end() - 5, 5), 5);
+  EXPECT_EQ(memcmp(end() - 5, kPath, 5), 0);
+  for (char* bad : {last + 1, end(), static_cast<char*>(nullptr)}) {
+    EXPECT_EQ(read_link(bad, 4096), -EFAULT);
+    EXPECT_EQ(read_link(bad, 0), -EINVAL);
+  }
+  *GetMainExecutableRealPathPointer() = saved;
+}
+
+// It is not supported, but says so only if it can.
+TEST_F(Arm64BadPointerTest, PtraceGetregset) {
+  constexpr uint64_t kGuestPtrace = 117;
+  constexpr int kNtPrstatus = 1;
+  struct iovec registers = {nullptr, 77};
+  EXPECT_EQ(Call(kGuestPtrace, int{PTRACE_GETREGSET}, getpid(), kNtPrstatus, &registers), -EINVAL);
+  EXPECT_EQ(registers.iov_len, 77u);
+  for (char* bad : {end() - 8, end(), static_cast<char*>(nullptr)}) {
+    EXPECT_EQ(Call(kGuestPtrace, int{PTRACE_GETREGSET}, getpid(), kNtPrstatus, bad), -EFAULT);
+  }
+}
+
+// The kernel stores 12 bytes for each event here, and the guest gets 16.
+TEST_F(Arm64BadPointerTest, EpollPwait) {
+  constexpr uint64_t kGuestEpollPwait = 22;
+  static_assert(sizeof(epoll_event) == 12 && sizeof(Guest_epoll_event) == 16);
+  constexpr uint64_t kData[] = {0x1122334455667788, 0x99aabbccddeeff00};
+  const int epoll = epoll_create1(EPOLL_CLOEXEC);
+  ASSERT_GE(epoll, 0);
+  int ready[2];
+  for (int i = 0; i < 2; i++) {
+    ready[i] = eventfd(1, EFD_CLOEXEC);
+    ASSERT_GE(ready[i], 0);
+    epoll_event event = {};
+    event.events = EPOLLIN;
+    event.data.u64 = kData[i];
+    ASSERT_EQ(epoll_ctl(epoll, EPOLL_CTL_ADD, ready[i], &event), 0);
+  }
+  auto wait = [&](char* events) { return Call(kGuestEpollPwait, epoll, events, 2, 0, nullptr, 8); };
+  auto check = [&](const char* events, int count) {
+    uint64_t seen = 0;
+    for (int i = 0; i < count; i++) {
+      Guest_epoll_event event;
+      memcpy(&event, events + i * sizeof(event), sizeof(event));
+      EXPECT_EQ(event.events, uint32_t{EPOLLIN});
+      EXPECT_TRUE(event.data == kData[0] || event.data == kData[1]);
+      EXPECT_NE(event.data, seen);
+      seen = event.data;
+    }
+  };
+  char* const last = end() - 2 * sizeof(Guest_epoll_event);
+  ASSERT_EQ(wait(last), 2);
+  check(last, 2);
+  // There is room for both events of the kernel, but only for one of the guest.
+  char* const short_of_one = end() - 2 * sizeof(epoll_event);
+  ASSERT_EQ(wait(short_of_one), 1);
+  check(short_of_one, 1);
+  // The kernel has room for one, and the guest for none.
+  EXPECT_EQ(wait(end() - sizeof(epoll_event)), -EFAULT);
+  EXPECT_EQ(wait(end()), -EFAULT);
+  EXPECT_EQ(wait(nullptr), -EFAULT);
+  close(ready[0]);
+  close(ready[1]);
+  close(epoll);
 }
 
 TEST_F(Arm64FileLookupTest, PathAndDirectoryFdLookupsStayFresh) {
@@ -329,6 +556,32 @@ TEST_F(Arm64FileLookupTest, LinkerScriptIsReplacedOnlyForReading) {
   EXPECT_TRUE(is_script(O_RDONLY | O_CREAT));
   EXPECT_TRUE(is_script(O_WRONLY | O_CREAT | O_TRUNC));
   EXPECT_EQ(unlink(script.c_str()), 0);
+}
+
+TEST_F(Arm64FileLookupTest, ShortFileOrDirectoryIsNoLinkerScript) {
+  const std::string name = root_ + "/libc++.so";
+  auto check_own = [&] {
+    struct stat expected = {}, observed = {};
+    ASSERT_EQ(stat(name.c_str(), &expected), 0);
+    const long fd = Invoke(kGuestOpenat, AT_FDCWD, name.c_str(), O_RDONLY, 0);
+    ASSERT_GE(fd, 0);
+    EXPECT_EQ(fstat(fd, &observed), 0);
+    EXPECT_EQ(observed.st_dev, expected.st_dev);
+    EXPECT_EQ(observed.st_ino, expected.st_ino);
+    close(fd);
+  };
+  for (const char* content : {"", "abc"}) {
+    const int file = open(name.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    ASSERT_GE(file, 0);
+    const ssize_t size = strlen(content);
+    EXPECT_EQ(write(file, content, size), size);
+    close(file);
+    check_own();
+    EXPECT_EQ(unlink(name.c_str()), 0);
+  }
+  ASSERT_EQ(mkdir(name.c_str(), 0700), 0);
+  check_own();
+  EXPECT_EQ(rmdir(name.c_str()), 0);
 }
 
 TEST_F(Arm64FileLookupTest, OpeningALinkItselfKeepsItsAccessTime) {

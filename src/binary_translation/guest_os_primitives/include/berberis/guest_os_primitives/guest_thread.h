@@ -55,7 +55,9 @@ pid_t CloneGuestThread(GuestThread* thread,
                        GuestAddr parent_tid,
                        GuestAddr new_tls,
                        GuestAddr child_tid,
-                       ForkFileLocks files = {});
+                       ForkFileLocks files = {},
+                       // Like CLONE_CLEAR_SIGHAND, which only clone3 can have in its flags.
+                       bool clear_signal_handlers = false);
 
 struct GuestArgumentBuffer;
 void RunGuestPthreadKeyDtor(GuestAddr pc, GuestArgumentBuffer* buf);
@@ -111,6 +113,9 @@ class GuestThread {
 #if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
   // For ExecuteGuest, once such a handler has returned. Goes back to the state on the guest stack.
   void ReturnFromSignalHandler();
+  // For the system call rt_sigreturn. The dispatcher runs it, before any other guest code: whoever
+  // runs the SVC goes on with the PC behind it.
+  void RequestSigreturn();
 #endif
   // endregion
 
@@ -137,6 +142,15 @@ class GuestThread {
   bool SigAltStack(const stack_t* ss, stack_t* old_ss, int* error);
   void SwitchToSigAltStack();
   bool IsOnSigAltStack() const;
+  // region digitalis
+  // For the signal frame: what SigAltStack has got last, with its flags.
+  [[nodiscard]] stack_t GetSigAltStack() const;
+  // A handler starts without the alternate stack if that has SS_AUTODISARM. So the handler may
+  // switch to other code, and that can use the same stack for its signals.
+  void DisarmSigAltStack();
+  // From the signal frame, with the SP the handler returns to.
+  void RestoreSigAltStack(const stack_t& stack);
+  // endregion
 
   void DisallowStackUnmap() { mmap_size_ = 0; }
   [[nodiscard]] GuestAddr GetStackTop() const { return stack_top_; }
@@ -206,6 +220,8 @@ class GuestThread {
   // region digitalis
   // At the end: the proxy libraries read the members above.
   void* last_jni_env_ = nullptr;
+  bool is_sigreturn_requested_ = false;
+  int sig_alt_stack_flags_ = 0;
   // endregion
 };
 

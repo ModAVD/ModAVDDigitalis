@@ -11,141 +11,21 @@ s2-elf-file-map/mmap/822/t0/r0 two-gear 231 0 run 52621461148: the bytes behind 
 s2-elf-file-map/mmap/823/t0/r0 two-gear 231 0 run 52621461148: the bytes behind the segment on its last page are cleared on purpose, sys_mman_emulation.cc says why.
 s2-elf-container-map/mmap/822/t0/r0 two-gear 231 0 run 52621461148: the bytes behind the segment on its last page are cleared on purpose, sys_mman_emulation.cc says why.
 s2-elf-container-map/mmap/823/t0/r0 two-gear 231 0 run 52621461148: the bytes behind the segment on its last page are cleared on purpose, sys_mman_emulation.cc says why.
-last-library-name-short/openat/900/t0/r0 interpret-only 6513249 -2 fork run 52666806088: A file named libc++.so with less than four bytes is taken for a linker script and replaced by the system library, which this host does not have.
-last-library-name-directory/openat/900/t0/r0 interpret-only 1 -2 fork run 52666806088: A directory named libc++.so is taken for a linker script and replaced by the system library, which this host does not have.
-last-fcntl-queries/fcntl/900/t0/r0 interpret-only 1 -38 fork run 52666806088: GuestFcntl passes on only the commands it lists and answers ENOSYS to all others.
-last-fcntl-queries/fcntl/901/t0/r0 interpret-only 0 -38 fork run 52666806088: GuestFcntl passes on only the commands it lists and answers ENOSYS to all others.
-last-fcntl-queries/fcntl/902/t0/r0 interpret-only 0 -38 fork run 52666806088: GuestFcntl passes on only the commands it lists and answers ENOSYS to all others.
-last-fcntl-queries/fcntl/903/t0/r0 interpret-only 1 -38 fork run 52666806088: GuestFcntl passes on only the commands it lists and answers ENOSYS to all others.
-last-fcntl-queries/fcntl/904/t0/r0 interpret-only 0 -38 fork run 52666806088: GuestFcntl passes on only the commands it lists and answers ENOSYS to all others.
-last-fcntl-queries/fcntl/905/t0/r0 interpret-only 0 77 fork run 52666806088: GuestFcntl passes on only the commands it lists and answers ENOSYS to all others.
-last-fcntl-queries/fcntl/906/t0/r0 interpret-only 0 -38 fork run 52666806088: GuestFcntl passes on only the commands it lists and answers ENOSYS to all others.
-last-fcntl-queries/fcntl/907/t0/r0 interpret-only 2 77 fork run 52666806088: GuestFcntl passes on only the commands it lists and answers ENOSYS to all others.
-last-fcntl-queries/fcntl/908/t0/r0 interpret-only -22 -38 fork run 52666806088: GuestFcntl passes on only the commands it lists and answers ENOSYS to all others.
-last-fcntl-queries/fcntl/909/t0/r0 interpret-only -22 -38 fork run 52666806088: GuestFcntl passes on only the commands it lists and answers ENOSYS to all others.
-last-fcntl-queries/fcntl/910/t0/r0 interpret-only -22 -38 fork run 52666806088: GuestFcntl passes on only the commands it lists and answers ENOSYS to all others.
-last-fcntl-queries/fcntl/911/t0/r0 interpret-only -22 -38 fork run 52666806088: GuestFcntl passes on only the commands it lists and answers ENOSYS to all others.
-last-clone-thread-refused/clone/900/t0/r0 interpret-only -22 1 fork run 52666806088: CLONE_THREAD without CLONE_SIGHAND starts a thread, the kernel's check of the flags is not reached.
-last-clone-same-stack/clone/900/t0/r0 interpret-only 1 0 fork run 52666806088: CloneGuestThread returns EINVAL as a positive number, which looks like a process ID, where Linux shares the stack.
-last-clone-same-stack/clone/901/t0/r0 interpret-only 14080 -1 fork run 52666806088: CloneGuestThread returns EINVAL as a positive number, which looks like a process ID, where Linux shares the stack.
-last-clone-link/clone/900/t0/r0 interpret-only 1 0 fork run 52666806088: A thread with a new stack starts with x30 cleared, Linux keeps the caller's.
-last-clone-null-parent-tid/clone/900/t0/r0 interpret-only 1 exit:-11 fork run 52666806088: The thread ID is stored through a null pointer, Linux ignores that it cannot store it.
-last-clone3-processes/clone3/901/t0/r0 interpret-only 18688 18432 fork run 52666806088: clone3 cuts the flags to 32 bits, so that CLONE_CLEAR_SIGHAND is lost.
-last-ptrace-registers/ptrace/900/t0/r0 interpret-only 0 -22 fork run 52666806088: PTRACE_GETREGSET and PTRACE_GETSIGINFO are not implemented.
-last-ptrace-registers/ptrace/901/t0/r0 interpret-only 272 0 fork run 52666806088: PTRACE_GETREGSET and PTRACE_GETSIGINFO are not implemented.
-last-ptrace-registers/ptrace/902/t0/r0 interpret-only 129 0 fork run 52666806088: PTRACE_GETREGSET and PTRACE_GETSIGINFO are not implemented.
-last-ptrace-registers/ptrace/903/t0/r0 interpret-only 0 -1 fork run 52666806088: PTRACE_GETREGSET and PTRACE_GETSIGINFO are not implemented.
-last-ptrace-registers/ptrace/904/t0/r0 interpret-only 19 0 fork run 52666806088: PTRACE_GETREGSET and PTRACE_GETSIGINFO are not implemented.
-last-clock-bad-output/clock_gettime/900/t0/r0 interpret-only -14 guest-signal:11@0x1/exit:-11 fork run 52666806088: The result is stored through the guest's pointer without a check.
-last-futex-bad-pointer/futex/900/t0/r0 interpret-only -14 guest-signal:11@0x1000/exit:-11 fork run 52666806088: The futex word is read through the guest's pointer without a check.
-last-sigaction-forms/rt_sigaction/906/t0/r0 interpret-only 67108864 0 fork run 52666806088: SA_RESTORER and the restorer of an ignored signal are not given back.
-last-sigaction-forms/rt_sigaction/907/t0/r0 interpret-only 1193046 0 fork run 52666806088: SA_RESTORER and the restorer of an ignored signal are not given back.
-last-sigaction-bad-new/rt_sigaction/900/t0/r0 interpret-only -14 exit:-11 fork run 52666806088: The new action is read through the guest's pointer without a check.
-last-sigaction-bad-old/rt_sigaction/900/t0/r0 interpret-only -14 exit:-11 fork run 52666806088: The old action is stored through the guest's pointer without a check.
-last-abort-handler/rt_sigaction/901/t0/r0 interpret-only 1 0 fork run 52666806088: A handler for SIGABRT is accepted and not installed.
-last-abort-handler/rt_sigaction/902/t0/r0 interpret-only 18688 6 fork run 52666806088: A handler for SIGABRT is accepted and not installed.
-last-counting-restorer/rt_sigaction/901/t0/r0 interpret-only 1 0 fork run 52666806088: The guest's own sa_restorer does not run after the handler.
-last-explicit-return/rt_sigreturn/900/t0/r0 interpret-only 1 -38 fork run 52666806088: The system call rt_sigreturn is not implemented.
-last-context-frame-chain/rt_sigreturn/900/t0/r0 interpret-only 1 0 fork run 52666806088: The handler starts without a frame record that leads to the interrupted function.
-last-context-frame-chain/rt_sigreturn/901/t0/r0 interpret-only 1 0 fork run 52666806088: The handler starts without a frame record that leads to the interrupted function.
-@exit/last-context-bad-magic interpret-only -11 exit:37 fork run 52666806088: A damaged signal frame is accepted, Linux ends the process with SIGSEGV.
-last-altstack-autodisarm/sigaltstack/900/t0/r0 interpret-only 0 -22 fork run 52666806088: SS_AUTODISARM is refused.
-last-altstack-autodisarm/sigaltstack/901/t0/r0 interpret-only -2147483648 2 fork run 52666806088: SS_AUTODISARM is refused.
-last-altstack-autodisarm/sigaltstack/902/t0/r0 interpret-only 1 0 fork run 52666806088: SS_AUTODISARM is refused.
-last-altstack-autodisarm/sigaltstack/904/t0/r0 interpret-only 65536 0 fork run 52666806088: SS_AUTODISARM is refused.
-last-altstack-bad-new/sigaltstack/900/t0/r0 interpret-only -14 exit:-11 fork run 52666806088: The new stack is read through the guest's pointer without a check.
-last-altstack-bad-old/sigaltstack/900/t0/r0 interpret-only -14 exit:-11 fork run 52666806088: The old stack is stored through the guest's pointer without a check.
-last-exec-bad-environment/execve/900/t0/r0 interpret-only -14 guest-signal:11@0x8/exit:-11 fork run 52666806088: The environment is read through the guest's pointer without a check.
-last-library-name-short/openat/900/t0/r0 lite-translate-or-interpret 6513249 -2 fork run 52666806088: A file named libc++.so with less than four bytes is taken for a linker script and replaced by the system library, which this host does not have.
-last-library-name-directory/openat/900/t0/r0 lite-translate-or-interpret 1 -2 fork run 52666806088: A directory named libc++.so is taken for a linker script and replaced by the system library, which this host does not have.
-last-fcntl-queries/fcntl/900/t0/r0 lite-translate-or-interpret 1 -38 fork run 52666806088: GuestFcntl passes on only the commands it lists and answers ENOSYS to all others.
-last-fcntl-queries/fcntl/901/t0/r0 lite-translate-or-interpret 0 -38 fork run 52666806088: GuestFcntl passes on only the commands it lists and answers ENOSYS to all others.
-last-fcntl-queries/fcntl/902/t0/r0 lite-translate-or-interpret 0 -38 fork run 52666806088: GuestFcntl passes on only the commands it lists and answers ENOSYS to all others.
-last-fcntl-queries/fcntl/903/t0/r0 lite-translate-or-interpret 1 -38 fork run 52666806088: GuestFcntl passes on only the commands it lists and answers ENOSYS to all others.
-last-fcntl-queries/fcntl/904/t0/r0 lite-translate-or-interpret 0 -38 fork run 52666806088: GuestFcntl passes on only the commands it lists and answers ENOSYS to all others.
-last-fcntl-queries/fcntl/905/t0/r0 lite-translate-or-interpret 0 77 fork run 52666806088: GuestFcntl passes on only the commands it lists and answers ENOSYS to all others.
-last-fcntl-queries/fcntl/906/t0/r0 lite-translate-or-interpret 0 -38 fork run 52666806088: GuestFcntl passes on only the commands it lists and answers ENOSYS to all others.
-last-fcntl-queries/fcntl/907/t0/r0 lite-translate-or-interpret 2 77 fork run 52666806088: GuestFcntl passes on only the commands it lists and answers ENOSYS to all others.
-last-fcntl-queries/fcntl/908/t0/r0 lite-translate-or-interpret -22 -38 fork run 52666806088: GuestFcntl passes on only the commands it lists and answers ENOSYS to all others.
-last-fcntl-queries/fcntl/909/t0/r0 lite-translate-or-interpret -22 -38 fork run 52666806088: GuestFcntl passes on only the commands it lists and answers ENOSYS to all others.
-last-fcntl-queries/fcntl/910/t0/r0 lite-translate-or-interpret -22 -38 fork run 52666806088: GuestFcntl passes on only the commands it lists and answers ENOSYS to all others.
-last-fcntl-queries/fcntl/911/t0/r0 lite-translate-or-interpret -22 -38 fork run 52666806088: GuestFcntl passes on only the commands it lists and answers ENOSYS to all others.
-last-clone-thread-refused/clone/900/t0/r0 lite-translate-or-interpret -22 1 fork run 52666806088: CLONE_THREAD without CLONE_SIGHAND starts a thread, the kernel's check of the flags is not reached.
-last-clone-same-stack/clone/900/t0/r0 lite-translate-or-interpret 1 0 fork run 52666806088: CloneGuestThread returns EINVAL as a positive number, which looks like a process ID, where Linux shares the stack.
-last-clone-same-stack/clone/901/t0/r0 lite-translate-or-interpret 14080 -1 fork run 52666806088: CloneGuestThread returns EINVAL as a positive number, which looks like a process ID, where Linux shares the stack.
-last-clone-link/clone/900/t0/r0 lite-translate-or-interpret 1 0 fork run 52666806088: A thread with a new stack starts with x30 cleared, Linux keeps the caller's.
-last-clone-null-parent-tid/clone/900/t0/r0 lite-translate-or-interpret 1 exit:-11 fork run 52666806088: The thread ID is stored through a null pointer, Linux ignores that it cannot store it.
-last-clone3-processes/clone3/901/t0/r0 lite-translate-or-interpret 18688 18432 fork run 52666806088: clone3 cuts the flags to 32 bits, so that CLONE_CLEAR_SIGHAND is lost.
-last-ptrace-registers/ptrace/900/t0/r0 lite-translate-or-interpret 0 -22 fork run 52666806088: PTRACE_GETREGSET and PTRACE_GETSIGINFO are not implemented.
-last-ptrace-registers/ptrace/901/t0/r0 lite-translate-or-interpret 272 0 fork run 52666806088: PTRACE_GETREGSET and PTRACE_GETSIGINFO are not implemented.
-last-ptrace-registers/ptrace/902/t0/r0 lite-translate-or-interpret 129 0 fork run 52666806088: PTRACE_GETREGSET and PTRACE_GETSIGINFO are not implemented.
-last-ptrace-registers/ptrace/903/t0/r0 lite-translate-or-interpret 0 -1 fork run 52666806088: PTRACE_GETREGSET and PTRACE_GETSIGINFO are not implemented.
-last-ptrace-registers/ptrace/904/t0/r0 lite-translate-or-interpret 19 0 fork run 52666806088: PTRACE_GETREGSET and PTRACE_GETSIGINFO are not implemented.
-last-clock-bad-output/clock_gettime/900/t0/r0 lite-translate-or-interpret -14 guest-signal:11@0x1/exit:-11 fork run 52666806088: The result is stored through the guest's pointer without a check.
-last-futex-bad-pointer/futex/900/t0/r0 lite-translate-or-interpret -14 guest-signal:11@0x1000/exit:-11 fork run 52666806088: The futex word is read through the guest's pointer without a check.
-last-sigaction-forms/rt_sigaction/906/t0/r0 lite-translate-or-interpret 67108864 0 fork run 52666806088: SA_RESTORER and the restorer of an ignored signal are not given back.
-last-sigaction-forms/rt_sigaction/907/t0/r0 lite-translate-or-interpret 1193046 0 fork run 52666806088: SA_RESTORER and the restorer of an ignored signal are not given back.
-last-sigaction-bad-new/rt_sigaction/900/t0/r0 lite-translate-or-interpret -14 exit:-11 fork run 52666806088: The new action is read through the guest's pointer without a check.
-last-sigaction-bad-old/rt_sigaction/900/t0/r0 lite-translate-or-interpret -14 exit:-11 fork run 52666806088: The old action is stored through the guest's pointer without a check.
-last-abort-handler/rt_sigaction/901/t0/r0 lite-translate-or-interpret 1 0 fork run 52666806088: A handler for SIGABRT is accepted and not installed.
-last-abort-handler/rt_sigaction/902/t0/r0 lite-translate-or-interpret 18688 6 fork run 52666806088: A handler for SIGABRT is accepted and not installed.
-last-counting-restorer/rt_sigaction/901/t0/r0 lite-translate-or-interpret 1 0 fork run 52666806088: The guest's own sa_restorer does not run after the handler.
-last-explicit-return/rt_sigreturn/900/t0/r0 lite-translate-or-interpret 1 -38 fork run 52666806088: The system call rt_sigreturn is not implemented.
-last-context-frame-chain/rt_sigreturn/900/t0/r0 lite-translate-or-interpret 1 0 fork run 52666806088: The handler starts without a frame record that leads to the interrupted function.
-last-context-frame-chain/rt_sigreturn/901/t0/r0 lite-translate-or-interpret 1 0 fork run 52666806088: The handler starts without a frame record that leads to the interrupted function.
-@exit/last-context-bad-magic lite-translate-or-interpret -11 exit:37 fork run 52666806088: A damaged signal frame is accepted, Linux ends the process with SIGSEGV.
-last-altstack-autodisarm/sigaltstack/900/t0/r0 lite-translate-or-interpret 0 -22 fork run 52666806088: SS_AUTODISARM is refused.
-last-altstack-autodisarm/sigaltstack/901/t0/r0 lite-translate-or-interpret -2147483648 2 fork run 52666806088: SS_AUTODISARM is refused.
-last-altstack-autodisarm/sigaltstack/902/t0/r0 lite-translate-or-interpret 1 0 fork run 52666806088: SS_AUTODISARM is refused.
-last-altstack-autodisarm/sigaltstack/904/t0/r0 lite-translate-or-interpret 65536 0 fork run 52666806088: SS_AUTODISARM is refused.
-last-altstack-bad-new/sigaltstack/900/t0/r0 lite-translate-or-interpret -14 exit:-11 fork run 52666806088: The new stack is read through the guest's pointer without a check.
-last-altstack-bad-old/sigaltstack/900/t0/r0 lite-translate-or-interpret -14 exit:-11 fork run 52666806088: The old stack is stored through the guest's pointer without a check.
-last-exec-bad-environment/execve/900/t0/r0 lite-translate-or-interpret -14 guest-signal:11@0x8/exit:-11 fork run 52666806088: The environment is read through the guest's pointer without a check.
-last-library-name-short/openat/900/t0/r0 two-gear 6513249 -2 fork run 52666806088: A file named libc++.so with less than four bytes is taken for a linker script and replaced by the system library, which this host does not have.
-last-library-name-directory/openat/900/t0/r0 two-gear 1 -2 fork run 52666806088: A directory named libc++.so is taken for a linker script and replaced by the system library, which this host does not have.
-last-fcntl-queries/fcntl/900/t0/r0 two-gear 1 -38 fork run 52666806088: GuestFcntl passes on only the commands it lists and answers ENOSYS to all others.
-last-fcntl-queries/fcntl/901/t0/r0 two-gear 0 -38 fork run 52666806088: GuestFcntl passes on only the commands it lists and answers ENOSYS to all others.
-last-fcntl-queries/fcntl/902/t0/r0 two-gear 0 -38 fork run 52666806088: GuestFcntl passes on only the commands it lists and answers ENOSYS to all others.
-last-fcntl-queries/fcntl/903/t0/r0 two-gear 1 -38 fork run 52666806088: GuestFcntl passes on only the commands it lists and answers ENOSYS to all others.
-last-fcntl-queries/fcntl/904/t0/r0 two-gear 0 -38 fork run 52666806088: GuestFcntl passes on only the commands it lists and answers ENOSYS to all others.
-last-fcntl-queries/fcntl/905/t0/r0 two-gear 0 77 fork run 52666806088: GuestFcntl passes on only the commands it lists and answers ENOSYS to all others.
-last-fcntl-queries/fcntl/906/t0/r0 two-gear 0 -38 fork run 52666806088: GuestFcntl passes on only the commands it lists and answers ENOSYS to all others.
-last-fcntl-queries/fcntl/907/t0/r0 two-gear 2 77 fork run 52666806088: GuestFcntl passes on only the commands it lists and answers ENOSYS to all others.
-last-fcntl-queries/fcntl/908/t0/r0 two-gear -22 -38 fork run 52666806088: GuestFcntl passes on only the commands it lists and answers ENOSYS to all others.
-last-fcntl-queries/fcntl/909/t0/r0 two-gear -22 -38 fork run 52666806088: GuestFcntl passes on only the commands it lists and answers ENOSYS to all others.
-last-fcntl-queries/fcntl/910/t0/r0 two-gear -22 -38 fork run 52666806088: GuestFcntl passes on only the commands it lists and answers ENOSYS to all others.
-last-fcntl-queries/fcntl/911/t0/r0 two-gear -22 -38 fork run 52666806088: GuestFcntl passes on only the commands it lists and answers ENOSYS to all others.
-last-clone-thread-refused/clone/900/t0/r0 two-gear -22 1 fork run 52666806088: CLONE_THREAD without CLONE_SIGHAND starts a thread, the kernel's check of the flags is not reached.
-last-clone-same-stack/clone/900/t0/r0 two-gear 1 0 fork run 52666806088: CloneGuestThread returns EINVAL as a positive number, which looks like a process ID, where Linux shares the stack.
-last-clone-same-stack/clone/901/t0/r0 two-gear 14080 -1 fork run 52666806088: CloneGuestThread returns EINVAL as a positive number, which looks like a process ID, where Linux shares the stack.
-last-clone-link/clone/900/t0/r0 two-gear 1 0 fork run 52666806088: A thread with a new stack starts with x30 cleared, Linux keeps the caller's.
-last-clone-null-parent-tid/clone/900/t0/r0 two-gear 1 exit:-11 fork run 52666806088: The thread ID is stored through a null pointer, Linux ignores that it cannot store it.
-last-clone3-processes/clone3/901/t0/r0 two-gear 18688 18432 fork run 52666806088: clone3 cuts the flags to 32 bits, so that CLONE_CLEAR_SIGHAND is lost.
-last-ptrace-registers/ptrace/900/t0/r0 two-gear 0 -22 fork run 52666806088: PTRACE_GETREGSET and PTRACE_GETSIGINFO are not implemented.
-last-ptrace-registers/ptrace/901/t0/r0 two-gear 272 0 fork run 52666806088: PTRACE_GETREGSET and PTRACE_GETSIGINFO are not implemented.
-last-ptrace-registers/ptrace/902/t0/r0 two-gear 129 0 fork run 52666806088: PTRACE_GETREGSET and PTRACE_GETSIGINFO are not implemented.
-last-ptrace-registers/ptrace/903/t0/r0 two-gear 0 -1 fork run 52666806088: PTRACE_GETREGSET and PTRACE_GETSIGINFO are not implemented.
-last-ptrace-registers/ptrace/904/t0/r0 two-gear 19 0 fork run 52666806088: PTRACE_GETREGSET and PTRACE_GETSIGINFO are not implemented.
-last-clock-bad-output/clock_gettime/900/t0/r0 two-gear -14 guest-signal:11@0x1/exit:-11 fork run 52666806088: The result is stored through the guest's pointer without a check.
-last-futex-bad-pointer/futex/900/t0/r0 two-gear -14 guest-signal:11@0x1000/exit:-11 fork run 52666806088: The futex word is read through the guest's pointer without a check.
-last-sigaction-forms/rt_sigaction/906/t0/r0 two-gear 67108864 0 fork run 52666806088: SA_RESTORER and the restorer of an ignored signal are not given back.
-last-sigaction-forms/rt_sigaction/907/t0/r0 two-gear 1193046 0 fork run 52666806088: SA_RESTORER and the restorer of an ignored signal are not given back.
-last-sigaction-bad-new/rt_sigaction/900/t0/r0 two-gear -14 exit:-11 fork run 52666806088: The new action is read through the guest's pointer without a check.
-last-sigaction-bad-old/rt_sigaction/900/t0/r0 two-gear -14 exit:-11 fork run 52666806088: The old action is stored through the guest's pointer without a check.
-last-abort-handler/rt_sigaction/901/t0/r0 two-gear 1 0 fork run 52666806088: A handler for SIGABRT is accepted and not installed.
-last-abort-handler/rt_sigaction/902/t0/r0 two-gear 18688 6 fork run 52666806088: A handler for SIGABRT is accepted and not installed.
-last-counting-restorer/rt_sigaction/901/t0/r0 two-gear 1 0 fork run 52666806088: The guest's own sa_restorer does not run after the handler.
-last-explicit-return/rt_sigreturn/900/t0/r0 two-gear 1 -38 fork run 52666806088: The system call rt_sigreturn is not implemented.
-last-context-frame-chain/rt_sigreturn/900/t0/r0 two-gear 1 0 fork run 52666806088: The handler starts without a frame record that leads to the interrupted function.
-last-context-frame-chain/rt_sigreturn/901/t0/r0 two-gear 1 0 fork run 52666806088: The handler starts without a frame record that leads to the interrupted function.
-@exit/last-context-bad-magic two-gear -11 exit:37 fork run 52666806088: A damaged signal frame is accepted, Linux ends the process with SIGSEGV.
-last-altstack-autodisarm/sigaltstack/900/t0/r0 two-gear 0 -22 fork run 52666806088: SS_AUTODISARM is refused.
-last-altstack-autodisarm/sigaltstack/901/t0/r0 two-gear -2147483648 2 fork run 52666806088: SS_AUTODISARM is refused.
-last-altstack-autodisarm/sigaltstack/902/t0/r0 two-gear 1 0 fork run 52666806088: SS_AUTODISARM is refused.
-last-altstack-autodisarm/sigaltstack/904/t0/r0 two-gear 65536 0 fork run 52666806088: SS_AUTODISARM is refused.
-last-altstack-bad-new/sigaltstack/900/t0/r0 two-gear -14 exit:-11 fork run 52666806088: The new stack is read through the guest's pointer without a check.
-last-altstack-bad-old/sigaltstack/900/t0/r0 two-gear -14 exit:-11 fork run 52666806088: The old stack is stored through the guest's pointer without a check.
-last-exec-bad-environment/execve/900/t0/r0 two-gear -14 guest-signal:11@0x8/exit:-11 fork run 52666806088: The environment is read through the guest's pointer without a check.
+last-clone-same-stack/clone/900/t0/r0 interpret-only 1 0 fork run 52666806088: A child with shared memory and no stack of its own is refused with EINVAL unless the parent waits for it (CLONE_VFORK), where Linux shares the stack.
+last-clone-same-stack/clone/901/t0/r0 interpret-only 14080 -1 fork run 52666806088: A child with shared memory and no stack of its own is refused with EINVAL unless the parent waits for it (CLONE_VFORK), where Linux shares the stack.
+last-clone-same-stack/clone/900/t0/r0 lite-translate-or-interpret 1 0 fork run 52666806088: A child with shared memory and no stack of its own is refused with EINVAL unless the parent waits for it (CLONE_VFORK), where Linux shares the stack.
+last-clone-same-stack/clone/901/t0/r0 lite-translate-or-interpret 14080 -1 fork run 52666806088: A child with shared memory and no stack of its own is refused with EINVAL unless the parent waits for it (CLONE_VFORK), where Linux shares the stack.
+last-clone-same-stack/clone/900/t0/r0 two-gear 1 0 fork run 52666806088: A child with shared memory and no stack of its own is refused with EINVAL unless the parent waits for it (CLONE_VFORK), where Linux shares the stack.
+last-clone-same-stack/clone/901/t0/r0 two-gear 14080 -1 fork run 52666806088: A child with shared memory and no stack of its own is refused with EINVAL unless the parent waits for it (CLONE_VFORK), where Linux shares the stack.
+last-ptrace-registers/ptrace/900/t0/r0 interpret-only 0 -22 fork run 52666806088: PTRACE_GETREGSET is not implemented, the registers of the traced process are those of the host.
+last-ptrace-registers/ptrace/902/t0/r0 interpret-only 129 0 fork run 52666806088: PTRACE_GETREGSET is not implemented, the registers of the traced process are those of the host.
+last-ptrace-registers/ptrace/900/t0/r0 lite-translate-or-interpret 0 -22 fork run 52666806088: PTRACE_GETREGSET is not implemented, the registers of the traced process are those of the host.
+last-ptrace-registers/ptrace/902/t0/r0 lite-translate-or-interpret 129 0 fork run 52666806088: PTRACE_GETREGSET is not implemented, the registers of the traced process are those of the host.
+last-ptrace-registers/ptrace/900/t0/r0 two-gear 0 -22 fork run 52666806088: PTRACE_GETREGSET is not implemented, the registers of the traced process are those of the host.
+last-ptrace-registers/ptrace/902/t0/r0 two-gear 129 0 fork run 52666806088: PTRACE_GETREGSET is not implemented, the registers of the traced process are those of the host.
+last-abort-ignored/rt_sigaction/900/t0/r0 interpret-only 18688 6 run 52742310348: with SIG_IGN for SIGABRT the host keeps its own action, see SetGuestSignalHandler and RaiseAbortInGuest, so the signal ends the process.
+last-abort-ignored/rt_sigaction/900/t0/r0 lite-translate-or-interpret 18688 6 run 52742310348: with SIG_IGN for SIGABRT the host keeps its own action, see SetGuestSignalHandler and RaiseAbortInGuest, so the signal ends the process.
+last-abort-ignored/rt_sigaction/900/t0/r0 two-gear 18688 6 run 52742310348: with SIG_IGN for SIGABRT the host keeps its own action, see SetGuestSignalHandler and RaiseAbortInGuest, so the signal ends the process.
 last-high-half/mmap/900/t0/r0 interpret-only 1 -13 fork run 52671419669: The third and fourth gigabyte are kept for translated code on purpose, see mmap_posix.cc.
 last-high-half/mmap/901/t0/r0 interpret-only 1 -17 fork run 52671419669: The third and fourth gigabyte are kept for translated code on purpose, see mmap_posix.cc.
 last-high-half/mprotect/900/t0/r0 interpret-only 0 -13 fork run 52671419669: The third and fourth gigabyte are kept for translated code on purpose, see mmap_posix.cc.
