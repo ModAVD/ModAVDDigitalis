@@ -291,7 +291,7 @@ def fixture_sources(bt):
     # references have strict local failure-only definitions; never supply a
     # usable loader or return a pretend-success value.
     api=bt.parent/"native_bridge_support/android_api"
-    added=d12_env.source(api)+"\n"+extra_forwards.source(api,table_slots())
+    added=d12_env.source(api)+"\n"+extra_forwards.source(api)
     return {HEADER:(HERE/"c9_common.h").read_text(),SOURCE:generated().replace("// @D12@",added),
             **extra_forwards.tables(bt),
             "digitalis_ci_c9_jni_product.cc":(bt/"jni/jni_trampolines.cc").read_text(),

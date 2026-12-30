@@ -2,7 +2,8 @@
 # case calls, TAB, what the case establishes. All listed cases must pass in the run at hand (derived.py), and their
 # source must still call the function. "-" means that no call stands in the case itself; the last column says who makes it.
 # ndk: upstream-case:ndk:<case>, the pinned upstream program run on the device. Default translation mode only.
-# host: a unit test of the component job, from its test report.
+# host: a unit test of the component job, from its test report. The product's table must register the function for the
+#   library and name of the item, because the unit test calls it directly.
 # d12-ndk: d12:ndk:<case>, a case of d12_bionic.cc run on the device. Default translation mode only.
 # First seen in run 52518990922 (android-fixed-upstream-ndk, host-test-reports-component),
 # the d12-ndk rows in run 52621461148 (android-fixed-upstream-ndk).

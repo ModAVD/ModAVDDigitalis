@@ -263,3 +263,4 @@ itf:libOpenSLES:SLVolume::SetStereoPosition
 itf:libOpenSLES:SLVolume::SetVolumeLevel
 proc:egl:glDebugMessageCallbackAMD
 program:exec-argv0-distinct-executable-name
+resolve:libwebviewchromium_plat_support:JNI_OnLoad

@@ -77,11 +77,11 @@ The first complete run of these upstream fixtures ([Checks 52256504143](https://
 
 The separate ARM64 dynamic resolver checks **5,540 advertised symbol names of 20 libraries** without calling them: 2,104 of libc, libm and libandroid, and 3,436 of 17 more libraries that an application can open. Each actual address must be nonzero and `dladdr` must identify the corresponding library; the request list is checked against the exact patched build inventory and its guest hash. This only credits resolution, not invocation.
 
-The resolver also reads the contents of 257 exported variables. The expected contents are in `upstream/variables.tsv`, taken from the AOSP sources with their commits: 162 strings and 94 interface IDs of 16 bytes. `environ` has no fixed contents, so the probe sets a variable and requires its entry in this very list, at the address that `getenv` returns. The names of the 17 libraries and all the variables were registered from run [52621461148](https://github.com/ModAVD/ModAVDDigitalis/actions/runs/52621461148), where 3,693 of 3,694 matched. Every run looks them up again, and a name that is missing or differs fails. The other one is `JNI_OnLoad` of `libwebviewchromium_plat_support`: the ARM64 stub does not export it. ART calls it, not an app, so it is in `not-tested.tsv`. A name that is still pending is a **candidate**: it is looked up too, but its result can neither pass nor fail the run until it moves to `checked.txt` and `upstream/resolve-selected.txt`. `resolve-candidates.tsv` in the artifact says for each candidate whether it matched. Every library has a process of its own, because the bridge stops the process when the host has no library of that name.
+The resolver also reads the contents of 257 exported variables. The expected contents are in `upstream/variables.tsv`, taken from the AOSP sources with their commits: 162 strings and 94 interface IDs of 16 bytes. `environ` has no fixed contents, so the probe sets a variable and requires its entry in this very list, at the address that `getenv` returns. The names of the 17 libraries and all the variables were registered from run [52621461148](https://github.com/ModAVD/ModAVDDigitalis/actions/runs/52621461148), where 3,693 of 3,694 matched. Every run looks them up again, and a name that is missing or differs fails. The one that is left is `JNI_OnLoad` of `libwebviewchromium_plat_support`. The real ARM64 library exports it and an app can open that library, but the product's ARM64 stub has no such symbol, so `dlsym` fails: a known difference from a real device. It stays pending and is measured in every run until the stub exports it. A name that is still pending is a **candidate**: it is looked up too, but its result can neither pass nor fail the run until it moves to `checked.txt` and `upstream/resolve-selected.txt`. `resolve-candidates.tsv` in the artifact says for each candidate whether it matched. Every library has a process of its own, because the bridge stops the process when the host has no library of that name.
 
 The mock generator reads the actual patched trampoline registration tables and requires the explicit selected inventory to match exactly. It generates per-function C++ fake host targets in the host test library, with two distinct raw AArch64 argument register sets, recorded host arguments and independent raw return-register expectations. A separate hosted job runs each generated case once, and the final Android summary reconstructs each value from raw test output. This batch selects 477 normal scalar/pointer `GetTrampolineFunc` rows (libc 61, libm 2, libandroid 414). It checks the precise registered marshalling template; these are synthetic host targets, not claims about real library side effects or symbol resolution. The expected values follow the signature in the same registration table, so a signature copied wrongly into that table is not caught here, but by `upstream/signatures.py` below. No selected row uses a double or passes an argument on the stack. Custom/explicit thunks, chained overrides, JNIEnv-specific paths, callbacks, structs and varargs remain in the explicit pending list until dedicated fixtures exercise them. No mock source or test artifact enters the shipped component; pinned hashes must still reproduce.
 
-符号解析共查 20 个应用能打开的库的 5,540 个名字，并读 257 个导出变量的内容；期望值取 AOSP 源码（`upstream/variables.tsv`，带提交号），`environ` 核和 `getenv` 看到的是同一份。后加的 17 个库和全部变量按运行 52621461148 登记，3,694 条里对上 3,693 条，每次运行都重新查，缺一条或不一样就失败。另一条是 `libwebviewchromium_plat_support` 的 `JNI_OnLoad`：ARM64 空壳没有导出它，它由 ART 调用、应用不会自己调，写进了 `not-tested.tsv`。还在待测的名字也会查，逐条结果在 `resolve-candidates.tsv`。只查到名字不等于核过参数。
+符号解析共查 20 个应用能打开的库的 5,540 个名字，并读 257 个导出变量的内容；期望值取 AOSP 源码（`upstream/variables.tsv`，带提交号），`environ` 核和 `getenv` 看到的是同一份。后加的 17 个库和全部变量按运行 52621461148 登记，3,694 条里对上 3,693 条，每次运行都重新查，缺一条或不一样就失败。剩下的一条是 `libwebviewchromium_plat_support` 的 `JNI_OnLoad`：真机的 ARM64 库导出它，应用也打得开这个库，我们的 ARM64 空壳却没有导出，`dlsym` 查不到，已知和真机不一致。它留在待测，每轮实测，等空壳补上导出再登记。还在待测的名字也会查，逐条结果在 `resolve-candidates.tsv`。只查到名字不等于核过参数。
 
 第三批首轮实测：上游 JNI 9/9，APK 9/11，动态 NDK 98/99；两套 GTest 通过 107 条，其中 106 条独立验值；`getauxval_AT_HWCAP2` 在 Digitalis 下一开始就返回，什么也没核，和未完成的整套场景、三条未解决用例一起留在待测名单（见 upstream/deferred.tsv，含失败原因及原 CI 链接）。没有改原判据、放宽系统访问权限或新增功能用例。
 
@@ -721,8 +721,12 @@ from the AOSP headers and must match the platform's description of the ARM64 lib
   comes from the host VM, once for a thread the VM knows and once for one that has to
   be attached and detached. If there is none, the host function must not run.
 * `jniThrowExceptionFmt`: the library takes a `va_list`; the variadic form of the
-  header is an inline function around it. The text and every JNI call are compared,
-  also for a text that is longer than the buffer.
+  header is an inline function around it. The case compares what the app sees after the
+  call: the pending exception with its class and text, and the result. An exception that
+  was pending before is replaced. If the class is missing or the throw fails, the result
+  is -1 and the exception of that failure stays pending. The library formats with
+  `vsnprintf`. The product has a formatter of its own that knows no `%i`, `%X`, `%f`,
+  precision or `%-5s` and drops the rest of the text there, so each of them has a call.
 * `AServiceManager_registerForServiceNotifications` delivers one notification to a
   guest callback, and passes a missing callback on as missing.
 
@@ -731,7 +735,9 @@ swapped. A wrong value of these cases can be listed in `d12-known-wrong.json`.
 
 中文：上游表里直接终止程序、由 Digitalis 表补上的 32 个转发：`libnativehelper` 的 `jni*` 13 个、
 WebView 支持库 17 个、`libbinder_ndk` 2 个。用例取产品自己表里的那一行，换上本地的宿主函数，并进 C9 的
-JNI 组。首轮量过之前是候选，留在待测。`jniThrowExceptionFmt` 按库的真实声明用 `va_list` 调。
+JNI 组。首轮量过之前是候选，留在待测。`jniThrowExceptionFmt` 按库的真实声明用 `va_list` 调，核应用看得见的结果：
+挂着的异常是哪个类、什么文本，返回值是多少。真库用 `vsnprintf`；产品自己的格式化不认 `%i`、`%X`、`%f`、精度和
+`%-5s`，遇到就把后面的文字丢掉，这几种各有一次调用，修好之前这一条不能登记。
 
 `program:exec-argv0-distinct-executable-name` is a candidate as well: argv[0] names a second
 executable in the working directory, and the file that was started must still be the one that

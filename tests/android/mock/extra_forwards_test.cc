@@ -10,70 +10,148 @@ template<typename R, typename... A> R Flat(uint64_t id, A... args) {
 
 // The library's jniThrowExceptionFmt takes a va_list: the variadic form in the header
 // is an inline function that passes one on. AAPCS64 hands this structure over by
-// address. The wrapper formats the text and throws it itself. ThrowNew gets a buffer of
-// the wrapper, so the text is compared here. The other JNI functions record themselves.
-constexpr uint64_t kThrowNew=0x2001;
-std::string wanted_text;
-jint ExtraThrowNew(JNIEnv* env, jclass type, const char* text) {
-  Begin(kThrowNew, env, type);
-  observed.push_back(text && wanted_text==text);
-  return vector_id ? JNI_ERR : JNI_OK;
+// address. The case compares what the app sees after the call: the result and the
+// pending exception. Which JNI functions the wrapper uses for that is its own matter,
+// so this JVM supports ThrowNew as well as the constructor and Throw.
+struct Exception { bool pending; std::string type, text; };
+enum class Jvm { kWorks, kNoClass, kNoMemory };
+constexpr char kNoClass[]="java/lang/NoClassDefFoundError", kNoMemory[]="java/lang/OutOfMemoryError";
+Jvm jvm;
+Exception current, built;
+bool right_env;
+void See(JNIEnv* env) { right_env=right_env && env==&host_env[vector_id]; }
+jboolean JvmExceptionCheck(JNIEnv* env) { See(env); return current.pending; }
+jthrowable JvmExceptionOccurred(JNIEnv* env) {
+  See(env);
+  return current.pending ? Argument<jthrowable>(10) : nullptr;
 }
-jclass NoClass(JNIEnv*, const char*) { return nullptr; }
-#define EXTRA_FORMAT "%s %d %u %x %c %ld|%lu %lx %lld %zu %p %05d %%"
+void JvmExceptionClear(JNIEnv* env) { See(env); current={}; }
+// JNI allows no lookup while an exception is pending. Here it fails and the old one stays.
+jclass JvmFindClass(JNIEnv* env, const char* name) {
+  See(env);
+  if(current.pending) return nullptr;
+  if(jvm==Jvm::kNoClass) { current={true, kNoClass, name}; return nullptr; }
+  built.type=name;
+  return Argument<jclass>(11);
+}
+jstring JvmNewStringUTF(JNIEnv* env, const char* text) {
+  See(env);
+  built.text=text;
+  return Argument<jstring>(12);
+}
+jmethodID JvmGetMethodID(JNIEnv* env, jclass type, const char* name, const char* signature) {
+  See(env);
+  const bool known=type==Argument<jclass>(11) && !std::strcmp(name, "<init>") &&
+                   !std::strcmp(signature, "(Ljava/lang/String;)V");
+  return known ? Argument<jmethodID>(13) : nullptr;
+}
+jobject JvmNewObjectV(JNIEnv* env, jclass type, jmethodID method, va_list args) {
+  See(env);
+  const bool known=type==Argument<jclass>(11) && method==Argument<jmethodID>(13) &&
+                   va_arg(args, jstring)==Argument<jstring>(12);
+  return known ? Argument<jobject>(14) : nullptr;
+}
+jint ThrowBuilt(bool known) {
+  if(!known) return JNI_ERR;
+  if(jvm==Jvm::kNoMemory) { current={true, kNoMemory, ""}; return JNI_ERR; }
+  current={true, built.type, built.text};
+  return JNI_OK;
+}
+jint JvmThrow(JNIEnv* env, jthrowable object) {
+  See(env);
+  return ThrowBuilt(object==static_cast<jthrowable>(Argument<jobject>(14)));
+}
+jint JvmThrowNew(JNIEnv* env, jclass type, const char* text) {
+  See(env);
+  built.text=text ? text : "";
+  return ThrowBuilt(type==Argument<jclass>(11));
+}
+// The host library's function, for a wrapper that forwards the call. It does what
+// libnativehelper/JNIHelp.c does.
+int HostThrowFmt(JNIEnv* env, const char* type, const char* format, va_list args) {
+  char text[512];
+  std::vsnprintf(text, sizeof(text), format, args);
+  env->ExceptionClear();
+  const jclass found=env->FindClass(type);
+  if(!found) return -1;  // The exception of the lookup stays pending.
+  return env->ThrowNew(found, text)==JNI_OK ? 0 : -1;
+}
+// The list that a variadic function with three named arguments passes on: the next five
+// integers are in the saved registers, eight doubles in the vector registers, the others
+// on the stack.
+struct GuestList {
+  alignas(16) std::array<uint64_t, 8> saved{};
+  alignas(16) std::array<uint64_t, 16> vectors{};
+  alignas(16) std::array<uint64_t, 8> stack{};
+  size_t general=3, floating=0, spilled=0;
+  VaList va{stack.data(), saved.data()+saved.size(), vectors.data()+vectors.size(), -5*8, -8*16};
+  template<typename T> void Put(T value) {
+    if constexpr (std::is_floating_point_v<T>) vectors.at(2*floating++)=Bits(value);
+    else if(general<saved.size()) saved[general++]=Bits(value);
+    else stack.at(spilled++)=Bits(value);
+  }
+};
+// One call. The words are the environment, whether an exception is pending, its type,
+// its text and the result. A wrong text only shows as 0, so that a receipt has no
+// addresses; the text itself is in the failure message.
+template<typename... A>
+void CheckThrow(TrampolineFunc call, Jvm state, Words& e, Words& a, const char* format, A... args) {
+  char text[512];
+  std::snprintf(text, sizeof(text), format, args...);
+  const auto type=Argument<const char*>(1);
+  Exception wanted{true, type, text};
+  if(state==Jvm::kNoClass) wanted={true, kNoClass, type};
+  if(state==Jvm::kNoMemory) wanted={true, kNoMemory, ""};
+  jvm=state;
+  right_env=true;
+  built={};
+  current={};
+  // An exception that is pending already has to make way for the new one.
+  if(vector_id) current={true, "java/lang/Error", "older"};
+  GuestList list;
+  (list.Put(args), ...);
+  Frame frame;
+  frame.Put(guest_env[vector_id]); frame.Put(type); frame.Put(format); frame.Put(&list.va);
+  call(AsHostCode(&HostThrowFmt), &frame.state);
+  Append(e, {1, 1, 1, 1, Bits(state==Jvm::kWorks ? 0 : -1)});
+  Append(a, {right_env, current.pending, current.type==wanted.type, current.text==wanted.text,
+             frame.Result<int>()});
+  EXPECT_EQ(current.text, wanted.text) << format;
+}
 TEST(DISABLED_DigitalisC9Jni, extra_jniThrowExceptionFmt) {
   Init();
-  table.ThrowNew=&ExtraThrowNew;
+  table.ExceptionCheck=&JvmExceptionCheck;
+  table.ExceptionOccurred=&JvmExceptionOccurred;
+  table.ExceptionClear=&JvmExceptionClear;
+  table.FindClass=&JvmFindClass;
+  table.NewStringUTF=&JvmNewStringUTF;
+  table.GetMethodID=&JvmGetMethodID;
+  table.NewObjectV=&JvmNewObjectV;
+  table.Throw=&JvmThrow;
+  table.ThrowNew=&JvmThrowNew;
   const auto call=C9Find_libnativehelper("jniThrowExceptionFmt");
   ASSERT_NE(call, nullptr);
   for(int v=0;v<2;++v) {
     Reset(v);
+    Words e, a;
     // The second text does not fit into the 512 bytes that the library gives it.
     const std::string name=v ? std::string(600, 'n') : "resource";
-    const auto type=Argument<const char*>(1);
-    const int a=v ? INT32_MIN : 42;
-    const unsigned b=0xfedcba98u, c=0x81u;
-    const long d=-0x123456789abcL;
-    const unsigned long e1=0xfedcba9876543210UL, f=0x8000000000000001UL;
-    const long long g=-9;
-    const size_t h=0x123456789aUL;
-    const auto p=Argument<void*>(3);
-    char text[512];
-    std::snprintf(text, sizeof(text), EXTRA_FORMAT, name.c_str(), a, b, c, 'q', d, e1, f, g, h, p, 77);
-    wanted_text=text;
-    // The list of a variadic function with three named arguments: the next five are in
-    // the saved registers, the others on the stack.
-    alignas(16) std::array<uint64_t, 8> saved{0, 0, 0, Bits(name.c_str()), Bits(a), Bits(b), Bits(c),
-                                              Bits(static_cast<int>('q'))};
-    alignas(16) std::array<uint64_t, 16> vectors{};
-    alignas(16) std::array<uint64_t, 8> stack{Bits(d), Bits(e1), Bits(f), Bits(g), Bits(h), Bits(p), Bits(77)};
-    VaList list{stack.data(), saved.data()+saved.size(), vectors.data()+vectors.size(), -5*8, -8*16};
-    Frame frame;
-    frame.Put(guest_env[v]); frame.Put(type); frame.Put(static_cast<const char*>(EXTRA_FORMAT));
-    frame.Put(&list);
-    call(nullptr, &frame.state);
-    const auto env=Bits(&host_env[v]), found=Bits(Result<jclass>());
-    Words e{@ExceptionCheck@, env};
-    if(v) Append(e, {@ExceptionClear@, env});
-    Append(e, {@FindClass@, env, Bits(type), kThrowNew, env, found, 1, @DeleteLocalRef@, env, found});
-    e.push_back(v ? 5 : 4);
-    e.push_back(Bits(v ? -1 : 0));
-    Words actual=observed;
-    actual.push_back(calls);
-    actual.push_back(frame.Result<int>());
-    Receipt("forward:libnativehelper:jniThrowExceptionFmt", v, e, actual);
+    CheckThrow(call, Jvm::kWorks, e, a, "%s %d %u %x %c %ld|%lu %lx %lld %zu %p %05d %%", name.c_str(),
+               v ? INT32_MIN : 42, 0xfedcba98u, 0x81u, static_cast<int>('q'), -0x123456789abcL,
+               0xfedcba9876543210UL, 0x8000000000000001UL, -9LL, size_t{0x123456789a}, Argument<void*>(3), 77);
+    // The library formats with vsnprintf, so these work too, and so does the text after them.
+    CheckThrow(call, Jvm::kWorks, e, a, "[%i] end", v ? INT32_MIN : 42);
+    CheckThrow(call, Jvm::kWorks, e, a, "[%X] end", 0xfedcba98u);
+    CheckThrow(call, Jvm::kWorks, e, a, "[%.3s] end", "abcdef");
+    CheckThrow(call, Jvm::kWorks, e, a, "[%-5s] end", "ab");
+    CheckThrow(call, Jvm::kWorks, e, a, "[%f] end", v ? -2.25 : 1.5);
+    CheckThrow(call, Jvm::kWorks, e, a, "%d [%f] %s [%f] end", 7, 0.5, "between", -1024.125);
+    // Without the class, or when the throw fails, the exception of that failure stays pending.
+    CheckThrow(call, Jvm::kNoClass, e, a, "text %d", 1);
+    CheckThrow(call, Jvm::kNoMemory, e, a, "text %d", 1);
+    Receipt("forward:libnativehelper:jniThrowExceptionFmt", v, e, a);
   }
-  // Without the class nothing is thrown, and the caller learns it.
-  Reset(0);
-  table.FindClass=&NoClass;
-  Frame frame;
-  VaList none{};
-  frame.Put(guest_env[0]); frame.Put("missing/Type"); frame.Put("text"); frame.Put(&none);
-  call(nullptr, &frame.state);
-  EXPECT_EQ(frame.Result<int>(), Bits(-1));
-  EXPECT_EQ(calls, 2u);  // ExceptionCheck before and after the lookup
 }
-#undef EXTRA_FORMAT
 
 // The three functions register native methods with the host VM. They get the host's
 // environment of the calling thread, whatever the guest passes. A thread that the VM

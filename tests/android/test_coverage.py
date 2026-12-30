@@ -367,6 +367,24 @@ class CoveragePolicy(unittest.TestCase):
                                 (dict(guest, cases=["D12.StackTop"]), "expected one source file")):
             with self.assertRaisesRegex(ValueError, message):
                 derived.verify_sources(bt, {"forward:libc:siglongjmp": change})
+        # Both GLES tables must have the row that leads to the tested stub.
+        gles = {key: row for key, row in listed.items() if key.endswith(":glGetVkProcAddrNV")}
+        self.assertEqual(len(gles), 2)
+        table = bt / "android_api/digitalis_extra_proxy/digitalis_extra_libglesv2_trampolines.cc"
+        row = '    {"glGetVkProcAddrNV", DoStub_glGetVkProcAddrNV, nullptr},\n'
+        v2, v3, end = table.read_text().split(row)
+        with tempfile.TemporaryDirectory() as temp:
+            copy = Path(temp) / table.name
+            def registered(text):
+                copy.write_text(text)
+                derived.verify_registered(Path(temp), gles)
+            registered(row.join((v2, v3, end)))
+            other = row.replace("DoStub_glGetVkProcAddrNV", "DoStub_other")
+            for text, lib in ((v2 + other + v3 + row + end, "libGLESv2"), (v2 + row + v3 + other + end, "libGLESv3"),
+                              (v2 + row + v3 + row.replace("glGet", "glGot") + end, "libGLESv3"),
+                              ((v2 + row + v3 + row + end).replace('"libGLESv3.so"', '"libGLESv2.so"'), "libGLESv2")):
+                with self.subTest(text=text), self.assertRaisesRegex(ValueError, f"the extra table of {lib} has"):
+                    registered(text)
         checked = names((Path(__file__).parent / "checked.txt").read_text(), "checked")
         self.assertLessEqual(derived.keys(), checked)
 
@@ -2043,7 +2061,6 @@ class CoveragePolicy(unittest.TestCase):
         sys.path.insert(0, str(Path(__file__).parent / "mock"))
         from unittest import mock
         import derived, extra_forwards
-        from c9_jni import table_slots
         from c9_receipts import negative_ok
         from coverage import extra_tables
         here = Path(__file__).resolve().parent
@@ -2056,7 +2073,7 @@ class CoveragePolicy(unittest.TestCase):
                          - derived.keys())
         self.assertLessEqual(set(cases), names((here / "checked.txt").read_text(), "checked")
                              | names((here / "not-yet-tested.txt").read_text(), "pending"))
-        text = extra_forwards.source(api, table_slots())
+        text = extra_forwards.source(api)
         for key, spec in {**cases, **extra_forwards.CONTROLS}.items():
             suite, test = spec["test"].split(".")
             self.assertEqual(len(re.findall(rf"^TEST\({suite},\s*{test}\)", text, re.M)), 1, key)

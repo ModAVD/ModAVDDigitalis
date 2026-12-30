@@ -185,16 +185,13 @@ def plain_test(number, lib, name, signature, *, control=None):
     return "\n".join(lines)
 
 
-def source(api, slots):
-    """Test code for the JNI fixture. slots: function of the JNI table -> number its fake host function records."""
+def source(api):
+    """Test code for the JNI fixture."""
     verify(api)
     out = ["}  // namespace jni", "}  // namespace berberis::c9", "namespace berberis {",
            *(f"TrampolineFunc C9Find_{lib}(const char* name);" for lib in TABLES), "}  // namespace berberis",
            "namespace berberis::c9 {", "namespace jni {", "namespace extra {"]
-    text = (HERE / "extra_forwards_test.cc").read_text()
-    for name in ("ExceptionCheck", "ExceptionClear", "FindClass", "DeleteLocalRef"):
-        text = text.replace(f"@{name}@", str(slots[name]))
-    out.append(text)
+    out.append((HERE / "extra_forwards_test.cc").read_text())
     plain = [(lib, name, signature) for lib, name, signature in functions() if name in PLAIN[lib]]
     for number, row in enumerate(plain, 1001):
         out.append(plain_test(number, *row))
@@ -202,7 +199,4 @@ def source(api, slots):
             out.append(plain_test(number, *row, control="negative:extra_env"))
         if row[1] == BUFFER + "6CreateEii":
             out.append(plain_test(number, *row, control="negative:extra_swap"))
-    text = "\n".join([*out, "}  // namespace extra"])
-    if "@" in text:
-        raise ValueError("Unfilled place in the extra forwards fixture")
-    return text
+    return "\n".join([*out, "}  // namespace extra"])

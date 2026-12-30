@@ -40,7 +40,9 @@ def verify_sources(bt, listed=None):
              GUEST: HERE / "upstream/d12_bionic.cc"}
     texts = {suite: [re.sub(r"/\*.*?\*/|//[^\n]*", "", path.read_text(), flags=re.S)
                      for path in sorted(root.rglob("*.cc") if root.is_dir() else [root])] for suite, root in roots.items()}
-    for key, row in (rows() if listed is None else listed).items():
+    listed = rows() if listed is None else listed
+    verify_registered(roots["host"], listed)
+    for key, row in listed.items():
         for case in row["cases"]:
             group, name = case.split(".")
             found = [text for text in texts[row["suite"]]
@@ -54,6 +56,22 @@ def verify_sources(bt, listed=None):
                 called += rf'|"{row["call"]}"'
             if row["call"] != "-" and not re.search(called, text):
                 raise ValueError(f"{key}: {case} no longer calls {row['call']}")
+
+
+def verify_registered(directory, listed):
+    """A unit test calls its stub directly. The product must register this stub for the library and name of the item."""
+    from coverage import array, cpp_text, rows as table_rows
+    tables = {}
+    for path in sorted(directory.glob("digitalis_extra_*_trampolines.cc")):
+        text = cpp_text(path)
+        for lib, name in re.findall(r'\bREGISTER_DIGITALIS_EXTRA_TRAMPOLINES\(\s*"([^"]+)\.so"\s*,\s*(\w+)\s*\)', text):
+            tables.setdefault(lib, []).append(table_rows(array(text, "KnownTrampoline", name), path))
+    for key, row in listed.items():
+        if row["suite"] == "host":
+            _, lib, symbol = key.split(":")
+            found = [table[symbol] for table in tables.get(lib, []) if symbol in table]
+            if found != [row["call"]]:
+                raise ValueError(f"{key}: the extra table of {lib} has {found}, not {row['call']}")
 
 
 def host_result(report, case):
