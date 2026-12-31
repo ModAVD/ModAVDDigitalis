@@ -1,6 +1,7 @@
 // The exclusive monitor (exclusive_monitor.h) across the interpreter, the lite and the heavy tier:
 // a store-exclusive must fail if another thread's store-exclusive has written since the
-// load-exclusive, even if the old value is back.
+// load-exclusive, even if the old value is back. Only if the guest has not accessed memory in
+// between, nobody can tell the difference.
 
 #include "gtest/gtest.h"
 
@@ -13,6 +14,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -20,6 +22,7 @@
 #include "berberis/assembler/machine_code.h"
 #include "berberis/base/mmap.h"
 #include "berberis/base/page_size.h"
+#include "berberis/decoder/arm64/exclusive_sequence.h"
 #include "berberis/guest_state/guest_addr.h"
 #include "berberis/guest_state/guest_state.h"
 #include "berberis/heavy_optimizer/arm64/heavy_optimize_region.h"
@@ -27,6 +30,7 @@
 #include "berberis/lite_translator/lite_translate_region.h"
 #include "berberis/runtime_library/runtime_library.h"
 #include "berberis/runtime_primitives/exclusive_monitor.h"
+#include "berberis/runtime_primitives/host_code.h"
 #include "berberis/runtime_primitives/translation_cache.h"
 #include "berberis/test_utils/scoped_exec_region.h"
 
@@ -318,6 +322,299 @@ TEST(Arm64ExclusiveMonitor, StoreFailsAfterClrex) {
   }
 }
 
+TEST(Arm64ExclusiveMonitor, StoreFailsWhileAnotherThreadHasTheLock) {
+  alignas(16) static uint64_t cell[2];
+  const GuestAddr addr = ToGuestAddr(cell);
+  std::atomic<uint64_t>* entry = GetExclusiveMonitorEntry(addr);
+  for (Tier load_tier : kTiers) {
+    for (Tier store_tier : kTiers) {
+      for (const Exclusive& exclusive : kExclusives) {
+        for (bool locked_before_load : {false, true}) {
+          SCOPED_TRACE(testing::Message() << exclusive.name << " in " << load_tier << " and "
+                                          << store_tier << ", " << locked_before_load);
+          GuestCode load(load_tier, {exclusive.load});
+          GuestCode store(store_tier, {exclusive.store});
+          cell[0] = kA0;
+          cell[1] = kA1;
+          ThreadState state{};
+          state.cpu.x[1] = addr;
+          const uint64_t version = GetExclusiveMonitorVersion(addr);
+          if (!locked_before_load) load.Run(&state);
+          ASSERT_TRUE(TryLockExclusiveMonitor(addr, version));
+          if (locked_before_load) load.Run(&state);
+          store.Run(&state);
+          EXPECT_EQ(state.cpu.x[2], 1u);
+          EXPECT_EQ(cell[0], kA0);
+          EXPECT_EQ(cell[1], kA1);
+          EXPECT_EQ(entry->load(), version + 1);
+          UnlockExclusiveMonitor(addr);
+        }
+      }
+    }
+  }
+}
+
+TEST(Arm64ExclusiveMonitor, EntryIsForSixteenBytes) {
+  alignas(16) static uint64_t cells[4];
+  const auto* entry = GetExclusiveMonitorEntry(ToGuestAddr(&cells[0]));
+  EXPECT_EQ(entry, GetExclusiveMonitorEntry(ToGuestAddr(&cells[1])));
+  EXPECT_NE(entry, GetExclusiveMonitorEntry(ToGuestAddr(&cells[2])));
+}
+
+constexpr uint32_t kLdaxrX0X1 = 0xc85ffc20;
+constexpr uint32_t kStlxrW2X3X1 = 0xc802fc23;
+
+TEST(Arm64ExclusiveMonitor, FindExclusiveCounterpart) {
+  constexpr uint32_t kAdd = 0x91000403, kCmp = 0xeb04001f, kBNe = 0x54000041, kCbnz = 0x35000040;
+  constexpr uint32_t kLdr = 0xf9400002, kStr = 0xf9000002, kDmb = 0xd5033bbf, kB = 0x14000001;
+  constexpr uint32_t kMrs = 0xd53be040, kFmov = 0x9e660000, kLdxrW = 0x885f7c20;
+  constexpr uint32_t kLdxp = 0xc87f1020, kStxp = 0xc8221423, kLdar = 0xc8dffc20;
+  const auto find = [](std::vector<uint32_t> insns) {
+    const auto forward = [&](unsigned n) {
+      return n < insns.size() ? std::optional{insns[n]} : std::nullopt;
+    };
+    const auto back = [&](unsigned n) {
+      return n < insns.size() ? std::optional{insns[insns.size() - 1 - n]} : std::nullopt;
+    };
+    const unsigned distance = FindExclusiveCounterpart(insns.front(), forward);
+    EXPECT_EQ(FindExclusiveCounterpart(insns.back(), back), distance);
+    return distance;
+  };
+  EXPECT_EQ(find({kLdaxrX0X1, kStlxrW2X3X1}), 1u);
+  EXPECT_EQ(find({kLdaxrX0X1, kAdd, kStlxrW2X3X1}), 2u);
+  EXPECT_EQ(find({kLdaxrX0X1, kCmp, kBNe, kCbnz, kStlxrW2X3X1}), 4u);
+  EXPECT_EQ(find({kLdaxrX0X1, kBNe | 0xe, kStlxrW2X3X1}), 0u);  // B.AL
+  for (uint32_t insn : {kLdr, kStr, kDmb, kB, kMrs, kFmov, kLdar, kLdxp, kLdxrW}) {
+    SCOPED_TRACE(testing::Message() << std::hex << insn);
+    EXPECT_EQ(find({kLdaxrX0X1, insn, kStlxrW2X3X1}), 0u);
+  }
+  EXPECT_EQ(find({kLdxrW, kAdd, kStlxrW2X3X1}), 0u);  // other sizes
+  EXPECT_EQ(find({kLdxp, kStxp}), 0u);
+  std::vector<uint32_t> too_long(18, kAdd);
+  too_long.front() = kLdaxrX0X1;
+  too_long.back() = kStlxrW2X3X1;
+  EXPECT_EQ(find(too_long), 0u);
+}
+
+// Counters, locks and the like cost no more than their CMPXCHG until somebody else uses the address
+// in a way that a value changed and changed back would harm.
+TEST(Arm64ExclusiveMonitor, OnlyStoresThatNeedItUseTheTable) {
+  alignas(16) static uint64_t cell[2];
+  std::atomic<uint64_t>* entry = GetExclusiveMonitorEntry(ToGuestAddr(cell));
+  const std::vector<uint32_t> kIncrement{kLdaxrX0X1, 0x91000403, kStlxrW2X3X1};  // add x3, x0, #1
+  const std::vector<uint32_t> kLoadBetween{kLdaxrX0X1, 0xf9400424, 0x91000403, kStlxrW2X3X1};
+  const std::vector<uint32_t> kPair{0xc87f9020, 0x91000403, 0xc8229423};
+  for (Tier tier : {kLite, kHeavy}) {
+    for (const auto* insns : {&kIncrement, &kLoadBetween, &kPair}) {
+      SCOPED_TRACE(testing::Message() << tier << ", " << insns->size());
+      GuestCode code(tier, *insns);
+      cell[0] = 7;
+      cell[1] = 0;
+      entry->store(0);
+      ThreadState state{};
+      state.cpu.x[1] = ToGuestAddr(cell);
+      // The first attempt succeeds, watched or not.
+      code.Run(&state);
+      EXPECT_EQ(state.cpu.x[2], 0u);
+      EXPECT_EQ(cell[0], 8u);
+      if (insns == &kIncrement) {
+        EXPECT_EQ(entry->load(), 0u);
+        entry->store(kExclusiveMonitorWatched);
+        code.Run(&state);
+        EXPECT_EQ(state.cpu.x[2], 0u);
+        EXPECT_EQ(cell[0], 9u);
+      }
+      EXPECT_EQ(entry->load(), uint64_t{kExclusiveMonitorWatched + kExclusiveMonitorNextVersion});
+    }
+  }
+}
+
+// The interpreter may get to a load-exclusive while another thread translates it. It runs such a
+// store-exclusive together with it, so that it can treat it the same.
+TEST(Arm64ExclusiveMonitor, InterpreterRunsSimpleSequenceInOneGo) {
+  alignas(16) static uint64_t cell[2];
+  std::atomic<uint64_t>* entry = GetExclusiveMonitorEntry(ToGuestAddr(cell));
+  const auto run = [](const std::vector<uint32_t>& insns, ThreadState* state) {
+    state->cpu.insn_addr = ToGuestAddr(insns.data());
+    InterpretBatch(state, /*max_insns=*/1, TranslationCache::GetInstance());
+    return (state->cpu.insn_addr - ToGuestAddr(insns.data())) / 4;
+  };
+  ThreadState state{};
+  state.cpu.x[1] = ToGuestAddr(cell);
+
+  const std::vector<uint32_t> kIncrement{kLdaxrX0X1, 0x91000403, kStlxrW2X3X1, 0xd503201f};
+  for (uint64_t watched : {0, 1}) {
+    cell[0] = 7;
+    entry->store(watched * kExclusiveMonitorWatched);
+    EXPECT_EQ(run(kIncrement, &state), 3u);
+    EXPECT_EQ(state.cpu.x[2], 0u);
+    EXPECT_EQ(cell[0], 8u);
+    EXPECT_EQ(entry->load(), watched * (kExclusiveMonitorWatched + kExclusiveMonitorNextVersion));
+  }
+
+  // cbz x9 leaves before the store-exclusive. Another one must fail then.
+  const std::vector<uint32_t> kLeave{kLdaxrX0X1, 0xb4000069, kStlxrW2X3X1, 0xd503201f, 0xd503201f};
+  cell[0] = 7;
+  entry->store(0);
+  EXPECT_EQ(run(kLeave, &state), 4u);
+  EXPECT_EQ(entry->load(), 0u);
+  const std::vector<uint32_t> kStore{kStlxrW2X3X1, 0xd503201f};
+  EXPECT_EQ(run(kStore, &state), 1u);
+  EXPECT_EQ(state.cpu.x[2], 1u);
+  EXPECT_EQ(cell[0], 7u);
+
+  // With a load in between, one instruction at a time.
+  const std::vector<uint32_t> kLoadBetween{kLdaxrX0X1, 0xf9400424, kStlxrW2X3X1, 0xd503201f};
+  entry->store(0);
+  EXPECT_EQ(run(kLoadBetween, &state), 1u);
+  EXPECT_EQ(entry->load(), uint64_t{kExclusiveMonitorWatched});
+
+  // Both kinds in the same batch.
+  std::vector<uint32_t> both = kIncrement;
+  both.insert(both.end() - 1, kLoadBetween.begin(), kLoadBetween.end());
+  const GuestAddr pc = ToGuestAddr(both.data());
+  auto* cache = TranslationCache::GetInstance();
+  cache->InvalidateGuestRange(pc, pc + both.size() * 4);
+  GuestCodeEntry* second = cache->AddAndLockForTranslation(pc + 12, 0);
+  ASSERT_NE(second, nullptr);
+  cache->SetTranslatedAndUnlock(
+      pc + 12, second, 4, GuestCodeEntry::Kind::kInterpreted, {kEntryInterpret, 0});
+  entry->store(0);
+  state.cpu.insn_addr = pc;
+  InterpretBatch(&state, 500, cache);
+  EXPECT_EQ(state.cpu.insn_addr, pc + 16);
+  EXPECT_EQ(state.cpu.x[2], 0u);
+  EXPECT_EQ(entry->load(), uint64_t{kExclusiveMonitorWatched});
+  cache->InvalidateGuestRange(pc, pc + both.size() * 4);
+}
+
+// The instructions behind a load-exclusive may not even exist.
+TEST(Arm64ExclusiveMonitor, InterpreterDoesNotLookBeyondThePage) {
+  alignas(16) static uint64_t cell[2];
+  std::atomic<uint64_t>* entry = GetExclusiveMonitorEntry(ToGuestAddr(cell));
+  ScopedMmap map(2 * kPageSize);
+  auto* code = static_cast<uint32_t*>(map.data()) + kPageSize / 4 - 2;
+  code[0] = kLdaxrX0X1;
+  code[1] = 0x91000403;  // add x3, x0, #1
+  ASSERT_EQ(mprotect(code + 2, kPageSize, PROT_NONE), 0);
+  cell[0] = 7;
+  entry->store(0);
+  ThreadState state{};
+  state.cpu.x[1] = ToGuestAddr(cell);
+  state.cpu.insn_addr = ToGuestAddr(code);
+  InterpretBatch(&state, /*max_insns=*/1, TranslationCache::GetInstance());
+  EXPECT_EQ(state.cpu.insn_addr, ToGuestAddr(code + 1));
+  EXPECT_EQ(state.cpu.x[0], 7u);
+  EXPECT_EQ(entry->load(), uint64_t{kExclusiveMonitorWatched});
+}
+
+// A load-exclusive that was going to have its store-exclusive right behind it, but the guest left
+// for another one. Nobody had to tell about writes, so that one fails, but the next succeeds.
+TEST(Arm64ExclusiveMonitor, StoreFailsOnceIfNobodyHadToTell) {
+  alignas(16) static uint64_t cell[2];
+  std::atomic<uint64_t>* entry = GetExclusiveMonitorEntry(ToGuestAddr(cell));
+  for (Tier load_tier : {kLite, kHeavy}) {
+    for (Tier store_tier : kTiers) {
+      SCOPED_TRACE(testing::Message() << load_tier << " " << store_tier);
+      GuestCode load(load_tier, {kLdaxrX0X1, 0xb4000049, kStlxrW2X3X1});  // with cbz x9, .+8
+      GuestCode store(store_tier, {kStlxrW2X3X1});
+      cell[0] = kA0;
+      entry->store(0);
+      ThreadState state{};
+      state.cpu.x[1] = ToGuestAddr(cell);
+      state.cpu.x[2] = 5;
+      state.cpu.x[3] = kB0;
+      load.Run(&state);
+      ASSERT_EQ(state.cpu.x[2], 5u);
+      ASSERT_EQ(entry->load(), 0u);
+      store.Run(&state);
+      EXPECT_EQ(state.cpu.x[2], 1u);
+      EXPECT_EQ(cell[0], kA0);
+      EXPECT_EQ(entry->load(), uint64_t{kExclusiveMonitorWatched});
+      load.Run(&state);
+      store.Run(&state);
+      EXPECT_EQ(state.cpu.x[2], 0u);
+      EXPECT_EQ(cell[0], kB0);
+    }
+  }
+}
+
+// Before the last STLXR there is an LDAXR with only an ADD in between. But a jump gets there from
+// another LDAXR, with a load in between.
+TEST(Arm64ExclusiveMonitor, JumpBetweenLoadAndStoreLeavesTheRegion) {
+  alignas(16) static uint64_t cell[2];
+  std::atomic<uint64_t>* entry = GetExclusiveMonitorEntry(ToGuestAddr(cell));
+  for (uint32_t target : {7, 8}) {
+    SCOPED_TRACE(target);
+    GuestCode code(kHeavy,
+                   {
+                       kLdaxrX0X1,
+                       0xb5000069,  // cbnz x9, .+12
+                       kStlxrW2X3X1,
+                       0x14000006,                      // b .+24
+                       0xf9400424,                      // ldr x4, [x1, #8]
+                       0xb500000a | (target - 5) << 5,  // cbnz x10, target
+                       kLdaxrX0X1,
+                       0x91000063,  // add x3, x3, #0
+                       kStlxrW2X3X1,
+                   });
+    const GuestAddr target_pc = code.pc() + target * 4;
+    TranslationCache::GetInstance()->SetStop(target_pc);
+    cell[0] = kA0;
+    cell[1] = kA1;
+    entry->store(0);
+    ThreadState state{};
+    state.cpu.x[1] = ToGuestAddr(cell);
+    state.cpu.x[3] = kB0;
+    state.cpu.x[9] = 1;
+    state.cpu.x[10] = 1;
+    code.RunIntoFault(&state);
+    EXPECT_EQ(state.cpu.insn_addr, target_pc);
+    EXPECT_EQ(state.cpu.x[4], kA1);
+    EXPECT_EQ(cell[0], kA0);
+    TranslationCache::GetInstance()->TestingClearStop(target_pc);
+
+    for (uint64_t x9 : {0, 1}) {
+      cell[0] = kA0;
+      state.cpu.x[9] = x9;
+      state.cpu.x[10] = 0;
+      code.Run(&state);
+      EXPECT_EQ(state.cpu.x[2], 0u);
+      EXPECT_EQ(cell[0], kB0);
+    }
+  }
+}
+
+// The same with a jump to a B.cond that takes the host flags of the instruction before it.
+TEST(Arm64ExclusiveMonitor, JumpToConditionalBranchBetweenLoadAndStore) {
+  alignas(16) static uint64_t cell[2];
+  GuestCode code(kHeavy,
+                 {
+                     0xb5000069,  // cbnz x9, .+12
+                     kLdaxrX0X1,
+                     0xeb05001f,  // cmp x0, x5
+                     0x54000061,  // b.ne .+12
+                     kStlxrW2X3X1,
+                     0x35ffff82,  // cbnz w2, .-16
+                 });
+  const GuestAddr target_pc = code.pc() + 3 * 4;
+  TranslationCache::GetInstance()->SetStop(target_pc);
+  ThreadState state{};
+  state.cpu.x[1] = ToGuestAddr(cell);
+  state.cpu.x[3] = kB0;
+  state.cpu.x[9] = 1;
+  code.RunIntoFault(&state);
+  EXPECT_EQ(state.cpu.insn_addr, target_pc);
+  TranslationCache::GetInstance()->TestingClearStop(target_pc);
+
+  state.cpu.x[9] = 0;
+  for (uint64_t expected : {kA0, kA1}) {
+    cell[0] = kA0;
+    state.cpu.x[5] = expected;
+    code.Run(&state);
+    EXPECT_EQ(cell[0], expected == kA0 ? kB0 : kA0);
+  }
+}
 // The page may have become read-only since the load-exclusive, for example for the write barrier of
 // a garbage collector. If the store-exclusive that faults kept the lock, all others to the
 // addresses of that entry would fail forever.
@@ -379,6 +676,32 @@ TEST(Arm64ExclusiveMonitor, FaultReleasesTheLock) {
   }
 }
 
+TEST(Arm64ExclusiveMonitor, FaultWithoutTheLock) {
+  ScopedMmap map(kPageSize);
+  auto* cell = static_cast<uint64_t*>(map.data());
+  std::atomic<uint64_t>* entry = GetExclusiveMonitorEntry(ToGuestAddr(cell));
+  ScopedSegvHandler segv_handler(cell, entry);
+  ASSERT_TRUE(segv_handler.installed());
+  for (Tier tier : {kLite, kHeavy}) {
+    SCOPED_TRACE(tier);
+    GuestCode code(tier, {kLdaxrX0X1, 0x91000403, kStlxrW2X3X1});  // with add x3, x0, #1
+    cell[0] = 7;
+    entry->store(0);
+    ThreadState state{};
+    state.cpu.x[1] = ToGuestAddr(cell);
+    ASSERT_EQ(mprotect(cell, kPageSize, PROT_READ), 0);
+    g_recovery_map = &code.recovery_map();
+    code.RunIntoFault(&state);
+    g_recovery_map = nullptr;
+    ASSERT_EQ(mprotect(cell, kPageSize, PROT_READ | PROT_WRITE), 0);
+    EXPECT_EQ(state.cpu.insn_addr, code.pc() + 8);
+    EXPECT_EQ(state.cpu.x[0], 7u);
+    EXPECT_EQ(state.cpu.x[3], 8u);
+    EXPECT_EQ(cell[0], 7u);
+    EXPECT_EQ(entry->load(), 0u);
+  }
+}
+
 // Another thread may have had a lock when the child was forked. With a real fork():
 // NativeCallsGuest.ForkedChildStartsWithoutReservation.
 TEST(Arm64ExclusiveMonitor, UnlockAfterFork) {
@@ -387,7 +710,7 @@ TEST(Arm64ExclusiveMonitor, UnlockAfterFork) {
   std::atomic<uint64_t>* entry = GetExclusiveMonitorEntry(addr);
   std::atomic<uint64_t>* other_entry = GetExclusiveMonitorEntry(ToGuestAddr(&cells[2]));
   ASSERT_NE(entry, other_entry);
-  const uint64_t version = entry->load();
+  const uint64_t version = GetExclusiveMonitorVersion(addr);
   const uint64_t other_version = other_entry->load();
   ASSERT_TRUE(TryLockExclusiveMonitor(addr, version));
   UnlockExclusiveMonitorAfterFork();
@@ -464,6 +787,93 @@ TEST(Arm64ExclusiveMonitor, FreeListWithoutCounter) {
   }
 }
 
+// The same kind of list. Some threads take all of it with an exchange and put it back in another
+// order with a compare and swap. Neither needs the monitor for itself, but the pops of the others
+// need to know about both.
+TEST(Arm64ExclusiveMonitor, FreeListTakenByExchange) {
+  struct alignas(64) Node {
+    std::atomic<Node*> next;
+    std::atomic<uint32_t> num_owners;
+  };
+  constexpr size_t kThreads = 8;
+  constexpr size_t kNodes = 6;
+  constexpr size_t kRounds = 20'000;
+  static Node nodes[kNodes];
+  static Node end;
+  alignas(64) static std::atomic<Node*> head;
+
+  const std::vector<uint32_t> kPop{0xc85ffc20, 0xf9400002, 0xc803fc22, 0x35ffffa3};
+  const std::vector<uint32_t> kPush{0xc85ffc22, 0xf9000002, 0xc803fc20, 0x35ffffa3};
+  const std::vector<uint32_t> kTakeAll{
+      0xc85ffc20,  // ldaxr x0, [x1]
+      0xc803fc24,  // stlxr w3, x4, [x1]
+      0x35ffffc3,  // cbnz w3, .-8
+  };
+  const std::vector<uint32_t> kPutBack{
+      0xc85ffc20,  // ldaxr x0, [x1]
+      0xeb04001f,  // cmp x0, x4
+      0x54000061,  // b.ne .+12
+      0xc803fc25,  // stlxr w3, x5, [x1]
+      0x35ffff83,  // cbnz w3, .-16
+  };
+  for (Tier tier : kTiers) {
+    SCOPED_TRACE(tier);
+    end.next = &end;
+    for (size_t i = 0; i < kNodes; i++) {
+      nodes[i].next = i + 1 < kNodes ? &nodes[i + 1] : &end;
+      nodes[i].num_owners = 0;
+    }
+    head = &nodes[0];
+    GuestCode pop(tier, kPop), push(tier, kPush);
+    GuestCode take_all(tier, kTakeAll), put_back(tier, kPutBack);
+    // From here on, all stores have to tell.
+    (void)GetExclusiveMonitorVersion(ToGuestAddr(&head));
+
+    std::atomic<size_t> errors{0};
+    std::vector<std::function<void()>> functions;
+    for (size_t thread = 0; thread < kThreads; thread++) {
+      functions.push_back([&, takes_all = thread % 2 == 0] {
+        ThreadState state{};
+        auto& x = state.cpu.x;
+        x[1] = ToGuestAddr(&head);
+        x[4] = ToGuestAddr(&end);
+        for (size_t i = 0; i < kRounds && errors == 0; i++) {
+          (takes_all ? take_all : pop).Run(&state);
+          std::vector<Node*> taken;
+          for (Node* node = ToHostAddr<Node>(x[0]); node != &end; node = node->next) {
+            if (taken.size() == kNodes || node->num_owners.fetch_add(1) != 0) {
+              errors++;
+              return;
+            }
+            taken.push_back(node);
+            if (!takes_all) break;
+          }
+          if (taken.empty()) continue;
+          for (Node* node : taken) node->num_owners.fetch_sub(1);
+          if (takes_all) {
+            // The first one stays the first: a pop that has seen it before can fall for it.
+            for (size_t n = 1; n < taken.size(); n++) {
+              taken[n]->next = n > 1 ? taken[n - 1] : &end;
+            }
+            taken[0]->next = taken.size() > 1 ? taken.back() : &end;
+            x[5] = ToGuestAddr(taken[0]);
+            put_back.Run(&state);
+            if (x[0] == x[4]) continue;
+          }
+          for (Node* node : taken) {
+            x[0] = ToGuestAddr(node);
+            push.Run(&state);
+          }
+        }
+      });
+    }
+    RunThreads(functions);
+    ASSERT_EQ(errors, 0u);
+    size_t num_nodes = 0;
+    for (Node* node = head; node != &end && num_nodes <= kNodes; node = node->next) num_nodes++;
+    EXPECT_EQ(num_nodes, kNodes);
+  }
+}
 // The other atomics do not take part in the monitor. On the same address, in all tiers at once,
 // still no write is lost.
 TEST(Arm64ExclusiveMonitor, ExclusivesAndLseAtomicsCountTogether) {

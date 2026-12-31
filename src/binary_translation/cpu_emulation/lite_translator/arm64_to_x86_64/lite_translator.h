@@ -35,6 +35,7 @@
 #include "berberis/base/config_globals.h"
 #include "berberis/base/macros.h"
 #include "berberis/decoder/arm64/decoder.h"
+#include "berberis/decoder/arm64/exclusive_sequence.h"
 #include "berberis/decoder/arm64/semantics_player.h"
 #include "berberis/guest_state/guest_addr.h"
 #include "berberis/guest_state/guest_state.h"

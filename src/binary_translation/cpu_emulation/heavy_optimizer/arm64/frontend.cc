@@ -931,7 +931,8 @@ void HeavyOptimizerFrontend::AddFusedCondBranchEntries() {
 
   const int32_t flags_disp = static_cast<int32_t>(offsetof(ThreadState, cpu.flags));
   for (const auto& fused : fused_cond_branches_) {
-    if (!Contains(jump_targets, fused.addr)) {
+    // ResolveJumps leaves jumps to no_entry_ alone: nothing would lead to entry_bb.
+    if (!Contains(jump_targets, fused.addr) || no_entry_.contains(fused.addr)) {
       continue;
     }
     auto* entry_bb = ir->NewBasicBlock();
@@ -2424,16 +2425,16 @@ void HeavyOptimizerFrontend::EmitFcvtz(const Decoder::FpIntConvArgs& args,
 //     same guest under tagged pointers.
 //   * LDAR/STLR: x86-TSO gives acquire/release for plain loads/stores, so they
 //     are a plain sized Load()/Store() (both emit fault recovery internally).
-//   * LDXR/LDAXR: read the version, Load() the value, then record
+//   * LDXR/LDAXR: read the version of the monitor, Load() the value, then record
 //     cpu.reservation_address = base, reservation_version and
 //     cpu.reservation_value = value (64-bit slot, matching the lite tier and
 //     interpreter; only LDXP/STXP use the full 128-bit width).
-//   * STXR/STLXR: if cpu.reservation_address still equals base, lock the
-//     monitor, provided that its version is still reservation_version. Do a sized
-//     LOCK CMPXCHG of the saved reservation_value (expected, in the accumulator)
-//     against [base] with Rt as the new value; clear cpu.reservation_address;
-//     Rs gets 0 on CMPXCHG success (ZF=1), 1 on CMPXCHG failure or address or
-//     version mismatch. XZR (reg 31) reads as 0 / discards writes.
+//   * STXR/STLXR: clear cpu.reservation_address. If it was base and the monitor
+//     agrees, do a sized LOCK CMPXCHG of the saved reservation_value (expected, in
+//     the accumulator) against [base] with Rt as the new value. Rs gets 0 on
+//     CMPXCHG success (ZF=1), otherwise 1. XZR (reg 31) reads as 0 / discards
+//     writes.
+// exclusive_monitor.h explains the monitor, and when it need not be asked.
 // All tiers share the monitor in exclusive_monitor.h (NOT the riscv64 heavy
 // tier's MemoryRegionReservation, whose owner tracking takes a call per access),
 // so a load-exclusive in one and its store-exclusive in another agree.
@@ -2456,41 +2457,90 @@ Register HeavyOptimizerFrontend::GetMonitorIndex(Register base) {
   return std::get<0>(GenInPlace<x86_64::AndlRegImm>(index, kExclusiveMonitorOffsetMask));
 }
 
-Register HeavyOptimizerFrontend::GetMonitorVersion(Register base) {
-  Register entry = std::get<0>(Gen<x86_64::MovqRegOp>(MonitorEntry(GetMonitorIndex(base))));
+unsigned HeavyOptimizerFrontend::FindSimpleExclusive() {
+  const uint32_t insn = *static_cast<const uint32_t*>(GetInsnPtr(pc_));
+  const bool is_load = IsLoadExclusive(insn);
+  return FindExclusiveCounterpart(insn, [&](unsigned distance) -> std::optional<uint32_t> {
+    const GuestAddr offset = distance * kInsnSize;
+    if (is_load) {
+      if (pc_ + offset >= code_end_) return std::nullopt;
+      return *static_cast<const uint32_t*>(GetInsnPtr(pc_ + offset));
+    }
+    // It must be part of the region: the instructions before a jump target may have been skipped.
+    if (pc_ - start_pc_ < offset || !FindInsnPosition(pc_ - offset)->first) return std::nullopt;
+    return *static_cast<const uint32_t*>(GetInsnPtr(pc_ - offset));
+  });
+}
+
+Register HeavyOptimizerFrontend::GetMonitorVersion(Register base, bool is_simple) {
+  Register index = GetMonitorIndex(base);
+  if (!is_simple) {
+    auto* ir = builder_.ir();
+    MachineBasicBlock* watch_bb = ir->NewBasicBlock();
+    MachineBasicBlock* watched_bb = ir->NewBasicBlock();
+    Register entry = std::get<0>(Gen<x86_64::MovqRegOp>(MonitorEntry(index)));
+    ir->AddEdge(builder_.bb(), watch_bb);
+    ir->AddEdge(builder_.bb(), watched_bb);
+    builder_.Gen<CondBranch>(x86_64::Assembler::Condition::kZero,
+                             watch_bb,
+                             watched_bb,
+                             std::get<0>(Gen<x86_64::TestqRegReg>(entry, entry)));
+
+    builder_.StartBasicBlock(watch_bb);
+    Gen<x86_64::LockOrqOpReg>(MonitorEntry(index), GetImm(kExclusiveMonitorWatched));
+    ir->AddEdge(watch_bb, watched_bb);
+    builder_.Gen<berberis::Branch>(watched_bb);
+
+    builder_.StartBasicBlock(watched_bb);
+  }
+  Register entry = std::get<0>(Gen<x86_64::MovqRegOp>(MonitorEntry(index)));
   return std::get<0>(Gen<x86_64::AndqRegImm>(entry, kExclusiveMonitorVersionMask));
 }
 
-Register HeavyOptimizerFrontend::TryLockMonitor(Register base, MachineBasicBlock* fail_bb) {
+Register HeavyOptimizerFrontend::TakeReservation(Register base,
+                                                 const StoreExclusiveBlocks& blocks) {
   constexpr int32_t kAddress = offsetof(ThreadState, cpu.reservation_address);
-  constexpr int32_t kVersion = offsetof(ThreadState, reservation_version);
   Register address =
       std::get<0>(Gen<x86_64::MovqRegOp>({.base = x86_64::kMachineRegRBP, .disp = kAddress}));
   builder_.GenPutImm(kAddress, 0);
 
   auto* ir = builder_.ir();
   MachineBasicBlock* match_bb = ir->NewBasicBlock();
-  MachineBasicBlock* locked_bb = ir->NewBasicBlock();
   ir->AddEdge(builder_.bb(), match_bb);
-  ir->AddEdge(builder_.bb(), fail_bb);
+  ir->AddEdge(builder_.bb(), blocks.fail);
   builder_.Gen<CondBranch>(x86_64::Assembler::Condition::kNotEqual,
-                           fail_bb,
+                           blocks.fail,
                            match_bb,
                            std::get<0>(Gen<x86_64::CmpqRegReg>(address, base)));
 
   builder_.StartBasicBlock(match_bb);
-  Register index = GetMonitorIndex(base);
+  return GetMonitorIndex(base);
+}
+
+void HeavyOptimizerFrontend::TryLockMonitor(Register index, const StoreExclusiveBlocks& blocks) {
+  constexpr int32_t kVersion = offsetof(ThreadState, reservation_version);
+  auto* ir = builder_.ir();
+  MachineBasicBlock* locked_bb = ir->NewBasicBlock();
+  MachineBasicBlock* watched_bb = ir->NewBasicBlock();
   Register version =
       std::get<0>(Gen<x86_64::MovqRegOp>({.base = x86_64::kMachineRegRBP, .disp = kVersion}));
   Register locked = std::get<0>(Gen<x86_64::LeaqRegOp>({.base = version, .disp = 1}));
   Register flags =
       std::get<1>(Gen<x86_64::LockCmpXchgqRegOpReg>(version, MonitorEntry(index), locked));
-  ir->AddEdge(match_bb, fail_bb);
-  ir->AddEdge(match_bb, locked_bb);
-  builder_.Gen<CondBranch>(x86_64::Assembler::Condition::kNotZero, fail_bb, locked_bb, flags);
+  ir->AddEdge(builder_.bb(), blocks.fail);
+  ir->AddEdge(builder_.bb(), locked_bb);
+  builder_.Gen<CondBranch>(x86_64::Assembler::Condition::kNotZero, blocks.fail, locked_bb, flags);
 
+  // Others did not have to tell about their writes yet?
   builder_.StartBasicBlock(locked_bb);
-  return index;
+  ir->AddEdge(locked_bb, blocks.unlock_and_fail);
+  ir->AddEdge(locked_bb, watched_bb);
+  builder_.Gen<CondBranch>(x86_64::Assembler::Condition::kZero,
+                           blocks.unlock_and_fail,
+                           watched_bb,
+                           std::get<0>(Gen<x86_64::TestqRegReg>(version, version)));
+
+  builder_.StartBasicBlock(watched_bb);
 }
 
 void HeavyOptimizerFrontend::UnlockMonitor(Register index) {
@@ -2503,33 +2553,36 @@ void HeavyOptimizerFrontend::UnlockMonitor(Register index) {
 void HeavyOptimizerFrontend::FinishStoreExclusive(uint8_t rs,
                                                   Register index,
                                                   Register flags,
-                                                  MachineBasicBlock* fail_bb) {
+                                                  const StoreExclusiveBlocks& blocks) {
   Register status = AllocTempReg();
   auto* ir = builder_.ir();
-  MachineBasicBlock* swap_ok_bb = ir->NewBasicBlock();
-  MachineBasicBlock* swap_miss_bb = ir->NewBasicBlock();
+  MachineBasicBlock* unlock_bb = ir->NewBasicBlock();
   MachineBasicBlock* merge_bb = ir->NewBasicBlock();
   // It can fault even after a successful LDXR: the page may be read-only.
   GenCondBranchOnLastAccess(
-      x86_64::Assembler::Condition::kNotZero, swap_miss_bb, swap_ok_bb, flags, index);
+      x86_64::Assembler::Condition::kNotZero, blocks.unlock_and_fail, unlock_bb, flags, index);
+
+  builder_.StartBasicBlock(unlock_bb);
+  UnlockMonitor(index);
+  ir->AddEdge(unlock_bb, blocks.ok);
+  builder_.Gen<berberis::Branch>(blocks.ok);
+
+  builder_.StartBasicBlock(blocks.unlock_and_fail);
+  UnlockMonitor(index);
+  ir->AddEdge(blocks.unlock_and_fail, blocks.fail);
+  builder_.Gen<berberis::Branch>(blocks.fail);
 
   // --- success: status = 0 (XOR self, with a PseudoDef to seat the value). ---
-  builder_.StartBasicBlock(swap_ok_bb);
-  UnlockMonitor(index);
+  builder_.StartBasicBlock(blocks.ok);
   builder_.Gen<PseudoDefReg>(status, kMeta<&x86_64::kGeneralReg64>);
   GenRaw<x86_64::XorqRegReg>(status, status, GetFlagsRegister());
-  ir->AddEdge(swap_ok_bb, merge_bb);
+  ir->AddEdge(blocks.ok, merge_bb);
   builder_.Gen<berberis::Branch>(merge_bb);
 
-  builder_.StartBasicBlock(swap_miss_bb);
-  UnlockMonitor(index);
-  ir->AddEdge(swap_miss_bb, fail_bb);
-  builder_.Gen<berberis::Branch>(fail_bb);
-
   // --- failure (no lock or CMPXCHG miss): status = 1. ---
-  builder_.StartBasicBlock(fail_bb);
+  builder_.StartBasicBlock(blocks.fail);
   GenRaw<x86_64::MovqRegImm>(status, int64_t{1});
-  ir->AddEdge(fail_bb, merge_bb);
+  ir->AddEdge(blocks.fail, merge_bb);
   builder_.Gen<berberis::Branch>(merge_bb);
 
   builder_.StartBasicBlock(merge_bb);
@@ -2646,7 +2699,7 @@ void HeavyOptimizerFrontend::EmitLoadStoreExclusive(const Decoder::LoadStoreExcl
       if (args.acquire) {
         PendingStlrFence();
       }
-      Register version = GetMonitorVersion(base);
+      Register version = GetMonitorVersion(base, /*is_simple=*/FindSimpleExclusive() != 0);
       Register res = LoadFrom(lss, /*is_signed=*/false, /*is_64bit_target=*/true, {.base = base});
       if (!success()) {
         return;
@@ -2674,32 +2727,54 @@ void HeavyOptimizerFrontend::EmitLoadStoreExclusive(const Decoder::LoadStoreExcl
       if (!success()) {
         return;
       }
-      MachineBasicBlock* fail_bb = builder_.ir()->NewBasicBlock();
-      Register monitor = TryLockMonitor(base, fail_bb);
-
-      // Load the expected value (saved reservation) into the CMPXCHG accumulator.
-      Register expected =
-          std::get<0>(Gen<x86_64::MovqRegOp>({.base = x86_64::kMachineRegRBP, .disp = resv_val_off}));
-      Register host_flags;
-      switch (args.size) {
-        case 0:
-          std::tie(expected, host_flags) =
-              Gen<x86_64::LockCmpXchgbRegOpReg>(expected, {.base = base}, new_val);
-          break;
-        case 1:
-          std::tie(expected, host_flags) =
-              Gen<x86_64::LockCmpXchgwRegOpReg>(expected, {.base = base}, new_val);
-          break;
-        case 2:
-          std::tie(expected, host_flags) =
-              Gen<x86_64::LockCmpXchglRegOpReg>(expected, {.base = base}, new_val);
-          break;
-        default:  // size == 3
-          std::tie(expected, host_flags) =
-              Gen<x86_64::LockCmpXchgqRegOpReg>(expected, {.base = base}, new_val);
-          break;
+      auto* ir = builder_.ir();
+      const StoreExclusiveBlocks blocks{.ok = ir->NewBasicBlock(),
+                                        .unlock_and_fail = ir->NewBasicBlock(),
+                                        .fail = ir->NewBasicBlock()};
+      const auto swap = [&]() -> Register {
+        // The expected value (saved reservation) goes into the CMPXCHG accumulator.
+        Register expected = std::get<0>(
+            Gen<x86_64::MovqRegOp>({.base = x86_64::kMachineRegRBP, .disp = resv_val_off}));
+        switch (args.size) {
+          case 0:
+            return std::get<1>(
+                Gen<x86_64::LockCmpXchgbRegOpReg>(expected, {.base = base}, new_val));
+          case 1:
+            return std::get<1>(
+                Gen<x86_64::LockCmpXchgwRegOpReg>(expected, {.base = base}, new_val));
+          case 2:
+            return std::get<1>(
+                Gen<x86_64::LockCmpXchglRegOpReg>(expected, {.base = base}, new_val));
+          default:  // size == 3
+            return std::get<1>(
+                Gen<x86_64::LockCmpXchgqRegOpReg>(expected, {.base = base}, new_val));
+        }
+      };
+      Register monitor = TakeReservation(base, blocks);
+      if (const unsigned distance = FindSimpleExclusive()) {
+        // A jump in between may come from another load-exclusive, with accesses to memory since
+        // then. (One from within this pair would do no harm, but is rare.)
+        for (unsigned i = 0; i < distance; i++) {
+          no_entry_.insert(GetInsnAddr() - i * kInsnSize);
+        }
+        MachineBasicBlock* unwatched_bb = ir->NewBasicBlock();
+        MachineBasicBlock* watched_bb = ir->NewBasicBlock();
+        Register entry = std::get<0>(Gen<x86_64::MovqRegOp>(MonitorEntry(monitor)));
+        ir->AddEdge(builder_.bb(), unwatched_bb);
+        ir->AddEdge(builder_.bb(), watched_bb);
+        builder_.Gen<CondBranch>(x86_64::Assembler::Condition::kNotZero,
+                                 watched_bb,
+                                 unwatched_bb,
+                                 std::get<0>(Gen<x86_64::TestqRegReg>(entry, entry)));
+        builder_.StartBasicBlock(unwatched_bb);
+        Register unwatched_flags = swap();
+        GenCondBranchOnLastAccess(
+            x86_64::Assembler::Condition::kNotZero, blocks.fail, blocks.ok, unwatched_flags);
+        builder_.StartBasicBlock(watched_bb);
       }
-      FinishStoreExclusive(args.rs, monitor, host_flags, fail_bb);
+      TryLockMonitor(monitor, blocks);
+      Register host_flags = swap();
+      FinishStoreExclusive(args.rs, monitor, host_flags, blocks);
       return;
     }
 
@@ -3225,14 +3300,17 @@ void HeavyOptimizerFrontend::EmitLoadStoreExclusive(const Decoder::LoadStoreExcl
           hi = std::get<0>(GenInPlace<x86_64::ShlqRegImm>(hi, int8_t{32}));
           new_val = std::get<0>(GenInPlace<x86_64::OrqRegReg>(new_val, hi));
         }
-        MachineBasicBlock* fail_bb = builder_.ir()->NewBasicBlock();
-        Register monitor = TryLockMonitor(base, fail_bb);
+        const StoreExclusiveBlocks blocks{.ok = builder_.ir()->NewBasicBlock(),
+                                          .unlock_and_fail = builder_.ir()->NewBasicBlock(),
+                                          .fail = builder_.ir()->NewBasicBlock()};
+        Register monitor = TakeReservation(base, blocks);
+        TryLockMonitor(monitor, blocks);
         Register expected = std::get<0>(
             Gen<x86_64::MovqRegOp>({.base = x86_64::kMachineRegRBP, .disp = resv_val_off}));
         auto [unused_rax, host_flags] =
             Gen<x86_64::LockCmpXchgqRegOpReg>(expected, {.base = base}, new_val);
         UNUSED_ARGS(unused_rax);
-        FinishStoreExclusive(args.rs, monitor, host_flags, fail_bb);
+        FinishStoreExclusive(args.rs, monitor, host_flags, blocks);
         return;
       }
       if (args.size == 3) {
@@ -3241,8 +3319,11 @@ void HeavyOptimizerFrontend::EmitLoadStoreExclusive(const Decoder::LoadStoreExcl
         // base; on mismatch the store fails without touching memory.
         Register des_lo = (args.rt != 31) ? GetReg(args.rt) : GetImm(0);
         Register des_hi = (args.rt2 != 31) ? GetReg(args.rt2) : GetImm(0);
-        MachineBasicBlock* fail_bb = builder_.ir()->NewBasicBlock();
-        Register monitor = TryLockMonitor(base, fail_bb);
+        const StoreExclusiveBlocks blocks{.ok = builder_.ir()->NewBasicBlock(),
+                                          .unlock_and_fail = builder_.ir()->NewBasicBlock(),
+                                          .fail = builder_.ir()->NewBasicBlock()};
+        Register monitor = TakeReservation(base, blocks);
+        TryLockMonitor(monitor, blocks);
         // expected = reservation_value (low @ resv_val_off, high @ +8).
         Register exp_lo = std::get<0>(
             Gen<x86_64::MovqRegOp>({.base = x86_64::kMachineRegRBP, .disp = resv_val_off}));
@@ -3251,7 +3332,7 @@ void HeavyOptimizerFrontend::EmitLoadStoreExclusive(const Decoder::LoadStoreExcl
         auto res = Gen<x86_64::LockCmpXchg16bRegRegRegRegOp>(
             exp_lo, exp_hi, des_lo, des_hi, {.base = base});
         Register host_flags = std::get<2>(res);  // FLAGS (== GetFlagsRegister())
-        FinishStoreExclusive(args.rs, monitor, host_flags, fail_bb);
+        FinishStoreExclusive(args.rs, monitor, host_flags, blocks);
         return;
       }
       UndefinedReturningVoid();

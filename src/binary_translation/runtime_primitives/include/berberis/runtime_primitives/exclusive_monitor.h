@@ -38,7 +38,26 @@ namespace berberis {
 //   waits: the guest tries again anyway.
 //
 // Without the lock, a store-exclusive that is suspended between its look at the version and its
-// write would miss everything others do in the meantime.
+// write would miss everything others do in the meantime. The price is that the others fail, and
+// their guest code spins, while the owner of a lock is not running.
+//
+// Most store-exclusives do not need any of this. If the guest only computes with registers after
+// its load-exclusive (see exclusive_sequence.h: counters, spin locks, compare and swap), then a
+// value that was changed and changed back makes no difference: all of it might as well have
+// happened at the moment of the CMPXCHG. Such a store-exclusive must only not hide its write from
+// others that do care. So an entry is 0 until somebody cares about one of its addresses, and as
+// long as it is, these do the CMPXCHG alone. Every other load-exclusive makes the entry nonzero
+// before it reads the value, and it stays so: from then on, all store-exclusives take the lock.
+//
+// The translators recognize this if they find both instructions in one region, and the interpreter
+// runs both in one go. That matters although it runs little: it goes on from an instruction only
+// it knows into code that another thread translates at that moment, and must not make a counter
+// that all threads share slow for good. Pairs, and a loop back to the load-exclusive from between
+// the two (which ends a region of the lite translator), count as somebody who cares. That is always
+// correct, just slower.
+//// It leaves one gap, once in the life of an entry, for store-exclusives that have seen the 0 and
+// are suspended right there while somebody starts to care: two of them can still change the value
+// and change it back unnoticed, and one can write the same value again.
 //
 // Nobody else takes part: not the other atomics (LSE), plain stores, host code or the kernel. If
 // one of them writes between a load-exclusive and its store-exclusive, that fails because the value
@@ -52,6 +71,9 @@ namespace berberis {
 // code of translated code unlocks. The interpreter has none and tries the access before it locks.
 inline constexpr size_t kExclusiveMonitorEntries = 1 << 14;
 inline constexpr int32_t kExclusiveMonitorNextVersion = 1 << 8;
+// Added to an entry that is 0 with OR: somebody cares about it. Others may do the same or lock it
+// meanwhile, and this never takes a version back.
+inline constexpr int32_t kExclusiveMonitorWatched = kExclusiveMonitorNextVersion;
 // Added to an entry one has locked: unlocks it with the next version.
 inline constexpr int32_t kExclusiveMonitorUnlock = kExclusiveMonitorNextVersion - 1;
 // Selects the version.
@@ -72,21 +94,39 @@ inline std::atomic<uint64_t>* GetExclusiveMonitorEntry(GuestAddr addr) {
       ((addr >> kExclusiveMonitorShift) & kExclusiveMonitorOffsetMask));
 }
 
-// For a load-exclusive, before it reads the value.
-inline uint64_t GetExclusiveMonitorVersion(GuestAddr addr) {
+inline bool IsExclusiveMonitorWatched(GuestAddr addr) {
+  return GetExclusiveMonitorEntry(addr)->load(std::memory_order_acquire) != 0;
+}
+
+// For the load-exclusive of a sequence that only computes with registers, before it reads the
+// value.
+inline uint64_t PeekExclusiveMonitorVersion(GuestAddr addr) {
   return GetExclusiveMonitorEntry(addr)->load(std::memory_order_acquire) &
          static_cast<uint64_t>(int64_t{kExclusiveMonitorVersionMask});
 }
 
-// For a store-exclusive. Nothing may fault until it unlocks.
-inline bool TryLockExclusiveMonitor(GuestAddr addr, uint64_t version) {
-  return GetExclusiveMonitorEntry(addr)->compare_exchange_strong(version, version + 1);
+// For any other load-exclusive, before it reads the value. Makes the entry nonzero.
+inline uint64_t GetExclusiveMonitorVersion(GuestAddr addr) {
+  if (!IsExclusiveMonitorWatched(addr)) {
+    GetExclusiveMonitorEntry(addr)->fetch_or(kExclusiveMonitorWatched);
+  }
+  return PeekExclusiveMonitorVersion(addr);
 }
 
 inline void UnlockExclusiveMonitor(GuestAddr addr) {
   std::atomic<uint64_t>* entry = GetExclusiveMonitorEntry(addr);
   entry->store(entry->load(std::memory_order_relaxed) + kExclusiveMonitorUnlock,
                std::memory_order_release);
+}
+
+// For a store-exclusive. Nothing may fault until it unlocks.
+inline bool TryLockExclusiveMonitor(GuestAddr addr, uint64_t version) {
+  const bool was_watched = version != 0;
+  if (!GetExclusiveMonitorEntry(addr)->compare_exchange_strong(version, version + 1)) return false;
+  // If nobody cared yet at the time of the load-exclusive, others have not told about their writes.
+  // Unlocking makes the entry nonzero, so the next attempt can succeed.
+  if (!was_watched) UnlockExclusiveMonitor(addr);
+  return was_watched;
 }
 
 // For the child of a fork that has its own copy of the memory, before it runs guest code. Another

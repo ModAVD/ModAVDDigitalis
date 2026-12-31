@@ -331,18 +331,45 @@
     as_.Andl(index, kExclusiveMonitorOffsetMask);
   }
 
+  // Whether only registers are used between the load-exclusive and the store-exclusive one of which
+  // is the current instruction. The region is only entered at its start, and nothing between them
+  // can be the target of a jump within it.
+  bool IsSimpleExclusive() const {
+    const auto insn_at = [this](GuestAddr pc) {
+      return *static_cast<const uint32_t*>(GetInsnPtr(pc));
+    };
+    const uint32_t insn = insn_at(pc_);
+    const bool is_load = IsLoadExclusive(insn);
+    return FindExclusiveCounterpart(insn, [&](unsigned distance) -> std::optional<uint32_t> {
+             const GuestAddr offset = distance * 4;
+             if (is_load ? pc_ + offset >= params_.end_pc : pc_ - start_pc_ < offset) {
+               return std::nullopt;
+             }
+             return insn_at(is_load ? pc_ + offset : pc_ - offset);
+           }) != 0;
+  }
+
   // The first half of a load-exclusive. It goes before the load of the value, but only a load that
-  // did not fault may replace the reservation.
-  void EmitMonitorVersion(Register version, Register base) {
+  // did not fault may replace the reservation. Unless is_simple, others have to tell about their
+  // writes from now on. Clobbers RAX and the flags.
+  void EmitMonitorVersion(Register version, Register base, bool is_simple = false) {
     EmitMonitorIndex(version, base);
+    if (!is_simple) {
+      auto* watched = as_.MakeLabel();
+      as_.Movq(Assembler::rax, MonitorEntry(version));
+      as_.Testq(Assembler::rax, Assembler::rax);
+      as_.Jcc(Condition::kNotZero, *watched);
+      as_.Movl(Assembler::rax, kExclusiveMonitorWatched);
+      as_.LockOrq(MonitorEntry(version), Assembler::rax);
+      as_.Bind(watched);
+    }
     as_.Movq(version, MonitorEntry(version));
     as_.Andq(version, kExclusiveMonitorVersionMask);
   }
 
-  // For a store-exclusive: goes to `fail` if the reservation is for another address, if somebody
-  // has written since the load-exclusive, or if somebody has the lock. Clears the reservation.
-  // Clobbers RAX, temp and the flags.
-  void TryLockMonitor(Register index, Register temp, Register base, AssemblerBase::Label* fail) {
+  // For a store-exclusive: finds the entry, or goes to `fail` if the reservation is for another
+  // address. Clears the reservation. Clobbers RAX and the flags.
+  void TakeReservation(Register index, Register base, AssemblerBase::Label* fail) {
     const Assembler::Operand address{.base = Assembler::rbp,
                                      .disp = offsetof(ThreadState, cpu.reservation_address)};
     as_.Movq(Assembler::rax, address);
@@ -350,11 +377,22 @@
     as_.Cmpq(Assembler::rax, base);
     as_.Jcc(Condition::kNotEqual, *fail);
     EmitMonitorIndex(index, base);
+  }
+
+  // Then: goes to `fail` if somebody has written since the load-exclusive, or if somebody has the
+  // lock. Goes to `unlock_and_fail` if others did not have to tell about their writes since then.
+  // Clobbers RAX, temp and the flags.
+  void TryLockMonitor(Register index,
+                      Register temp,
+                      AssemblerBase::Label* unlock_and_fail,
+                      AssemblerBase::Label* fail) {
     as_.Movq(Assembler::rax,
              {.base = Assembler::rbp, .disp = offsetof(ThreadState, reservation_version)});
     as_.Leaq(temp, {.base = Assembler::rax, .disp = 1});
     as_.LockCmpXchgq(MonitorEntry(index), temp);
     as_.Jcc(Condition::kNotEqual, *fail);
+    as_.Testq(Assembler::rax, Assembler::rax);
+    as_.Jcc(Condition::kZero, *unlock_and_fail);
   }
 
   // Clobbers the flags.
@@ -371,24 +409,48 @@
     Register monitor = AllocTempReg();
     if (!success()) return;
     const Assembler::Operand mem{.base = base, .disp = 0};
+    auto* unlock_and_fail = as_.MakeLabel();
     auto* fail = as_.MakeLabel();
     auto* done = as_.MakeLabel();
-    TryLockMonitor(monitor, temp, base, fail);
-    as_.Movq(Assembler::rax,
-             {.base = Assembler::rbp, .disp = offsetof(ThreadState, cpu.reservation_value)});
-    auto* recovery = as_.MakeLabel();
-    as_.SetRecoveryPoint(recovery);
-    switch (size_log2) {
-      case 0: as_.LockCmpXchgb(mem, new_val); break;
-      case 1: as_.LockCmpXchgw(mem, new_val); break;
-      case 2: as_.LockCmpXchgl(mem, new_val); break;
-      case 3: as_.LockCmpXchgq(mem, new_val); break;
+    const auto swap = [&](Register locked_monitor) {
+      as_.Movq(Assembler::rax,
+               {.base = Assembler::rbp, .disp = offsetof(ThreadState, cpu.reservation_value)});
+      auto* recovery = as_.MakeLabel();
+      as_.SetRecoveryPoint(recovery);
+      switch (size_log2) {
+        case 0:
+          as_.LockCmpXchgb(mem, new_val);
+          break;
+        case 1:
+          as_.LockCmpXchgw(mem, new_val);
+          break;
+        case 2:
+          as_.LockCmpXchgl(mem, new_val);
+          break;
+        case 3:
+          as_.LockCmpXchgq(mem, new_val);
+          break;
+      }
+      AddRecoveryExit(recovery, /*interpret=*/false, locked_monitor);
+      as_.Setcc(Condition::kNotEqual, Assembler::rax);
+      as_.Movzxbl(Assembler::rax, Assembler::rax);
+    };
+    TakeReservation(monitor, base, fail);
+    if (args.op == Decoder::AtomicOp::kStxr && IsSimpleExclusive()) {
+      auto* watched = as_.MakeLabel();
+      as_.Movq(Assembler::rax, MonitorEntry(monitor));
+      as_.Testq(Assembler::rax, Assembler::rax);
+      as_.Jcc(Condition::kNotZero, *watched);
+      swap(no_register);
+      as_.Jmp(*done);
+      as_.Bind(watched);
     }
-    AddRecoveryExit(recovery, /*interpret=*/false, monitor);
-    as_.Setcc(Condition::kNotEqual, Assembler::rax);
-    as_.Movzxbl(Assembler::rax, Assembler::rax);
+    TryLockMonitor(monitor, temp, unlock_and_fail, fail);
+    swap(monitor);
     UnlockMonitor(monitor);
     as_.Jmp(*done);
+    as_.Bind(unlock_and_fail);
+    UnlockMonitor(monitor);
     as_.Bind(fail);
     as_.Movl(Assembler::rax, 1);
     as_.Bind(done);
@@ -418,9 +480,11 @@
     const Assembler::Operand lo{.base = Assembler::rbp, .disp = value};
     const Assembler::Operand hi{.base = Assembler::rbp, .disp = value + 8};
     auto* done = as_.MakeLabel();
+    auto* unlock_and_fail = as_.MakeLabel();
     auto* fail = as_.MakeLabel();
     if (args.op == Op::kStxp) {
-      TryLockMonitor(*monitor, *scratch, base, fail);
+      TakeReservation(*monitor, base, fail);
+      TryLockMonitor(*monitor, *scratch, unlock_and_fail, fail);
     } else if (args.op == Op::kLdxp) {
       EmitMonitorVersion(*monitor, base);
     }
@@ -479,6 +543,8 @@
     restore();
     if (args.op == Op::kStxp) {
       as_.Jmp(*done);
+      as_.Bind(unlock_and_fail);
+      UnlockMonitor(*monitor);
       as_.Bind(fail);
       as_.Movl(Assembler::rax, 1);
       as_.Bind(done);
@@ -767,7 +833,7 @@
         if (args.acquire) PendingStlrFence();
         Register version = AllocTempReg();
         if (!success()) return;
-        EmitMonitorVersion(version, base);
+        EmitMonitorVersion(version, base, IsSimpleExclusive());
         Register res = Load(lss, /*is_signed=*/false, /*is_64bit_target=*/true, base, 0);
         if (!success()) return;
         as_.Movq({.base = Assembler::rbp, .disp = offsetof(ThreadState, reservation_version)},

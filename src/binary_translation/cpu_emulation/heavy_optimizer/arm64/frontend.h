@@ -34,6 +34,7 @@
 #include "berberis/base/checks.h"
 #include "berberis/base/float.h"
 #include "berberis/decoder/arm64/decoder.h"
+#include "berberis/decoder/arm64/exclusive_sequence.h"
 #include "berberis/decoder/arm64/semantics_player.h"
 #include "berberis/guest_state/guest_addr.h"
 #include "berberis/guest_state/guest_state_arch.h"
@@ -115,6 +116,9 @@ class HeavyOptimizerFrontend {
                                   AddressBounds::LoopHeads* loop_heads = nullptr)
       : assume_untagged_addresses_(params.assume_untagged_addresses),
         start_pc_(pc),
+        code_end_(std::min(
+            params.code ? pc + params.snapshot_size : params.end_pc,
+            pc + std::min<GuestAddr>(params.max_number_of_instructions, 1 << 16) * kInsnSize)),
         code_(static_cast<const uint8_t*>(params.code ? params.code : ToHostAddr<const void>(pc))),
         pc_(pc),
         indirect_call_profile_(params.indirect_call_profile),
@@ -391,9 +395,9 @@ class HeavyOptimizerFrontend {
   // in the .cc (STXR needs basic-block manipulation for the reservation-address
   // check and CMPXCHG status branch). Mirrors lite_translator.h::LoadStoreExclusive
   // exactly: LDXR records cpu.reservation_address + the 64-bit cpu.reservation_value
-  // + reservation_version; STXR re-checks the address and the version, does a sized
-  // LOCK CMPXCHG against the saved value, and writes status 0 (success) / 1 (fail)
-  // to Rs. exclusive_monitor.h explains the version. Acquire/release are free on
+  // + reservation_version; STXR re-checks the address, asks the monitor if need be
+  // (see exclusive_monitor.h), does a sized LOCK CMPXCHG against the saved value, and
+  // writes status 0 (success) / 1 (fail) to Rs. Acquire/release are free on
   // x86-TSO. The LSE atomics / pair / CAS / SWP ops in args.op still bail.
   void LoadStoreExclusive(const Decoder::LoadStoreExclusiveArgs& args, Register base);
 
@@ -1393,7 +1397,7 @@ class HeavyOptimizerFrontend {
 
   // Branch on the host FLAGS of the guest memory access just emitted, with the same recovery.
   // FLAGS cannot cross that split, so the recovery block is a third successor of this block.
-  // It unlocks locked_monitor, which TryLockMonitor returned.
+  // It unlocks locked_monitor, an index that TryLockMonitor has locked.
   void GenCondBranchOnLastAccess(x86_64::Assembler::Condition cond,
                                  MachineBasicBlock* then_bb,
                                  MachineBasicBlock* else_bb,
@@ -1403,16 +1407,31 @@ class HeavyOptimizerFrontend {
   // The exclusive monitor, see exclusive_monitor.h. The index of an entry stands for the entry.
   [[nodiscard]] static x86_64::MemoryOperand MonitorEntry(Register index);
   [[nodiscard]] Register GetMonitorIndex(Register base);
+  // If only registers are used between the load-exclusive and the store-exclusive one of which is
+  // the current instruction, returns their distance in instructions. Otherwise 0.
+  [[nodiscard]] unsigned FindSimpleExclusive();
   // For a load-exclusive. It goes before the load of the value, but only a load that did not fault
-  // may replace the reservation.
-  [[nodiscard]] Register GetMonitorVersion(Register base);
-  // For a store-exclusive. Returns the index, or goes to fail_bb if the reservation is for another
-  // address, if somebody has written since the load-exclusive, or if somebody has the lock. Clears
-  // the reservation.
-  [[nodiscard]] Register TryLockMonitor(Register base, MachineBasicBlock* fail_bb);
+  // may replace the reservation. Unless is_simple, others have to tell about their writes from now
+  // on.
+  [[nodiscard]] Register GetMonitorVersion(Register base, bool is_simple = false);
+
+  // Where the parts of a store-exclusive go on.
+  struct StoreExclusiveBlocks {
+    MachineBasicBlock* ok;
+    MachineBasicBlock* unlock_and_fail;
+    MachineBasicBlock* fail;
+  };
+  // Clears the reservation. Returns the index of the entry, or fails if the reservation is for
+  // another address.
+  [[nodiscard]] Register TakeReservation(Register base, const StoreExclusiveBlocks& blocks);
+  // Fails if somebody has written since the load-exclusive, or if somebody has the lock.
+  void TryLockMonitor(Register index, const StoreExclusiveBlocks& blocks);
   void UnlockMonitor(Register index);
-  // The CMPXCHG of a store-exclusive has just been emitted.
-  void FinishStoreExclusive(uint8_t rs, Register index, Register flags, MachineBasicBlock* fail_bb);
+  // The CMPXCHG after TryLockMonitor has just been emitted.
+  void FinishStoreExclusive(uint8_t rs,
+                            Register index,
+                            Register flags,
+                            const StoreExclusiveBlocks& blocks);
 
   void ResolveJumps();
   void ReplaceJumpWithBranch(MachineBasicBlock* bb, MachineBasicBlock* target_bb);
@@ -1439,6 +1458,8 @@ class HeavyOptimizerFrontend {
   const bool assume_untagged_addresses_;
   std::optional<AddressBounds> address_bounds_;
   const GuestAddr start_pc_;
+  // The region ends here at the latest, and nothing behind it may be read ahead of the decoder.
+  const GuestAddr code_end_;
   const uint8_t* const code_;
   GuestAddr pc_;
   const IndirectCallProfile* indirect_call_profile_;

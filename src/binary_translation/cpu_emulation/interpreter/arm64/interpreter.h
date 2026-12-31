@@ -107,6 +107,10 @@ class Interpreter {
 
   bool HasException() const { return exception_raised_; }
 
+  // Set while the caller runs everything from a load-exclusive to its store-exclusive, with only
+  // instructions in between that use nothing but registers. See exclusive_monitor.h.
+  void set_runs_simple_exclusive(bool value) { runs_simple_exclusive_ = value; }
+
   //
   // Instruction implementations.
   //
@@ -3927,7 +3931,8 @@ class Interpreter {
       }
 
       case Decoder::AtomicOp::kLdxr: {
-        const uint64_t version = GetExclusiveMonitorVersion(base);
+        const uint64_t version = runs_simple_exclusive_ ? PeekExclusiveMonitorVersion(base)
+                                                        : GetExclusiveMonitorVersion(base);
         uint64_t val = 0;
         switch (args.size) {
           case 0: val = AtomicLoad<uint8_t>(host_addr); break;
@@ -3947,14 +3952,26 @@ class Interpreter {
         uint64_t expected;
         memcpy(&expected, &state_->cpu.reservation_value, sizeof(expected));
         bool success = false;
-        if (state_->cpu.reservation_address == base && TryLockExclusiveMonitor(base)) {
+        const auto swap = [&] {
           switch (args.size) {
-            case 0: success = AtomicCAS<uint8_t>(host_addr, expected, new_val); break;
-            case 1: success = AtomicCAS<uint16_t>(host_addr, expected, new_val); break;
-            case 2: success = AtomicCAS<uint32_t>(host_addr, expected, new_val); break;
-            case 3: success = AtomicCAS<uint64_t>(host_addr, expected, new_val); break;
+            case 0:
+              return AtomicCAS<uint8_t>(host_addr, expected, new_val);
+            case 1:
+              return AtomicCAS<uint16_t>(host_addr, expected, new_val);
+            case 2:
+              return AtomicCAS<uint32_t>(host_addr, expected, new_val);
+            case 3:
+              return AtomicCAS<uint64_t>(host_addr, expected, new_val);
           }
-          UnlockExclusiveMonitor(base);
+          return false;
+        };
+        if (state_->cpu.reservation_address == base) {
+          if (runs_simple_exclusive_ && !IsExclusiveMonitorWatched(base)) {
+            success = swap();
+          } else if (TryLockExclusiveMonitor(base)) {
+            success = swap();
+            UnlockExclusiveMonitor(base);
+          }
         }
         state_->cpu.reservation_address = 0;
         // Rs gets 0 on success, 1 on failure.
@@ -10152,6 +10169,7 @@ class Interpreter {
   ThreadState* state_;
   bool branch_taken_;
   bool exception_raised_;
+  bool runs_simple_exclusive_ = false;
   // (removed: page cache variables no longer needed with FaultyLoad/FaultyStore)
 };
 

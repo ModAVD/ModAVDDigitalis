@@ -16517,6 +16517,7 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, Stxp64FailAddrMismatch) {
   state_.cpu.x[1] = 0xBBBBBBBBBBBBBBBBULL;
   state_.cpu.x[2] = ToGuestAddr(&buf);
   state_.cpu.reservation_address = ToGuestAddr(&buf) + 0x1000;  // different address
+  state_.reservation_version = GetExclusiveMonitorVersion(ToGuestAddr(&buf));
   state_.cpu.reservation_value =
       (static_cast<unsigned __int128>(0x2222222222222222ULL) << 64) | 0x1111111111111111ULL;
   state_.cpu.insn_addr = ToGuestAddr(code);
