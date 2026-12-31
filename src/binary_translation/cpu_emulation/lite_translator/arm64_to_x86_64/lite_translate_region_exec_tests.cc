@@ -23289,6 +23289,45 @@ TEST_F(Arm64LiteTranslateRegionTest, ScalarAddSubQcWithDestinationAliasingSecond
   }
 }
 
+TEST_F(Arm64LiteTranslateRegionTest, ConsecutiveScalarSaturationKeepsQcAndLiveFlags) {
+  constexpr uint32_t kQc = 1u << 27;
+  const uint32_t code[] = {
+      0xf100053f,  // cmp x9, #1
+      SqaddScalarB(0, 1, 2),
+      UqsubScalarH(3, 4, 5),
+      0x7e6128e6,  // sqxtun h6, s7
+      0x5e6db58b,  // sqdmulh h11, h12, h13
+      SqaddScalarH(14, 15, 16),
+      0x9a8ac128,  // csel x8, x9, x10, gt
+  };
+  // Each pair produces the same value. Only one operand in the pair
+  // saturates. Exercise every position as the first instruction to set QC.
+  for (unsigned mask = 0; mask < 32; ++mask) {
+    for (uint64_t n : {0u, 2u}) {
+      state_.cpu.x[9] = n;
+      state_.cpu.x[10] = 42;
+      state_.cpu.v[1] = mask & 1 ? 127 : 126;
+      state_.cpu.v[2] = 1;
+      state_.cpu.v[4] = 0;
+      state_.cpu.v[5] = mask & 2 ? 0x100 : 0;
+      state_.cpu.v[7] = mask & 4 ? 65536 : 65535;
+      state_.cpu.v[12] = 0x8000;
+      state_.cpu.v[13] = mask & 8 ? 0x8000 : 0x8001;
+      state_.cpu.v[15] = 0x7fff;
+      state_.cpu.v[16] = mask & 16 ? 0x100 : 0;
+      state_.cpu.emulated_fpsr = 0x91;
+      ASSERT_TRUE(Run(code, ToGuestAddr(code) + sizeof(code)));
+      EXPECT_EQ(state_.cpu.x[8], n > 1 ? n : 42u);
+      EXPECT_EQ(state_.cpu.emulated_fpsr, 0x91u | (mask ? kQc : 0u));
+      EXPECT_EQ(static_cast<uint64_t>(state_.cpu.v[0]), 127u);
+      EXPECT_EQ(static_cast<uint64_t>(state_.cpu.v[3]), 0u);
+      EXPECT_EQ(static_cast<uint64_t>(state_.cpu.v[6]), 65535u);
+      EXPECT_EQ(static_cast<uint64_t>(state_.cpu.v[11]), 32767u);
+      EXPECT_EQ(static_cast<uint64_t>(state_.cpu.v[14]), 32767u);
+    }
+  }
+}
+
 TEST_F(Arm64LiteTranslateRegionTest, SatArithScalarBHEncodingsMatchLlvmMc) {
   EXPECT_EQ(SqaddScalarB(0, 1, 2), 0x5e220c20u);
   EXPECT_EQ(SqaddScalarH(0, 1, 2), 0x5e620c20u);

@@ -7752,9 +7752,11 @@ void HeavyOptimizerFrontend::KeepScalarLane(FpRegister x, uint8_t size) {
     GenRaw<x86_64::MovqXRegXReg>(x.machine_reg(), x.machine_reg());
     return;
   }
-  const int8_t scrub = static_cast<int8_t>(16 - (1 << size));
-  GenRaw<x86_64::PslldqXRegImm>(x.machine_reg(), scrub);
-  GenRaw<x86_64::PsrldqXRegImm>(x.machine_reg(), scrub);
+  // A single AND keeps both the value and the QC evidence confined to
+  // lane zero. A narrow load alone would not clear forwarded upper lanes.
+  alignas(16) static constexpr uint32_t kLowLane[3][4] = {{0xff}, {0xffff}, {0xffffffff}};
+  Register mask = GetImm(reinterpret_cast<uintptr_t>(kLowLane[size]));
+  GenRaw<x86_64::PandXRegOp>(x.machine_reg(), {.base = mask, .disp = 0});
 }
 
 HeavyOptimizerFrontend::FpRegister HeavyOptimizerFrontend::EmitSaturatingAddSub(

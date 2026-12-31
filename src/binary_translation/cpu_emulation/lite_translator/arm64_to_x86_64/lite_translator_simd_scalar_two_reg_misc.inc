@@ -30,6 +30,8 @@
                                   bool signed_dst,
                                   int8_t shift,
                                   bool round) {
+    const auto qc = PrepareScalarQc();
+    Register limit = AllocTempReg();
     Register value = AllocTempReg();
     Register bound = AllocTempReg();
     SimdRegister dst = AllocTempSimdReg();
@@ -58,22 +60,22 @@
     // inputs to SQXTUN. Shift the full qword for a D source.
     const int8_t bits = src_bits / 2;
     const int32_t high = static_cast<int32_t>((uint64_t{1} << (bits - signed_dst)) - 1);
+    if (signed_src) {
+      as_.Movq(limit, value);
+      as_.Sarq(limit, int8_t{63});
+      as_.Xorl(limit, high);
+    } else {
+      as_.Movl(limit, high);
+    }
     as_.Movq(bound, value);
     if (signed_dst) as_.Subq(bound, static_cast<int32_t>(-(int64_t{1} << (bits - 1))));
     as_.Shrq(bound, bits);
-    auto* exact = as_.MakeLabel();
-    as_.Jcc(Condition::kZero, *exact);
-    if (signed_src) {
-      as_.Sarq(value, int8_t{63});
-      as_.Xorl(value, high);
-    } else {
-      as_.Movl(value, high);
-    }
-    SetFpsrQc();
-    as_.Bind(exact);
-    if (bits < 32) as_.Andl(value, (int32_t{1} << bits) - 1);
+    as_.Cmovl(Condition::kNotZero, value, limit);
+    if (bits == 8) as_.Movzxbl(value, value);
+    if (bits == 16) as_.Movzxwl(value, value);
     as_.Movd(dst, value);
     StoreVReg(rd, dst);
+    CommitScalarQc(qc, Condition::kNotZero);
   }
 
   //

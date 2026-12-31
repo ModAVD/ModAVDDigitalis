@@ -326,6 +326,7 @@
       // bit fit even for MIN * MIN. Only that pair reaches +2^(w-1).
       const Assembler::Operand n{.base = as_.rbp, .disp = VRegOffset(args.rn)};
       const Assembler::Operand m{.base = as_.rbp, .disp = VRegOffset(args.rm)};
+      const auto qc = PrepareScalarQc();
       Register value = AllocTempReg();
       Register other = AllocTempReg();
       SimdRegister dst = AllocTempSimdReg();
@@ -346,15 +347,13 @@
       }
       // The smallest product after the shift is -2^(w-1)+1. A low
       // dword of 0x80000000 therefore cannot be a negative S result.
-      auto* exact = as_.MakeLabel();
       as_.Cmpl(value, half ? int32_t{1 << 15} : INT32_MIN);
-      as_.Jcc(Condition::kNotEqual, *exact);
-      as_.Movl(value, half ? INT16_MAX : INT32_MAX);
-      SetFpsrQc();
-      as_.Bind(exact);
+      as_.Movl(other, half ? INT16_MAX : INT32_MAX);
+      as_.Cmovl(Condition::kEqual, value, other);
       if (half) as_.Movzxwl(value, value);
       as_.Movd(dst, value);
       StoreVReg(args.rd, dst);
+      CommitScalarQc(qc, Condition::kEqual);
       return;
     }
 
@@ -365,6 +364,7 @@
       const bool sign = is_sqadd_scalar || is_sqsub_scalar;
       const Assembler::Operand n{.base = as_.rbp, .disp = VRegOffset(args.rn)};
       const Assembler::Operand m{.base = as_.rbp, .disp = VRegOffset(args.rm)};
+      const auto qc = PrepareScalarQc();
       Register value = AllocTempReg();
       SimdRegister dst = AllocTempSimdReg();
       if (!success()) return;
@@ -389,24 +389,25 @@
           success_ = false;
           return;
       }
-      auto* exact = as_.MakeLabel();
-      as_.Jcc(sign ? Condition::kNoOverflow : Condition::kAboveEqual, *exact);
+      const auto saturated = sign ? Condition::kOverflow : Condition::kBelow;
       const uint64_t top = uint64_t{1} << ((8 << args.size) - 1);
+      Register limit = AllocTempReg();
+      if (!success()) return;
       if (sign) {
         // Positive overflow wraps negative, negative overflow wraps
-        // nonnegative. MOV leaves the sign flag intact for CMOV.
+        // nonnegative. MOV and CMOV preserve the flags for the QC write.
         Register minimum = AllocTempReg();
         if (!success()) return;
-        as_.Movq(value, static_cast<int64_t>(top - 1));
+        as_.Movq(limit, static_cast<int64_t>(top - 1));
         as_.Movq(minimum, static_cast<int64_t>(top));
-        as_.Cmovq(Condition::kNotSign, value, minimum);
+        as_.Cmovq(Condition::kNotSign, limit, minimum);
       } else {
-        as_.Movq(value, add ? static_cast<int64_t>(top * 2 - 1) : int64_t{0});
+        as_.Movq(limit, add ? static_cast<int64_t>(top * 2 - 1) : int64_t{0});
       }
-      SetFpsrQc();
-      as_.Bind(exact);
+      as_.Cmovq(saturated, value, limit);
       as_.Movq(dst, value);
       StoreVReg(args.rd, dst);
+      CommitScalarQc(qc, saturated);
       return;
     }
     // SSHL / USHL scalar D form (non-saturating variable
