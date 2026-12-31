@@ -114,6 +114,9 @@ GuestAddr PushSignalFrame(CPUState* cpu,
   cpu->x[30] = (sa->sa_flags & kGuestSaRestorer) ? sa->sa_restorer : return_address;
   SetStackRegister(*cpu, info_addr);
   SetInsnAddr(*cpu, sa->guest_sa_sigaction);
+  // The kernel starts the handler with an ERET. The one after the handler does not suffice: the
+  // guest may leave it by a longjmp.
+  cpu->reservation_address = 0;
   return ucontext_addr;
 }
 

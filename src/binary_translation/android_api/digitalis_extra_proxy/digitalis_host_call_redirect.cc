@@ -204,6 +204,8 @@ bool RedirectHostSystemLibCallToGuest(ThreadState* state) {
   const CPUState saved_cpu = cpu;
   GuestAddr guest_pc = ResolveGuestEquivalent(Basename(info.dli_fname), info.dli_sname);
   cpu = saved_cpu;
+  // The reservation_version of that is lost if the guest code had a load-exclusive.
+  ClearExclusiveReservation(*state);
   if (guest_pc == 0) {
     return false;
   }

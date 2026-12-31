@@ -144,7 +144,8 @@ class GuestContext {
                  (pstate & 1u << 30 ? CPUState::kFlagZero : 0) |
                  (pstate & 1u << 29 ? CPUState::kFlagCarry : 0) |
                  (pstate & 1u << 28 ? CPUState::kFlagOverflow : 0);
-    // As the ERET of the kernel does.
+    // As the ERET of the kernel does. cpu_ has the reservation of the interrupted code, but
+    // others may have written since, and its reservation_version is lost.
     cpu->reservation_address = 0;
 
     // Restore FPSIMD from its record in __reserved.
