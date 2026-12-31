@@ -15,7 +15,8 @@ import unittest
 ROOT = Path(__file__).resolve().parent.parent
 PROGRAMS = ROOT / "tests/programs"
 SPEC = json.loads((PROGRAMS / "expectations.json").read_text(encoding="utf-8"))
-JUMP, SIGNATURE = "s2-handler-jump-out", "s2-altered-signature"
+JUMPS = ("s2-handler-jump-out", "s2-syscall-jump-out", "s2-fault-jump-out")
+SIGNATURE = "s2-altered-signature"
 PID = 4321
 POINTER, SIGNED, BIT = 0x420100, 0x2a000000420100, 1 << 54
 
@@ -52,8 +53,8 @@ class S2Judgements(unittest.TestCase):
         for name in ("features.txt", "syscall-subitems.json", "d13_negative.py", "s2_fixture.py"):
             shutil.copyfile(PROGRAMS / name, self.root / name)
         self.known("")
-        self.spec = {"cases": {name: SPEC["cases"][name] for name in (JUMP, SIGNATURE)},
-                     "records": [row for row in SPEC["records"] if row["group"] in (JUMP, SIGNATURE)],
+        self.spec = {"cases": {name: SPEC["cases"][name] for name in (*JUMPS, SIGNATURE)},
+                     "records": [row for row in SPEC["records"] if row["group"] in (*JUMPS, SIGNATURE)],
                      "heavy_groups": []}
         numbers = {row["syscall"]: row["nr"] for row in self.spec["records"]}
         catalog = json.loads((self.root / "syscall-subitems.json").read_text(encoding="utf-8"))
@@ -116,10 +117,10 @@ class S2Judgements(unittest.TestCase):
             with self.subTest(mode=mode):
                 self.assertEqual(self.compare(mode=mode), (0, ""))
 
-    def stop(self, last, **fields):
-        """End the jump case after the record `last`."""
+    def stop(self, jump, last, **fields):
+        """End the case `jump` after the record `last`."""
         def change(name, entry, values):
-            if name == JUMP:
+            if name == jump:
                 order = list(values)
                 for record in order[order.index(last) + 1:]:
                     del values[record]
@@ -127,25 +128,31 @@ class S2Judgements(unittest.TestCase):
         return change
 
     def test_the_place_of_an_early_end_is_exact(self):
-        last = (131, 820, 0, 4)
+        for jump, nr in zip(JUMPS, (131, 131, 134)):
+            with self.subTest(jump=jump):
+                self.check_early_end(jump, nr)
+
+    def check_early_end(self, jump, nr):
+        last = (nr, 820, 0, 4)
         crashed = {"returncode": -11}
         stalled = {"returncode": None, "execution_error": "timeout after 60s", "timeout_state": {"pid": PID}}
-        order = [key(row) for row in self.rows(JUMP)]
-        missing = self.rows(JUMP)[order.index(last) + 1:]
+        order = [key(row) for row in self.rows(jump)]
+        missing = self.rows(jump)[order.index(last) + 1:]
         self.assertEqual(len(missing), 5)
-        for fields, observed in ((crashed, "crashed:11@131.820.0.4"), (stalled, "stalled:60s@131.820.0.4")):
+        for fields, observed in ((crashed, f"crashed:11@{nr}.820.0.4"),
+                                 (stalled, f"stalled:60s@{nr}.820.0.4")):
             with self.subTest(observed=observed):
                 self.known("")
-                status, errors = self.compare(self.stop(last, **fields))
+                status, errors = self.compare(self.stop(jump, last, **fields))
                 self.assertEqual(status, 1)
                 for row in missing:
                     self.assertIn(f"MISMATCH two-gear {row['label']}: expected {row['expected']}, "
                                   f"actual {observed}\n", errors)
                 self.known("".join(f"{row['label']} two-gear {row['expected']} {observed} made-up entry\n"
                                    for row in missing))
-                self.assertEqual(self.compare(self.stop(last, **fields)), (0, ""))
+                self.assertEqual(self.compare(self.stop(jump, last, **fields)), (0, ""))
                 # Neither another place nor a complete run is the same result.
-                self.assertEqual(self.compare(self.stop((131, 820, 0, 3), **fields))[0], 1)
+                self.assertEqual(self.compare(self.stop(jump, (nr, 820, 0, 3), **fields))[0], 1)
                 self.assertEqual(self.compare()[0], 1)
 
     def test_other_cases_have_no_place(self):

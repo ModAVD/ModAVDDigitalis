@@ -29,6 +29,7 @@
 #include "berberis/base/bit_util.h"
 #include "berberis/base/gettid.h"
 #include "berberis/base/tracing.h"
+#include "berberis/guest_os_primitives/interruptible_syscall.h"
 #include "berberis/guest_os_primitives/store_to_guest.h"
 
 #include "guest_types.h"
@@ -83,7 +84,8 @@ long RunGuestSyscall___NR_epoll_ctl(long arg_1, long arg_2, long arg_3, long arg
   return syscall(__NR_epoll_ctl, arg_1, arg_2, arg_3, &host_event);
 }
 
-long RunGuestSyscall___NR_epoll_pwait(long arg_1,
+long RunGuestSyscall___NR_epoll_pwait(InterruptibleSyscall& syscall,
+                                      long arg_1,
                                       long arg_2,
                                       long arg_3,
                                       long arg_4,

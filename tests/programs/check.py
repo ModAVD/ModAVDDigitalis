@@ -24,7 +24,7 @@ HERE = Path(__file__).resolve().parent
 # Native ARM runs these cases once more with a wrong input, see d13_negative.py.
 CONTROLLED = ("d13-", "s2-", "last-")
 # May end early at one exact record, like the smc- cases that declare a deadline.
-STAGED = ("s2-handler-jump-out",)
+STAGED = ("s2-handler-jump-out", "s2-syscall-jump-out", "s2-fault-jump-out")
 LOCK_START = 0x100000005
 REQUEUE_GROUPS = ("futex-requeue", "futex-cmp-requeue")
 QUEUE_GROUPS = REQUEUE_GROUPS + ("futex-wake-op-queued",)

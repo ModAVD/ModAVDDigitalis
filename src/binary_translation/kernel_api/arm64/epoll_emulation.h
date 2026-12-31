@@ -17,11 +17,15 @@
 #ifndef BERBERIS_KERNEL_API_ARM64_EPOLL_EMULATION_H_
 #define BERBERIS_KERNEL_API_ARM64_EPOLL_EMULATION_H_
 
+#include "berberis/guest_os_primitives/interruptible_syscall.h"
+
 namespace berberis {
 
 long RunGuestSyscall___NR_epoll_ctl(long arg_1, long arg_2, long arg_3, long arg_4);
 
-long RunGuestSyscall___NR_epoll_pwait(long arg_1,
+// syscall is what waits for the events.
+long RunGuestSyscall___NR_epoll_pwait(InterruptibleSyscall& syscall,
+                                      long arg_1,
                                       long arg_2,
                                       long arg_3,
                                       long arg_4,

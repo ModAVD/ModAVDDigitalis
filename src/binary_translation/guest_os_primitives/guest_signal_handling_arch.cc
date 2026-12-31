@@ -150,6 +150,7 @@ bool EnterGuestSignalHandler(GuestThread* thread,
   }
   HostSigset old_mask{};
   RTSigprocmaskSyscallOrDie(SIG_BLOCK, &block_mask, &old_mask);
+  thread->TakeInterruptedMask(&old_mask);
 
   CPUState& cpu = GetCPUState(*thread->state());
   GuestContext ctx;
@@ -175,6 +176,7 @@ bool EnterGuestSignalHandler(GuestThread* thread,
       (unsigned long)GetStackRegister(cpu),
       (unsigned long)sa->sa_flags);
   PushSignalFrame(&cpu, sa, info, &ctx, ScopedVirtualGuestCallFrame::GetSignalReturnAddress());
+  thread->NoteSignalHandlerEntered();
   return true;
 }
 
@@ -316,7 +318,8 @@ void ProcessGuestSignal(GuestThread* thread,
   // region digitalis
   // Except for uc_sigmask: signal_blocker, and the return from the host handler, go back to the old
   // mask whatever the handler has written there. Only LeaveGuestSignalHandler takes it from the
-  // ucontext, as Linux does. So a change of it has no effect if the signal arrived in a syscall.
+  // ucontext, as Linux does. So a change of it has no effect if the signal arrived in host code
+  // that runs with pending signals disabled.
 #if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
   RestoreFromFrame(state, ctx);
 #else

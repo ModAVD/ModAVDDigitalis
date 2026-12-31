@@ -1042,6 +1042,13 @@ has to refuse that receipt.
   run. If the process stops or a signal ends it, each missing record is reported
   as `stalled:60s@` or `crashed:<signal>@` and the last completed record, which
   comes every 500 rounds. The stack limit is 16 MiB in every run.
+- `s2-syscall-jump-out`: the same, but another thread sends the signal while the
+  main thread waits in one of seven system calls: `rt_sigsuspend`, `ppoll`,
+  `epoll_pwait`, `rt_sigtimedwait`, `nanosleep`, `futex` or `read`. Every eighth
+  signal comes without a pause, so some arrive just before the thread waits. A
+  lost one ends the case with `stalled:60s@`. The second half has `SA_RESTART`.
+- `s2-fault-jump-out`: the same for the `SIGSEGV` of a jump to data and to an
+  address where nothing is mapped.
 - `s2-altered-signature`: a pointer is signed and authenticated, then one bit of
   the signature is changed. Physical ARM has to refuse that one, with `SIGILL`
   or with another pointer. The guest declares no pointer signatures, so its
@@ -1076,7 +1083,7 @@ Two entries came later, `syscall/rt_sigaction/SA_SIGINFO-SIG_IGN` and
 `syscall/rt_sigaction/SIGABRT-ignored`. Run [52742310348](https://github.com/ModAVD/ModAVDDigitalis/actions/runs/52742310348)
 measured them, the second one with a known error that is corrected since.
 `SIGABRT-from-other-thread`, `SIGABRT-from-other-process` and `SIGABRT-blocked` came with the
-correction.
+correction, and `syscall/rt_sigsuspend/two-signals-together` with the one after it.
 
 ### Cases
 
@@ -1120,6 +1127,9 @@ end with an event and have a limit, and times are only compared with "not before
   `SIGABRT` runs in the thread that another thread or a child sends it to, and gets
   the right `si_code` and sender. `last-abort-blocked`: `SIGABRT` waits while the
   action changes. A new handler gets it, but ignoring the signal drops it.
+- `last-two-signals`: two signals end the same `rt_sigsuspend`. Each record is the
+  order of the handlers as decimal digits, or a result. The first handler returns,
+  waits for the second signal as a garbage collector does, or leaves by a jump.
 
 The other known errors of these cases are in `known-failures.txt` with the run that
 measured them. They came from trial runs on a fork with the component of the base

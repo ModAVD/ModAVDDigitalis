@@ -27,6 +27,11 @@
 #include "berberis/base/scoped_errno.h"
 #include "berberis/base/tracing.h"
 #include "berberis/guest_os_primitives/guest_map_shadow.h"
+// region digitalis
+#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
+#include "berberis/guest_os_primitives/guest_signal.h"
+#endif
+// endregion
 #include "berberis/guest_os_primitives/guest_thread_manager.h"
 #include "berberis/guest_os_primitives/scoped_pending_signals.h"
 #include "berberis/guest_state/guest_addr.h"
@@ -84,9 +89,6 @@ extern "C" __attribute__((used, __visibility__("hidden"))) void berberis_HandleN
   }
 #endif
   // endregion
-  // We are about to raise SIGSEGV (or SIGBUS). Let guest handler (if any) run immediately.
-  // It's safe since guest state is synchronized here. More context at b/143786256.
-  ScopedPendingSignalsDisabler disable_pending_signals(GetGuestThread(*state));
   siginfo_t info{};
   info.si_signo = SIGSEGV;
   // region digitalis
@@ -100,6 +102,18 @@ extern "C" __attribute__((used, __visibility__("hidden"))) void berberis_HandleN
 #endif
   // endregion
   info.si_addr = ToHostAddr<void>(GetInsnAddr(cpu));
+  // region digitalis
+#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
+  // The dispatcher has called this. So a handler of the guest need not run within it, and leaves
+  // nothing on the host stack if it jumps away.
+  if (DeliverNoExecFault(GetGuestThread(*state), info)) {
+    return;
+  }
+#endif
+  // endregion
+  // We are about to raise SIGSEGV (or SIGBUS). Let guest handler (if any) run immediately.
+  // It's safe since guest state is synchronized here. More context at b/143786256.
+  ScopedPendingSignalsDisabler disable_pending_signals(GetGuestThread(*state));
   // region digitalis
   // syscall(SYS_rt_tgsigqueueinfo, GetpidSyscall(), GettidSyscall(), SIGSEGV, &info);
   syscall(SYS_rt_tgsigqueueinfo, GetpidSyscall(), GettidSyscall(), info.si_signo, &info);

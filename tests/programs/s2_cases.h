@@ -146,7 +146,8 @@ static void check_s2_self_maps_flags(void) {
 /* How threads and the process end. The main thread is only the first thread:
  * after its exit the others go on, its registered word is cleared and the stack
  * the kernel gave it (argc, argv, environment) stays readable. */
-enum { S2_CHURN = 1, S2_MAIN_EXITS, S2_MAIN_EXITS_LAST_THREAD, S2_GROUP_EXIT, S2_SEND_SIGNAL };
+enum { S2_CHURN = 1, S2_MAIN_EXITS, S2_MAIN_EXITS_LAST_THREAD, S2_GROUP_EXIT, S2_SEND_SIGNAL,
+       S2_INTERRUPT };
 #define S2_THREADS 4
 #define S2_CHURN_ROUNDS 500
 
@@ -244,6 +245,8 @@ static void s2_end_group(void) {
     finish(29);
 }
 
+static __attribute__((noreturn)) void s2_interrupt(void);
+
 long s2_worker(const uint64_t *own) {
     if (s2_worker_kind == S2_CHURN) {
         s2_results[own[0]] = s2_churn_result(own[0], own[1]);
@@ -254,6 +257,7 @@ long s2_worker(const uint64_t *own) {
         s2_results[own[0]] = SYS(tgkill, SYS(getpid, 0, 0, 0, 0, 0, 0), s2_main_tid, s2_sent_signal, 0, 0, 0);
         return 0;
     }
+    if (s2_worker_kind == S2_INTERRUPT) s2_interrupt();
     if (s2_worker_kind != S2_GROUP_EXIT) return s2_after_main();
     if (own[0] == 0) s2_end_group();
     b4_release(&s2_spinning, 1);
@@ -342,9 +346,11 @@ static uint64_t s2_jump_buffer[21];  /* 168 bytes */
 static volatile unsigned s2_jump_round, s2_jumps_handled, s2_jumps_landed;
 static volatile uint64_t s2_jump_sum;
 static volatile long s2_jump_pid, s2_jump_file;
+static int s2_jump_signal;
+static void (*s2_jump_start)(void);  /* gets the signal and never comes back */
 
 static void s2_jump_handler(int sig) {
-    if (sig != SIGUSR1) finish(163);
+    if (sig != s2_jump_signal) finish(163);
     ++s2_jumps_handled;
     clear_mask();
     s2_jump_to(s2_jump_buffer);
@@ -353,29 +359,103 @@ static void s2_jump_handler(int sig) {
 static __attribute__((noinline)) void s2_jump_once(void) {
     if (s2_jump_save(s2_jump_buffer) == 0) {
         if (d13_negative && s2_jump_round == S2_JUMP_ROUNDS) s2_jump_to(s2_jump_buffer);
-        if (SYS(tgkill, s2_jump_pid, s2_jump_pid, SIGUSR1, 0, 0, 0) != 0) finish(164);
-        for (;;) yield_guest();  /* The handler does not come back here. */
+        s2_jump_start();
+        finish(167);
     }
     ++s2_jumps_landed;
 }
 
-static void check_s2_handler_jump_out(void) {
+static void check_s2_jumps(unsigned nr, int sig, void (*start)(void)) {
+    s2_jump_signal = sig;
+    s2_jump_start = start;
     clear_mask();
     s2_jump_pid = get_verified_self();
     s2_jump_file = SYS(openat, AT_FDCWD, "s2-jump-round", O_WRONLY | O_CREAT | O_EXCL, 0600, 0, 0);
     if (s2_jump_file < 0) finish(165);
-    install_b3_action(SIGUSR1, (uintptr_t)s2_jump_handler, 0, 0);
+    install_b3_action(sig, (uintptr_t)s2_jump_handler, 0, 0);
     for (s2_jump_round = 1; s2_jump_round <= S2_JUMP_ROUNDS; ++s2_jump_round) {
         uint64_t round = s2_jump_round;
         if (SYS(pwrite64, s2_jump_file, &round, sizeof(round), 0, 0, 0) != (long)sizeof(round)) finish(166);
         s2_jump_once();
         s2_jump_sum += round;
-        if (round % 500 == 0) REC_T(tgkill, 820, 0, round / 500, s2_jumps_landed);
+        if (round % 500 == 0) record_tagged(nr, 820, 0, round / 500, s2_jumps_landed);
     }
-    REC(tgkill, 821, s2_jumps_handled);
-    REC(tgkill, 822, s2_jump_sum);
-    REC(tgkill, 823, (current_mask() & B3_USR1) != 0);
+    record(nr, 821, s2_jumps_handled);
+    record(nr, 822, s2_jump_sum);
+    record(nr, 823, (current_mask() & (UINT64_C(1) << (sig - 1))) != 0);
     close_fd(s2_jump_file);
+}
+
+static void s2_jump_by_own_signal(void) {
+    if (SYS(tgkill, s2_jump_pid, s2_jump_pid, SIGUSR1, 0, 0, 0) != 0) finish(164);
+    for (;;) yield_guest();  /* The handler does not come back here. */
+}
+
+static void check_s2_handler_jump_out(void) {
+    check_s2_jumps(__NR_tgkill, SIGUSR1, s2_jump_by_own_signal);
+}
+
+/* The same out of a system call that waits, once another thread interrupts it.
+ * None of them ever ends in another way. Half of the rounds have SA_RESTART. */
+static volatile unsigned s2_jump_ready;  /* the round that waits */
+static int s2_jump_word, s2_jump_pipe[2];
+static long s2_jump_epoll;
+
+static __attribute__((noreturn)) void s2_interrupt(void) {
+    const struct __kernel_timespec pause = {0, 100000};
+    for (unsigned round = 1;; ++round) {
+        while (b4_acquire(&s2_jump_ready) != round) yield_guest();
+        /* Most signals find the thread asleep. The others come at any moment
+         * on its way there, and must not be lost either. */
+        if (round % 8 != 0) (void)SYS(nanosleep, &pause, 0, 0, 0, 0, 0);
+        else for (volatile unsigned i = round * 37 % 2000; i; --i) {}
+        if (SYS(tgkill, s2_jump_pid, s2_jump_pid, SIGUSR1, 0, 0, 0) != 0) finish(164);
+    }
+}
+
+static void s2_jump_out_of_syscall(void) {
+    const struct __kernel_timespec hour = {3600, 0};
+    const uint64_t usr1 = B3_USR1, usr2 = B3_USR2, none = 0;
+    struct epoll_event event;
+    unsigned kind = s2_jump_round % 7;
+    if (s2_jump_round == S2_JUMP_ROUNDS / 2)
+        install_b3_action(SIGUSR1, (uintptr_t)s2_jump_handler, SA_RESTART, 0);
+    /* The first three have a mask of their own, which lets the signal in. */
+    if (kind < 3 && SYS(rt_sigprocmask, SIG_BLOCK, &usr1, 0, 8, 0, 0) != 0) finish(168);
+    b4_release(&s2_jump_ready, s2_jump_round);
+    switch (kind) {
+    case 0: SYS(rt_sigsuspend, &none, 8, 0, 0, 0, 0); break;
+    case 1: SYS(ppoll, 0, 0, 0, &none, 8, 0); break;
+    case 2: SYS(epoll_pwait, s2_jump_epoll, &event, 1, -1, &none, 8); break;
+    case 3: SYS(rt_sigtimedwait, &usr2, 0, &hour, 8, 0, 0); break;
+    case 4: SYS(nanosleep, &hour, 0, 0, 0, 0, 0); break;
+    case 5: SYS(futex, &s2_jump_word, FUTEX_WAIT, 0, 0, 0, 0); break;
+    default: SYS(read, s2_jump_pipe[0], &event, 1, 0, 0, 0); break;
+    }
+}
+
+static void check_s2_syscall_jump_out(void) {
+    if (SYS(pipe2, s2_jump_pipe, O_CLOEXEC, 0, 0, 0, 0) != 0) finish(169);
+    s2_jump_epoll = open_epoll();
+    s2_worker_kind = S2_INTERRUPT;
+    if (s2_start(0, 0) <= 0) finish(170);
+    check_s2_jumps(__NR_tgkill, SIGUSR1, s2_jump_out_of_syscall);
+}
+
+/* The same after a jump to data, and to an address where nothing is. */
+static uintptr_t s2_jump_no_code[2];
+
+static void s2_jump_to_no_code(void) {
+    ((void (*)(void))s2_jump_no_code[s2_jump_round % 2])();
+}
+
+static void check_s2_fault_jump_out(void) {
+    unsigned long page = b4_pagesize();
+    unsigned char *p = b4_mapping(b4_anon(2 * page, PROT_READ | PROT_WRITE));
+    if (SYS(munmap, p + page, page, 0, 0, 0, 0) != 0) finish(169);
+    s2_jump_no_code[0] = (uintptr_t)p;
+    s2_jump_no_code[1] = (uintptr_t)p + page;
+    check_s2_jumps(__NR_rt_sigaction, SIGSEGV, s2_jump_to_no_code);
 }
 
 /* Pointer signatures. An unaltered one gives the pointer back. An altered one
@@ -450,6 +530,8 @@ static void s2_named_case(const char *arg) {
     else if (same_string(arg, "s2-elf-file-map")) check_s2_elf_map(0);
     else if (same_string(arg, "s2-elf-container-map")) check_s2_elf_map(4);
     else if (same_string(arg, "s2-handler-jump-out")) check_s2_handler_jump_out();
+    else if (same_string(arg, "s2-syscall-jump-out")) check_s2_syscall_jump_out();
+    else if (same_string(arg, "s2-fault-jump-out")) check_s2_fault_jump_out();
     else if (same_string(arg, "s2-altered-signature")) check_s2_altered_signature();
     else return;
     finish(EXIT_STATUS);

@@ -32,6 +32,9 @@ namespace berberis {
 // Dequeue signals from target thread only.
 // Signals with smaller numbers have higher priority.
 // Signals with equal numbers are FIFO.
+// region digitalis
+// Faults come before all others, see IsFault.
+// endregion
 //
 // ATTENTION: It's somewhat subtle that we need priorities here.
 // As we sit on top of host signals, they are already delivered by priorities,
@@ -66,6 +69,13 @@ class SignalQueue {
   void FreeSignal(siginfo_t* info);
 
   std::optional<ucontext_t>* GetUcontext(siginfo_t* info);
+
+  // region digitalis
+  // Whether an instruction of the thread has caused the signal. The kernel delivers these first
+  // (see dequeue_synchronous_signal), as their handlers look at that instruction. No other handler
+  // may start before.
+  static bool IsFault(const siginfo_t& info);
+  // endregion
 
  private:
   // Node and siginfo_t are pointer-interconvertible

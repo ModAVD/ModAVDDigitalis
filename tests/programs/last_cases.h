@@ -87,6 +87,7 @@ static void last_named_case(const char *arg) {
     else if (same_string(arg, "last-terminate-self")) last_terminate_self();
     else if (same_string(arg, "last-signal-bad-masks")) last_signal_bad_masks();
     else if (same_string(arg, "last-signal-queue")) last_signal_queue();
+    else if (same_string(arg, "last-two-signals")) last_two_signals();
     else if (same_string(arg, "last-altstack-size")) last_altstack_size();
     else if (same_string(arg, "last-altstack-autodisarm")) last_altstack_autodisarm();
     else if (same_string(arg, "last-altstack-bad-new")) last_altstack_bad_new();
