@@ -316,7 +316,7 @@ cc_test_library {
         "arm64/mmap_bss_zero_test.cc",
         "arm64/seccomp_neuter_test.cc",
     ],
-    // The default test cflags are for a RISC-V guest.
+    // The defaults name no guest. file_lookup_test.cc needs the ARM64 one for store_to_guest.h.
     cflags: [
         "-UNATIVE_BRIDGE_GUEST_ARCH_RISCV64",
         "-DNATIVE_BRIDGE_GUEST_ARCH_ARM64",
