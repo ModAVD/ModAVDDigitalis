@@ -17728,10 +17728,11 @@ HeavyOptimizerFrontend::FpRegister HeavyOptimizerFrontend::EmitFpStep(uint8_t rn
     GenRaw<x86_64::MovdqaXRegXReg>(dst, mask);
   };
 
-  // Keep full-width sources available for forwarding. Scalar FMA ignores
-  // the high lanes, and the packed NaN path clears them before use.
-  MachineReg n = GetVRegVector(rn, q).machine_reg();
-  MachineReg m = GetVRegVector(rm, q).machine_reg();
+  // FRECPS classifies only active exponents. Keep the full sources available
+  // for forwarding until the path that needs floating-point operands.
+  const bool full = q || !is_rsqrt;
+  MachineReg n = GetVRegVector(rn, full).machine_reg();
+  MachineReg m = GetVRegVector(rm, full).machine_reg();
   if (is_rsqrt) {
     MachineReg result = constant(offsetof(Table, minuend));
     // Handle NaNs, infinities and subnormals in the interpreter before
@@ -17819,17 +17820,16 @@ HeavyOptimizerFrontend::FpRegister HeavyOptimizerFrontend::EmitFpStep(uint8_t rn
     else GenRaw<x86_64::PunpcklqdqXRegXReg>(suspect, m);
   }
   auto exponent = constant(offsetof(Table, infinity), /*packed=*/true);
-  auto classify = [&](MachineReg x) {
-    GenRaw<x86_64::PandXRegXReg>(x, exponent);
-    // MOVMSKPD observes only the high dword of each double.
-    GenRaw<x86_64::PcmpeqdXRegXReg>(x, exponent);
-  };
-  classify(suspect);
+  GenRaw<x86_64::PandXRegXReg>(suspect, exponent);
   if (rn != rm && !pack) {
+    // Both binary32 and binary64 exponents fit in one nonnegative
+    // halfword after masking. Either input can supply the maximum.
     auto second = CopySimd(FpRegister{m}).machine_reg();
-    classify(second);
-    GenRaw<x86_64::PorXRegXReg>(suspect, second);
+    GenRaw<x86_64::PandXRegXReg>(second, exponent);
+    GenRaw<x86_64::PmaxswXRegXReg>(suspect, second);
   }
+  // MOVMSKPD observes only the high dword of each double.
+  GenRaw<x86_64::PcmpeqdXRegXReg>(suspect, exponent);
   Register mask = is_double ? std::get<0>(Gen<x86_64::MovmskpdRegXReg>(suspect))
                             : std::get<0>(Gen<x86_64::MovmskpsRegXReg>(suspect));
   // Load the minuend after the exponent temporaries die, before either FMA.
@@ -17846,21 +17846,28 @@ HeavyOptimizerFrontend::FpRegister HeavyOptimizerFrontend::EmitFpStep(uint8_t rn
   using Cond = x86_64::Assembler::Condition;
   builder_.Gen<CondBranch>(Cond::kNotZero, cold, hot, flags);
 
+  auto active_lanes = [&](MachineReg x) {
+    auto clean = AllocTempSimdReg();
+    // A .2S operand has the same active width as a scalar double.
+    EmitScalarToSimd(clean, FpRegister{x}, !is_scalar || is_double);
+    return clean.machine_reg();
+  };
+
   builder_.StartBasicBlock(hot);
-  subtract_product(result, n, m);
+  if (!is_scalar && !q) {
+    MachineReg a = active_lanes(n);
+    subtract_product(result, a, rn == rm ? a : active_lanes(m));
+  } else {
+    subtract_product(result, n, m);
+  }
   ir->AddEdge(hot, done);
   builder_.Gen<berberis::Branch>(done);
 
   builder_.StartBasicBlock(cold);
-  if (is_scalar) {
-    // The following comparisons are packed. Forwarding may have left
-    // signaling NaNs in the unused lanes of the scalar sources.
-    FpRegister a = AllocTempSimdReg();
-    FpRegister b = AllocTempSimdReg();
-    EmitScalarToSimd(a, FpRegister{n}, is_double);
-    EmitScalarToSimd(b, FpRegister{m}, is_double);
-    n = a.machine_reg();
-    m = b.machine_reg();
+  if (is_scalar || !q) {
+    // The comparisons are packed, even for scalar instructions.
+    n = active_lanes(n);
+    m = rn == rm ? n : active_lanes(m);
   }
   auto clear_if_zero = [&](MachineReg x, MachineReg other) {
     auto z = AllocZeroedSimdReg().machine_reg();
