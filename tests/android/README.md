@@ -716,15 +716,20 @@ the receipts.
 
 The upstream tables stop the program for 13 `jni*` functions of `libnativehelper`,
 the 17 functions of `libwebviewchromium_plat_support` and two of `libbinder_ndk`.
-The Digitalis tables provide them. `mock/extra_forwards.py` adds these 32 to the C9
-JNI group. 31 of them had their expected values in run [52676873004](https://github.com/ModAVD/ModAVDDigitalis/actions/runs/52676873004)
+The Digitalis tables provide them. `mock/extra_forwards.py` tests those 32 functions
+and the WebView library's `JNI_OnLoad` in the C9 JNI group. Of the original 32,
+31 had their expected values in run [52676873004](https://github.com/ModAVD/ModAVDDigitalis/actions/runs/52676873004)
 and are in `checked.txt`. `jniThrowExceptionFmt` was wrong there, and right with the corrected
 product in run [52686698420](https://github.com/ModAVD/ModAVDDigitalis/actions/runs/52686698420). Each case takes the row out
 of the product's own table and gives it a local host function. The signatures come
 from the AOSP headers and must match the platform's description of the ARM64 library.
 
-* The functions with a `JNIEnv` get the host's environment, the others their plain
-  arguments and results. No result is compared where the library returns nothing.
+* The functions with a `JNIEnv` get the host's environment. No result is compared
+  where the library returns nothing.
+* WebView's `JNI_OnLoad` receives the mapped host VM and the original reserved
+  pointer exactly once. The two C9 calls return a JNI version and a negative error.
+  With no mapping, a foreign VM or a missing host function, the trampoline must
+  return `JNI_ERR` without calling the host. The mock does not start a real JVM.
 * The three `Register` functions of the WebView support library: the environment
   comes from the host VM, once for a thread the VM knows and once for one that has to
   be attached and detached. If there is none, the host function must not run.
@@ -743,7 +748,9 @@ from the AOSP headers and must match the platform's description of the ARM64 lib
 Two controls must fail: another thread's `JNIEnv`, and a size with its two values
 swapped. A wrong value of these cases can be listed in `d12-known-wrong.json`.
 
-中文：上游表里直接终止程序、由 Digitalis 表补上的 32 个转发：`libnativehelper` 的 `jni*` 13 个、
+WebView 支持库的 `JNI_OnLoad` 是 C9 额外核对的第 33 个转发。每次只调用一次宿主函数，核对映射后的宿主虚拟机、原样传入的保留参数、返回的版本号和负错误码。没有映射、传入其他虚拟机或找不到宿主入口时，必须返回 `JNI_ERR` 且不调宿主。这里用模拟的虚拟机。
+
+上游表里直接终止程序、由 Digitalis 表补上的 32 个转发包括 `libnativehelper` 的 `jni*` 13 个、
 WebView 支持库 17 个、`libbinder_ndk` 2 个。用例取产品自己表里的那一行，换上本地的宿主函数，并进 C9 的
 JNI 组。31 个在运行 52676873004 和期望一致；`jniThrowExceptionFmt` 那次量到产品错，修好后在运行 52686698420 一致，32 个都已登记为已测。它按库的真实声明用 `va_list` 调，核应用看得见的结果：
 挂着的异常是哪个类、什么文本，返回值是多少。真库用 `vsnprintf`；产品原来自己格式化，不认 `%i`、`%X`、`%f`、精度和
