@@ -146,21 +146,9 @@
     //     case arms (PSRAQ is AVX-512F-VL only); the interpreter picks
     //     them up.
     //
-    // Saturating shifts (SQSHL / UQSHL / SQSHLU), narrow shifts
-    // (SQSHRN / UQSHRN / SQRSHRN / UQRSHRN / SQSHRUN / SQRSHRUN), and
-    // fixed-point conversions (SCVTF / UCVTF / FCVTZS / FCVTZU) accept
-    // B/H/S scalar forms whose esize < 64; the vector path's upper-zero
-    // only covers Vd[127:64], not Vd[esize:63], so it would leak wrong
-    // values into Vd's low half.  Bail to interpreter for those.
-    //
-    // Exception: UQSHL and SQSHLU at scalar D (immh & 0b1000) light up
-    // through the saturating-shift case below — the .D pipeline only
-    // needs PSLLQ / PSRLQ / PCMPEQQ / PCMPGTQ (all SSE4.x), and the
-    // upper-zero step at the store delivers Vd[127:64]=0 just like the
-    // simple-shift family.  SQSHL .D still needs PSRAQ (AVX-512F-VL),
-    // so it stays on the interpreter path for any size.  B/H/S
-    // saturating scalar shifts also still bail — they need explicit
-    // width-truncated stores that the .D path doesn't cover.
+    // Scalar forms narrower than D must clear the rest of Vd, including
+    // bits below bit 64. Saturating narrow shifts use the scalar clamp,
+    // independent of the vector path's host feature requirements.
     if (args.scalar) {
       switch (args.opcode) {
         case Decoder::AdvSimdShiftImmOpcode::kShl:

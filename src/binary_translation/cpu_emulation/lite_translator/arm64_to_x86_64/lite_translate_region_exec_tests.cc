@@ -47058,6 +47058,24 @@ TEST_F(Arm64LiteTranslateRegionTest, ScalarRoundedNarrowQcAtLastCarry) {
   }
 }
 
+TEST_F(Arm64LiteTranslateRegionTest, ScalarRoundedNarrowNegativeTieInPlace) {
+  // SQRSHRUN S1, D1, #32. A negative half rounds to zero exactly; one
+  // below that tie rounds to -1 and must be clamped to the same zero.
+  static const uint32_t code[] = {0x7f208c21};
+  constexpr uint32_t kQc = 1u << 27;
+  for (uint32_t initial : {1u, 1u | kQc}) {
+    for (bool saturates : {false, true}) {
+      state_.cpu.emulated_fpsr = initial;
+      state_.cpu.v[1] = (static_cast<__uint128_t>(UINT64_MAX) << 64) |
+                        (0xffffffff80000000ULL - saturates);
+      ASSERT_TRUE(Run(code, ToGuestAddr(code) + sizeof(code)));
+      EXPECT_EQ(static_cast<uint64_t>(state_.cpu.v[1]), 0u);
+      EXPECT_EQ(static_cast<uint64_t>(state_.cpu.v[1] >> 64), 0u);
+      EXPECT_EQ(state_.cpu.emulated_fpsr, initial | (saturates ? kQc : 0u));
+    }
+  }
+}
+
 TEST_F(Arm64LiteTranslateRegionTest, SqrshrnScalarSDShift32MaxInt64OFSaturatesJit) {
   // INT64_MAX rounded right by 32 is 2^31 before saturation.
   uint64_t in[2] = {uint64_t{0x7FFFFFFFFFFFFFFFULL}, uint64_t{0xDEADBEEFCAFEBABEULL}};
