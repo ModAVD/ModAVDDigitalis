@@ -641,8 +641,8 @@ TEST(NativeCallsGuest, ForkedChildStartsWithoutReservation) {
     std::atomic<uint64_t>* locked = GetExclusiveMonitorEntry(locked_addr);
     REQUIRE(TryLockExclusiveMonitor(locked_addr, locked->load()));
     const auto pid = static_cast<pid_t>(InGot<uint64_t(uint64_t*)>(code)(cells));
+    REQUIRE(cells[1] == 1);
     if (pid == 0) {
-      REQUIRE(cells[1] == 1);
       REQUIRE((*locked & 0xff) == 0);
       _exit(0);
     }
@@ -691,6 +691,8 @@ TEST(NativeCallsGuest, VforkedChildStartsWithoutReservation) {
     static auto* func = InGot<uint32_t(uint64_t*)>(code);
     alignas(16) static uint64_t cell;
     REQUIRE(func(&cell) == 1);
+    // The reservation_version of a new ThreadState, so that only the address can fail it.
+    *GetExclusiveMonitorEntry(ToGuestAddr(&cell)) = 0;
     CPUState& cpu = GetCurrentGuestThread()->state()->cpu;
     cpu.reservation_address = ToGuestAddr(&cell);
     cpu.reservation_value = 0;
