@@ -133,6 +133,15 @@ struct alignas(16) FcvtLaneFactors {
   Lanes lower;     // lower boundary for unsigned results
 };
 
+// Shift off the sign, then map unsigned (0, 2 * min_normal) to
+// signed [INT_MIN + 1, 0x80ffffff). Both signed zeros map to INT_MAX.
+struct alignas(16) FcvtSubnormalTest {
+  FcvtLaneFactors::Lanes bias = FcvtLaneFactors::Splat(0x7fffffff);
+  FcvtLaneFactors::Lanes end = FcvtLaneFactors::Splat(0x80ffffff);
+};
+
+inline constexpr FcvtSubnormalTest kFcvtSubnormalTest{};
+
 inline const FcvtLaneFactors& GetFcvtLaneFactors(unsigned fbits, FcvtRound mode) {
   // Only truncation has scaled forms. Nearest and floor use different
   // lower bounds (-0.5 and 0, both inclusive).

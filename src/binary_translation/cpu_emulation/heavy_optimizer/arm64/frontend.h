@@ -557,7 +557,7 @@ class HeavyOptimizerFrontend {
   [[nodiscard]] FpRegister EmitU64ToFp(Register src, bool is_double);
 
   // FCVT[NPMZ][SU] from an S or D, including the scaled Z forms.
-  void EmitFcvtException(int32_t bit);
+  void EmitFcvtException(Register bits);
   void EmitFcvtInteger(const Decoder::FpIntConvArgs& args,
                        bool is_double,
                        FcvtRound mode,

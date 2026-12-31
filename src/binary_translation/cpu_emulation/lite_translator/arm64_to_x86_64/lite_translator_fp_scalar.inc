@@ -211,6 +211,7 @@
                        bool simd = false,
                        bool pair = false) {
     const auto limits = GetFcvtLimits(is_double, wide, is_unsigned, mode, fbits);
+    const bool cross_half = is_unsigned && wide && is_double && !fbits;
     const unsigned fraction = is_double ? 52 : 23;
     const unsigned bias = is_double ? 1023 : 127;
     const uint64_t max = (wide ? UINT64_MAX : uint64_t{UINT32_MAX}) >> !is_unsigned;
@@ -243,9 +244,21 @@
       else as_.Movss(x, src);
       if (!is_unsigned) as_.Andl(result, int32_t{0x7fffffff});
       as_.Subl(result, first);
-      as_.Cmpl(result, limits.DirectEnd(is_double, is_unsigned && wide) - first);
+      as_.Cmpl(result, limits.DirectEnd(is_double, is_unsigned && wide && !cross_half) - first);
       as_.Jcc(Condition::kAboveEqual, *special);
       as_.Bind(direct);
+      if (cross_half) {
+        // All doubles in [2^63, 2^64) are integral. Subtracting 2^64
+        // is exact there and produces the signed value with the same
+        // bits, even when a stream crosses 2^63 on every conversion.
+        alignas(16) static constexpr uint64_t kBounds[] = {
+            0x43e0000000000000ULL, 0, 0x43f0000000000000ULL, 0};
+        as_.Movq(limit, reinterpret_cast<intptr_t>(kBounds));
+        as_.Movq(factor, {.base = limit, .disp = 0});
+        as_.Cmplesd(factor, x);
+        as_.Pand(factor, {.base = limit, .disp = 16});
+        as_.Subsd(x, factor);
+      }
       if (fbits) {
         load(limit, uint64_t{bias + fbits} << fraction);
         if (is_double) {
@@ -300,7 +313,7 @@
       as_.Bind(normal);
       as_.Cmpq(magnitude, limit);
       as_.Jcc(Condition::kAboveEqual, *invalid);
-      if (is_unsigned && wide) {
+      if (is_unsigned && wide && !cross_half) {
         load(limit, uint64_t{bias + 63 - fbits} << (fraction + 1));
         as_.Cmpq(magnitude, limit);
         as_.Jcc(Condition::kBelow, *direct);
@@ -365,14 +378,10 @@
     as_.Jcc(Condition::kZero, *normal);
     as_.Movdqa(high, x);
     as_.Pslld(high, int8_t{1});
-    as_.Psrld(high, int8_t{1});
-    as_.Pxor(zero, zero);
-    as_.Pcmpeqd(zero, high);
-    as_.Movl(scratch, int32_t{0x00800000});
-    as_.Movd(factor, scratch);
-    as_.Pshufd(factor, factor, int8_t{0});
-    as_.Pcmpgtd(factor, high);
-    as_.Pandn(zero, factor);
+    as_.Movq(scratch, reinterpret_cast<intptr_t>(&kFcvtSubnormalTest));
+    as_.Paddd(high, {.base = scratch, .disp = offsetof(FcvtSubnormalTest, bias)});
+    as_.Movdqa(zero, {.base = scratch, .disp = offsetof(FcvtSubnormalTest, end)});
+    as_.Pcmpgtd(zero, high);
     as_.Movmskps(scratch, zero);
     as_.Addl(scratch, int32_t{127});  // 0..15 nonzero carries into IDC.
     as_.Andl(scratch, int32_t{1 << 7});
