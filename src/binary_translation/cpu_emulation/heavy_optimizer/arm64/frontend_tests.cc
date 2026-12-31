@@ -11336,6 +11336,56 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, ConditionalFpCompareRecordsOnlyExecutedI
   }
 }
 
+TEST_F(Arm64HeavyOptimizerFrontendTest, FpResultAndFullWidthConsumerWithStickyIdc) {
+  constexpr uint32_t kFz = 1u << 24, kDn = 1u << 25, kIdc = 1u << 7;
+  // V2 is both the second operand and the destination. The next MOV
+  // consumes all 128 bits, including the lanes a scalar write must clear.
+  static constexpr struct {
+    uint32_t insn;
+    uint64_t n, m, result;
+    uint32_t control, raised;
+  } cases[] = {
+      {0x5e22fc22, 0x7f8000013fc00000, 0x7f8000013f800000, 0x3f000000, kFz, 0},
+      {0x5e21fc22, 0x7f8000013fc00000, 1, 0xbe800000, kFz, 0},  // FRECPS S2,S1,S1
+      {0x5e22fc22, 0x3f800000, 0xff800055, 0xffc00055, kFz, 1},
+      {0x5e22fc22, 0x3f800000, 0xff800055, 0x7fc00000, kFz | kDn, 1},
+      {0x5e22fc22, 0x7f800000, 1, 0x40000000, kFz, kIdc},
+      {0x5e62fc22, 0xfff0000000000000, 1, 0x4000000000000000, kFz, kIdc},
+      {0x5e62fc22, 0x3ff0000000000000, 0x7ff00000000000ff, 0x7ff80000000000ff, kFz, 1},
+      {0x5e61fc22, 0x3fe0000000000000, 1, 0x3ffc000000000000, kFz, 0},
+      // FCMEQ V2.2S,V1.2S,V2.2S ignores the two upper lanes.
+      {0x0e22e422, 0x3f800000, 0x000000013f800000, UINT64_MAX, kFz, kIdc},
+      {0x0e22e422, 0x3f800000, 0x3f800000, UINT64_MAX, kFz, 0},
+  };
+  for (const auto& c : cases) {
+    static uint32_t code[3];
+    code[0] = 0x4ea41c81;  // MOV V1.16B, V4.16B
+    code[1] = c.insn;
+    code[2] = 0x4ea21c46;  // MOV V6.16B, V2.16B
+    const bool step = (c.insn & 0xfc00) == 0xfc00;
+    for (int tier = 0; tier < (step && !host_platform::kHasFMA ? 1 : 3); ++tier) {
+      for (uint32_t initial : {2u | kIdc, 2u}) {
+        SCOPED_TRACE(::testing::Message() << std::hex << c.insn << " tier=" << tier
+                                          << " initial=" << initial);
+        state_.cpu.flags = CPUState::kFlagZero;
+        state_.cpu.cached_fpcr = c.control;
+        state_.cpu.emulated_fpsr = initial;
+        SetV128(&state_, 4, c.n, 0x7ff0000000000001);
+        SetV128(&state_, 2, c.m, 1);
+        SetV128(&state_, 6, 42, UINT64_MAX);
+        uint32_t fpsr;
+        ASSERT_TRUE(RunFpFlagBlock(&state_, code, tier, &fpsr));
+        for (int reg : {2, 6}) {
+          EXPECT_EQ(VLo64(&state_, reg), c.result);
+          EXPECT_EQ(VUpperHi64(&state_, reg), 0u);
+        }
+        EXPECT_EQ(fpsr, initial | c.raised);
+        EXPECT_EQ(state_.cpu.flags, CPUState::kFlagZero);
+      }
+    }
+  }
+}
+
 // --- FCMP / FCCMP FP16 ---
 TEST_F(Arm64HeavyOptimizerFrontendTest, HalfCompareFlushAndConsumeNzcv) {
   constexpr uint32_t kFz16 = 1u << 19;
