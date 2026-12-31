@@ -22,6 +22,9 @@
 #include <cstdint>
 
 #include "berberis/base/checks.h"
+// region digitalis
+#include "berberis/base/host_signal.h"
+// endregion
 #include "berberis/guest_os_primitives/guest_signal.h"
 #include "berberis/guest_os_primitives/guest_signal_arch.h"
 
@@ -51,23 +54,30 @@ class GuestSignalAction {
   }
 
   // region digitalis
-  // Like Change for a signal whose host action must stay as it is. So only a guest handler can be
-  // set, and who sends the signal has to look for it here. Anything else takes the handler away.
-  bool ChangeGuestOnly(int sig,
-                       const Guest_sigaction* new_sa,
-                       Guest_sigaction* old_sa,
-                       int* error);
+  // Like Change for SIGABRT, which the host also needs for its own abort(). While the guest has a
+  // handler, the host action is handle, and while it ignores the signal, ignore. Both have to
+  // recognize the host's abort() and use GetHostAbortAction for it. For everything else the host
+  // has its own action.
+  bool ChangeAbort(const Guest_sigaction* new_sa,
+                   host_sa_sigaction_t handle,
+                   host_sa_sigaction_t ignore,
+                   Guest_sigaction* old_sa,
+                   int* error);
+
+  // The action that the host had for SIGABRT before ChangeAbort replaced it for the first time.
+  // Needs no lock after that.
+  static const HostStructSigaction& GetHostAbortAction();
 
   // Returns guest action if a handler is registered, nullptr otherwise.
   // Unlike GetClaimedGuestAction(), this does not CHECK-fail for unclaimed signals,
-  // allowing callers to apply the kernel default action instead.
+  // allowing callers to apply the kernel default action instead. For SIGABRT it may be SIG_IGN.
   const Guest_sigaction* TryGetGuestAction() const {
     if (!IsClaimed()) return nullptr;
     return &claimed_guest_sa_;
   }
 
   // Whether the host action is the claimed one. Unlike the rest, this needs no lock of the actions.
-  // Another thread may change the action right after. Not for the signals of ChangeGuestOnly.
+  // Another thread may change the action right after.
   [[nodiscard]] bool IsClaimedUnlocked() const {
     return __atomic_load_n(&host_claimed_, __ATOMIC_ACQUIRE);
   }
@@ -103,6 +113,9 @@ class GuestSignalAction {
   // For IsClaimedUnlocked. A copy of the object reads it plainly, so copy only with the lock of the
   // actions, which all writers hold.
   bool host_claimed_ = false;
+  // The guest has set the action with ChangeAbort, and claimed_guest_sa_ has all of it, whatever
+  // the host has.
+  bool guest_only_ = false;
   // endregion
 };
 
