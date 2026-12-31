@@ -37,6 +37,9 @@
 #include "berberis/guest_os_primitives/guest_thread.h"
 #include "berberis/guest_os_primitives/guest_thread_manager.h"
 // region digitalis
+#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
+#include "berberis/guest_os_primitives/store_to_guest.h"
+#endif
 #include "berberis/kernel_api/open_emulation.h"
 // endregion
 #include "berberis/kernel_api/sys_mman_emulation.h"
@@ -103,7 +106,7 @@ long RunGuestSyscall___NR_rt_sigaction(long sig_num_arg,
   // Like the kernel, copy before and after: a bad pointer is EFAULT, and if it is the one for the
   // old action, the new action stays.
   Guest_sigaction new_action{}, old_action{};
-  if (act != nullptr && !CopyFromUser(&new_action, act, sizeof(new_action))) {
+  if (act != nullptr && !CopyStructFromGuest(&new_action, act)) {
     return -1;
   }
   if (!SetGuestSignalHandler(sig_num,
@@ -113,7 +116,7 @@ long RunGuestSyscall___NR_rt_sigaction(long sig_num_arg,
     errno = error;
     return -1;
   }
-  if (old_act != nullptr && !CopyToUser(old_act, &old_action, sizeof(old_action))) {
+  if (old_act != nullptr && !CopyStructToGuest(old_act, old_action)) {
     return -1;
   }
   return 0;

@@ -30,6 +30,9 @@ void InsertCurrentThread(GuestThread* thread, bool register_dtor);
 // handlers.
 GuestThread* FindCurrentThread();
 
+// The same, but only if that takes no system call, otherwise nullptr.
+GuestThread* GetCachedGuestThread();
+
 // Call before a raw CLONE_VM clone: the child runs on the caller's host TLS, so from then on
 // neither of them may be found by a thread-local. End it if the child is known to be gone.
 void BeginHostTlsSharing();

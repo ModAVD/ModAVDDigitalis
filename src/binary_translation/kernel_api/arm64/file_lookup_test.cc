@@ -26,6 +26,7 @@
 
 #include "berberis/base/config_globals.h"
 #include "berberis/guest_os_primitives/guest_thread.h"
+#include "berberis/guest_os_primitives/guest_thread_manager.h"
 #include "berberis/guest_state/guest_state.h"
 #include "berberis/kernel_api/run_guest_syscall.h"
 #include "berberis/runtime/berberis.h"
@@ -131,6 +132,9 @@ class Arm64FileLookupTest : public ::testing::Test {
 };
 
 TEST_F(Arm64FileLookupTest, GuestBuffersAtPageBoundary) {
+  // As in Arm64BadPointerTest, for the stat buffers.
+  InitBerberis();
+  ASSERT_NE(GetCurrentGuestThread(), nullptr);
   const size_t page = getpagesize();
   void* mapping = mmap(nullptr, page * 2, PROT_READ | PROT_WRITE,
                        MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
@@ -183,6 +187,8 @@ class Arm64BadPointerTest : public ::testing::Test {
     // Some results are stored directly, and HandleHostSignal finds out that the guest cannot have
     // them.
     InitBerberis();
+    // Some calls copy directly only on a thread that is already attached.
+    ASSERT_NE(GetCurrentGuestThread(), nullptr);
     thread_.reset(GuestThread::CreateForTest(&state_));
     ASSERT_NE(thread_.get(), nullptr);
     state_.thread = thread_.get();
@@ -284,6 +290,85 @@ TEST_F(Arm64BadPointerTest, TimerCreate) {
     EXPECT_EQ(Call(kGuestTimerCreate, CLOCK_MONOTONIC, bad, &timer), -EFAULT);
   }
   EXPECT_EQ(Call(kGuestTimerCreate, CLOCK_MONOTONIC, last, end()), -EFAULT);
+}
+
+TEST_F(Arm64BadPointerTest, Sigaction) {
+  constexpr uint64_t kGuestSigaction = 134;
+  // handler, flags, restorer, mask
+  using Action = uint64_t[4];
+  constexpr uint64_t kIgnore = 1;
+  Action saved, now;
+  const Action ignore = {kIgnore, 0, 0, 0};
+  const Action reset = {0, 0, 0, 0};
+  char* const last = end() - sizeof(Action);
+  auto handler = [&]() -> uint64_t {
+    EXPECT_EQ(Call(kGuestSigaction, SIGUSR2, nullptr, &now, 8), 0);
+    return now[0];
+  };
+  ASSERT_EQ(Call(kGuestSigaction, SIGUSR2, &reset, &saved, 8), 0);
+
+  memcpy(last, ignore, sizeof(ignore));
+  ASSERT_EQ(Call(kGuestSigaction, SIGUSR2, last, nullptr, 8), 0);
+  EXPECT_EQ(handler(), kIgnore);
+  memset(last, 0x55, sizeof(Action));
+  ASSERT_EQ(Call(kGuestSigaction, SIGUSR2, &reset, last, 8), 0);
+  EXPECT_EQ(memcmp(last, ignore, sizeof(uint64_t)), 0);
+
+  // Only the handler and the flags can be read: nothing is set.
+  memcpy(end() - 16, ignore, 16);
+  for (char* bad : {end() - 16, last + 1, end(), reinterpret_cast<char*>(1)}) {
+    EXPECT_EQ(Call(kGuestSigaction, SIGUSR2, bad, nullptr, 8), -EFAULT);
+    EXPECT_EQ(handler(), 0u);
+  }
+
+  // The new action stays if the old one cannot be written.
+  for (char* bad : {end() - 16, last + 1, end(), reinterpret_cast<char*>(1)}) {
+    EXPECT_EQ(Call(kGuestSigaction, SIGUSR2, &ignore, bad, 8), -EFAULT);
+    EXPECT_EQ(handler(), kIgnore);
+    EXPECT_EQ(Call(kGuestSigaction, SIGUSR2, &reset, bad, 8), -EFAULT);
+    EXPECT_EQ(handler(), 0u);
+  }
+  EXPECT_EQ(Call(kGuestSigaction, SIGUSR2, &saved, nullptr, 8), 0);
+}
+
+TEST_F(Arm64BadPointerTest, Fstat) {
+  constexpr uint64_t kGuestFstat = 80;
+  const int fd = open("/dev/null", O_RDONLY | O_CLOEXEC);
+  ASSERT_GE(fd, 0);
+  char* const last = end() - sizeof(Guest_stat);
+  ASSERT_EQ(Call(kGuestFstat, fd, last), 0);
+  EXPECT_TRUE(S_ISCHR(reinterpret_cast<Guest_stat*>(last)->st_mode));
+  for (char* bad : {last + 1, end() - 8, end(), reinterpret_cast<char*>(1)}) {
+    EXPECT_EQ(Call(kGuestFstat, fd, bad), -EFAULT);
+  }
+
+  char* const read_only = end() - getpagesize();
+  ASSERT_EQ(mprotect(read_only, getpagesize(), PROT_READ), 0);
+  Guest_stat before;
+  memcpy(&before, last, sizeof(before));
+  EXPECT_EQ(Call(kGuestFstat, fd, last), -EFAULT);
+  EXPECT_EQ(memcmp(last, &before, sizeof(before)), 0);
+  EXPECT_EQ(close(fd), 0);
+}
+
+// The kernel ends the process on a fault if the guest does not leave SIGSEGV or SIGBUS to the
+// translator, so bad pointers must not be accessed directly then. Blocked signals are not covered.
+TEST_F(Arm64BadPointerTest, FaultSignalsNotForTheTranslator) {
+  constexpr uint64_t kGuestFstat = 80;
+  constexpr uint64_t kGuestSigaction = 134;
+  using Action = uint64_t[4];
+  for (int fault_signal : {SIGSEGV, SIGBUS}) {
+    // SIG_DFL and SIG_IGN
+    for (uint64_t handler : {0, 1}) {
+      const Action action = {handler, 0, 0, 0};
+      Action saved;
+      ASSERT_EQ(Call(kGuestSigaction, fault_signal, &action, &saved, 8), 0);
+      EXPECT_EQ(Call(kGuestFstat, STDERR_FILENO, end()), -EFAULT);
+      EXPECT_EQ(Call(kGuestSigaction, SIGUSR2, end(), nullptr, 8), -EFAULT);
+      EXPECT_EQ(Call(kGuestSigaction, SIGUSR2, nullptr, end(), 8), -EFAULT);
+      ASSERT_EQ(Call(kGuestSigaction, fault_signal, &saved, nullptr, 8), 0);
+    }
+  }
 }
 
 // No call here makes a process: the only arguments that can be read have an unknown flag.

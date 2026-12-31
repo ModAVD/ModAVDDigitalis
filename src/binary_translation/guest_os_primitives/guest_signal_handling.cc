@@ -82,7 +82,7 @@ namespace berberis {
 
 // region digitalis
 #if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64) && defined(__x86_64__)
-// See store_to_guest.h. Only the stores to (%rdi) and 8(%rdi) can fault.
+// See store_to_guest.h. Only the accesses to (%rdi) and 8(%rdi) can fault.
 extern "C" __attribute__((__visibility__("hidden"))) const char berberis_StorePairToGuest_second[];
 extern "C" __attribute__((__visibility__("hidden"))) const char berberis_StorePairToGuest_failed[];
 
@@ -117,6 +117,17 @@ berberis_StoreWordToGuest:
    movl $1, %eax
    ret
    .size berberis_StoreWordToGuest, .-berberis_StoreWordToGuest
+
+   .globl berberis_LoadWordFromGuest
+   .hidden berberis_LoadWordFromGuest
+   .type berberis_LoadWordFromGuest, @function
+   .balign 16
+berberis_LoadWordFromGuest:
+   movq (%rdi), %rax
+   movq %rax, (%rsi)
+   movl $1, %eax
+   ret
+   .size berberis_LoadWordFromGuest, .-berberis_LoadWordFromGuest
    .popsection
 )");
 #endif
@@ -255,7 +266,7 @@ void SetHostRegIP(ucontext_t* ucontext, uintptr_t addr) {
 static thread_local int g_handle_host_signal_depth = 0;
 
 #if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64) && defined(__x86_64__)
-// If this is a fault of one of the stores in store_to_guest.h, has that function return false.
+// If this is a fault of one of the accesses in store_to_guest.h, has that function return false.
 bool RecoverStoreToGuest(int sig, const siginfo_t* info, ucontext_t* ucontext) {
   if ((sig != SIGSEGV && sig != SIGBUS) || !SI_FROMKERNEL(info)) {
     return false;
@@ -263,7 +274,8 @@ bool RecoverStoreToGuest(int sig, const siginfo_t* info, ucontext_t* ucontext) {
   const uintptr_t pc = GetHostRegIP(ucontext);
   if (pc != reinterpret_cast<uintptr_t>(&berberis_StorePairToGuest) &&
       pc != reinterpret_cast<uintptr_t>(berberis_StorePairToGuest_second) &&
-      pc != reinterpret_cast<uintptr_t>(&berberis_StoreWordToGuest)) {
+      pc != reinterpret_cast<uintptr_t>(&berberis_StoreWordToGuest) &&
+      pc != reinterpret_cast<uintptr_t>(&berberis_LoadWordFromGuest)) {
     return false;
   }
   SetHostRegIP(ucontext, reinterpret_cast<uintptr_t>(berberis_StorePairToGuest_failed));
@@ -1053,6 +1065,20 @@ bool RaiseAbortInGuest(GuestThread* thread, const siginfo_t& info) {
   }
   thread->EnqueueSignalFromHost(info, nullptr);
   return true;
+}
+#endif
+
+#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64) && defined(__x86_64__)
+bool GuestFaultsAreRecoverable() {
+  // Without it, callers use the kernel. GetCurrentGuestThread could take more system calls than
+  // that.
+  GuestThread* thread = GetCachedGuestThread();
+  if (thread == nullptr) {
+    return false;
+  }
+  const GuestSignalActionsTable* actions = thread->GetSignalActionsTable();
+  return actions != nullptr && actions->at(SIGSEGV - 1).IsClaimedUnlocked() &&
+         actions->at(SIGBUS - 1).IsClaimedUnlocked();
 }
 #endif
 

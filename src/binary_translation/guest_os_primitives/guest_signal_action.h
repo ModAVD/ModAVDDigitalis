@@ -64,6 +64,13 @@ class GuestSignalAction {
     if (!IsClaimed()) return nullptr;
     return &claimed_guest_sa_;
   }
+
+  // Whether the host action is the claimed one. Unlike the rest, this needs no lock of the actions.
+  // Another thread may change the action right after.
+  [[nodiscard]] bool IsClaimedUnlocked() const {
+    return __atomic_load_n(&claimed_guest_sa_.guest_sa_sigaction, __ATOMIC_RELAXED) !=
+           Guest_SIG_DFL;
+  }
   // endregion
 
  private:
