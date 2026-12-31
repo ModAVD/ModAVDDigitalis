@@ -1393,6 +1393,68 @@ void HeavyOptimizerFrontend::EmitFpNZCV(const ScalarCompare& compare) {
                             nzcv);
 }
 
+// DAZ handles the numeric result but cannot record FPSR.IDC. Look at
+// the raw operands only on the FZ path. Keep this separate from the
+// NZCV computation: the compare fuser can move or repeat that code.
+void HeavyOptimizerFrontend::RecordFpInputDenormals(uint8_t rn,
+                                                      uint8_t rm,
+                                                      bool is_double,
+                                                      int lanes) {
+  auto* ir = builder_.ir();
+  auto* check = ir->NewBasicBlock();
+  auto* next = ir->NewBasicBlock();
+  check->MarkAsCold();
+  Register fpcr = std::get<0>(Gen<x86_64::MovlRegOp>(
+      {.base = x86_64::kMachineRegRBP, .disp = offsetof(ThreadState, cpu.cached_fpcr)}));
+  Register flags = std::get<0>(Gen<x86_64::TestlRegImm>(fpcr, 1 << 24));
+  ir->AddEdge(builder_.bb(), check);
+  ir->AddEdge(builder_.bb(), next);
+  builder_.Gen<CondBranch>(x86_64::Assembler::Condition::kNotZero, check, next, flags);
+
+  builder_.StartBasicBlock(check);
+  auto unit = EmitSplat32(is_double ? 0x00100000 : 0x00800000);
+  auto inspect = [&](uint8_t reg) {
+    auto value = lanes == 1 ? GetVRegScalar(reg, is_double)
+                            : GetVRegVector(reg, is_double || lanes == 4);
+    auto mag = value.machine_reg();
+    if (is_double) {
+      GenRaw<x86_64::PsllqXRegImm>(mag, int8_t{1});
+      GenRaw<x86_64::PsrlqXRegImm>(mag, int8_t{1});
+    } else {
+      GenRaw<x86_64::PslldXRegImm>(mag, int8_t{1});
+      GenRaw<x86_64::PsrldXRegImm>(mag, int8_t{1});
+    }
+    auto zero = AllocZeroedSimdReg();
+    GenRaw<x86_64::PcmpeqdXRegXReg>(zero.machine_reg(), mag);
+    if (is_double) {
+      // MOVMSKPD reads the high dword. Exclude zero only if both halves match.
+      auto low = CopySimd(zero).machine_reg();
+      GenRaw<x86_64::PsllqXRegImm>(low, int8_t{32});
+      GenRaw<x86_64::PandXRegXReg>(zero.machine_reg(), low);
+    }
+    auto tiny = CopySimd(unit).machine_reg();
+    GenRaw<x86_64::PcmpgtdXRegXReg>(tiny, mag);
+    GenRaw<x86_64::PandnXRegXReg>(zero.machine_reg(), tiny);
+    return zero.machine_reg();
+  };
+  auto any = inspect(rn);
+  if (rn != rm) GenRaw<x86_64::PorXRegXReg>(any, inspect(rm));
+  Register mask = is_double ? std::get<0>(Gen<x86_64::MovmskpdRegXReg>(any))
+                            : std::get<0>(Gen<x86_64::MovmskpsRegXReg>(any));
+  if (lanes < (is_double ? 2 : 4)) {
+    mask = std::get<0>(GenInPlace<x86_64::AndlRegImm>(mask, (1 << lanes) - 1));
+  }
+  Register carry = std::get<0>(GenInPlace<x86_64::AddlRegImm>(mask, 127));
+  Register idc = std::get<0>(GenInPlace<x86_64::AndlRegImm>(carry, 1 << 7));
+  const x86_64::MemoryOperand fpsr{.base = x86_64::kMachineRegRBP,
+                                  .disp = offsetof(ThreadState, cpu.emulated_fpsr)};
+  Register previous = std::get<0>(Gen<x86_64::MovlRegOp>(fpsr));
+  GenRaw<x86_64::MovlOpReg>(fpsr, std::get<0>(GenInPlace<x86_64::OrlRegReg>(previous, idc)));
+  ir->AddEdge(builder_.bb(), next);
+  builder_.Gen<berberis::Branch>(next);
+  builder_.StartBasicBlock(next);
+}
+
 void HeavyOptimizerFrontend::EmitFpCompare(FpRegister n,
                                            FpRegister m,
                                            bool is_double,
@@ -1957,6 +2019,7 @@ void HeavyOptimizerFrontend::FpCompare(const Decoder::FpCompareArgs& args) {
   }
   const bool is_double = (args.ftype == 0b01);
 
+  RecordFpInputDenormals(args.rn, args.with_zero ? args.rn : args.rm, is_double, 1);
   FpRegister n = GetVRegScalar(args.rn, is_double);
   FpRegister m = args.with_zero ? no_fp_register : GetVRegScalar(args.rm, is_double);
   EmitFpCompare(n, m, is_double, args.signal_nans);
@@ -2000,6 +2063,7 @@ void HeavyOptimizerFrontend::FpConditionalCompare(
 
   auto emit_compare_path = [&]() {
     if (is_half) return EmitHalfCompare(args.rn, args.rm, /*with_zero=*/false, args.signal_nans);
+    RecordFpInputDenormals(args.rn, args.rm, is_double, 1);
     FpRegister xmm_n = GetVRegScalar(args.rn, is_double);
     FpRegister xmm_m = GetVRegScalar(args.rm, is_double);
     EmitFpCompare(xmm_n, xmm_m, is_double, args.signal_nans);
@@ -2026,7 +2090,8 @@ void HeavyOptimizerFrontend::FpConditionalCompare(
 
   builder_.StartBasicBlock(cmp_bb);
   emit_compare_path();
-  ir->AddEdge(cmp_bb, merge_bb);
+  // The input-denormal check can split the comparison path.
+  ir->AddEdge(builder_.bb(), merge_bb);
   builder_.Gen<berberis::Branch>(merge_bb);
 
   builder_.StartBasicBlock(imm_bb);
@@ -8565,10 +8630,10 @@ void HeavyOptimizerFrontend::AdvSimdThreeSameLowering(const Decoder::AdvSimdThre
     const bool is_eq = (args.opcode == Op::kFcmeqV);
     const bool is_ge = (args.opcode == Op::kFcmgeV || args.opcode == Op::kFacgeV);
     const bool is_abs = (args.opcode == Op::kFacgeV || args.opcode == Op::kFacgtV);
-    FpRegister xn = AllocTempSimdReg();
-    FpRegister xm = AllocTempSimdReg();
-    builder_.GenGetSimd<16>(xn.machine_reg(), vn_off);
-    builder_.GenGetSimd<16>(xm.machine_reg(), vm_off);
+    RecordFpInputDenormals(args.rn, args.rm, is_double, is_double || !args.q ? 2 : 4);
+    // Ignore both unused source halves before a packed comparison.
+    FpRegister xn = GetVRegVector(args.rn, args.q);
+    FpRegister xm = GetVRegVector(args.rm, args.q);
     if (is_abs) {
       // Sign-clear mask: 0x7FFFFFFF per dword (FP32) / 0x7FFF..F per qword (FP64),
       // built with the ones>>1 idiom (see FABD). AllocOnesSimdReg is lifetime-safe.
@@ -8584,25 +8649,25 @@ void HeavyOptimizerFrontend::AdvSimdThreeSameLowering(const Decoder::AdvSimdThre
     FpRegister result;
     if (is_eq) {
       if (is_double) {
-        GenRaw<x86_64::CmpeqpdXRegXReg>(xn.machine_reg(), xm.machine_reg());
+        GenRaw<x86_64::CmpeqpdXRegXReg>(xn.machine_reg(), xm.machine_reg())->set_has_side_effects();
       } else {
-        GenRaw<x86_64::CmpeqpsXRegXReg>(xn.machine_reg(), xm.machine_reg());
+        GenRaw<x86_64::CmpeqpsXRegXReg>(xn.machine_reg(), xm.machine_reg())->set_has_side_effects();
       }
       result = xn;
     } else if (is_ge) {
       // (xm <= xn) == (xn >= xm); mask lands in xm.
       if (is_double) {
-        GenRaw<x86_64::CmplepdXRegXReg>(xm.machine_reg(), xn.machine_reg());
+        GenRaw<x86_64::CmplepdXRegXReg>(xm.machine_reg(), xn.machine_reg())->set_has_side_effects();
       } else {
-        GenRaw<x86_64::CmplepsXRegXReg>(xm.machine_reg(), xn.machine_reg());
+        GenRaw<x86_64::CmplepsXRegXReg>(xm.machine_reg(), xn.machine_reg())->set_has_side_effects();
       }
       result = xm;
     } else {  // FCMGT / FACGT
       // (xm < xn) == (xn > xm); mask lands in xm.
       if (is_double) {
-        GenRaw<x86_64::CmpltpdXRegXReg>(xm.machine_reg(), xn.machine_reg());
+        GenRaw<x86_64::CmpltpdXRegXReg>(xm.machine_reg(), xn.machine_reg())->set_has_side_effects();
       } else {
-        GenRaw<x86_64::CmpltpsXRegXReg>(xm.machine_reg(), xn.machine_reg());
+        GenRaw<x86_64::CmpltpsXRegXReg>(xm.machine_reg(), xn.machine_reg())->set_has_side_effects();
       }
       result = xm;
     }
@@ -11532,44 +11597,44 @@ void HeavyOptimizerFrontend::AdvSimdTwoRegMiscLowering(const Decoder::AdvSimdTwo
         UndefinedReturningVoid();
         return;
       }
-      FpRegister xn = AllocTempSimdReg();
+      RecordFpInputDenormals(args.rn, args.rn, is_double, is_double || !args.q ? 2 : 4);
+      FpRegister xn = GetVRegVector(args.rn, args.q);
       FpRegister xz = AllocZeroedSimdReg();
-      builder_.GenGetSimd<16>(xn.machine_reg(), vn_off);
       using Op = Decoder::AdvSimdTwoRegMiscOpcode;
       FpRegister res = xn;
       switch (args.opcode) {
         case Op::kFcmeqZero:
           if (is_double)
-            GenRaw<x86_64::CmpeqpdXRegXReg>(xn.machine_reg(), xz.machine_reg());
+            GenRaw<x86_64::CmpeqpdXRegXReg>(xn.machine_reg(), xz.machine_reg())->set_has_side_effects();
           else
-            GenRaw<x86_64::CmpeqpsXRegXReg>(xn.machine_reg(), xz.machine_reg());
+            GenRaw<x86_64::CmpeqpsXRegXReg>(xn.machine_reg(), xz.machine_reg())->set_has_side_effects();
           break;
         case Op::kFcmltZero:
           if (is_double)
-            GenRaw<x86_64::CmpltpdXRegXReg>(xn.machine_reg(), xz.machine_reg());
+            GenRaw<x86_64::CmpltpdXRegXReg>(xn.machine_reg(), xz.machine_reg())->set_has_side_effects();
           else
-            GenRaw<x86_64::CmpltpsXRegXReg>(xn.machine_reg(), xz.machine_reg());
+            GenRaw<x86_64::CmpltpsXRegXReg>(xn.machine_reg(), xz.machine_reg())->set_has_side_effects();
           break;
         case Op::kFcmleZero:
           if (is_double)
-            GenRaw<x86_64::CmplepdXRegXReg>(xn.machine_reg(), xz.machine_reg());
+            GenRaw<x86_64::CmplepdXRegXReg>(xn.machine_reg(), xz.machine_reg())->set_has_side_effects();
           else
-            GenRaw<x86_64::CmplepsXRegXReg>(xn.machine_reg(), xz.machine_reg());
+            GenRaw<x86_64::CmplepsXRegXReg>(xn.machine_reg(), xz.machine_reg())->set_has_side_effects();
           break;
         case Op::kFcmgtZero:
           // Vn > 0 <=> 0 < Vn; mask lands in xz.
           if (is_double)
-            GenRaw<x86_64::CmpltpdXRegXReg>(xz.machine_reg(), xn.machine_reg());
+            GenRaw<x86_64::CmpltpdXRegXReg>(xz.machine_reg(), xn.machine_reg())->set_has_side_effects();
           else
-            GenRaw<x86_64::CmpltpsXRegXReg>(xz.machine_reg(), xn.machine_reg());
+            GenRaw<x86_64::CmpltpsXRegXReg>(xz.machine_reg(), xn.machine_reg())->set_has_side_effects();
           res = xz;
           break;
         case Op::kFcmgeZero:
           // Vn >= 0 <=> 0 <= Vn; mask lands in xz.
           if (is_double)
-            GenRaw<x86_64::CmplepdXRegXReg>(xz.machine_reg(), xn.machine_reg());
+            GenRaw<x86_64::CmplepdXRegXReg>(xz.machine_reg(), xn.machine_reg())->set_has_side_effects();
           else
-            GenRaw<x86_64::CmplepsXRegXReg>(xz.machine_reg(), xn.machine_reg());
+            GenRaw<x86_64::CmplepsXRegXReg>(xz.machine_reg(), xn.machine_reg())->set_has_side_effects();
           res = xz;
           break;
         default:

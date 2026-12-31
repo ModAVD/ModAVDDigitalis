@@ -1306,6 +1306,7 @@ class HeavyOptimizerFrontend {
   Register EmitFpHostCompare(const ScalarCompare& compare, bool swap);
   // Computes the NZCV of `compare` and stores it to cpu.flags, without branches.
   void EmitFpNZCV(const ScalarCompare& compare);
+  void RecordFpInputDenormals(uint8_t rn, uint8_t rm, bool is_double, int lanes);
   void EmitFpCompare(FpRegister n, FpRegister m, bool is_double, bool signal_nans);
   // Lets B.cond, CSEL and FCSEL compare FP operands themselves, and leaves the
   // NZCV store to the places that read cpu.flags (defined in the .cc).

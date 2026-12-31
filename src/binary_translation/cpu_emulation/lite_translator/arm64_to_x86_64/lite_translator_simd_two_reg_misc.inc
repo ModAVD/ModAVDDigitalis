@@ -498,7 +498,10 @@
         SimdRegister xn = AllocTempSimdReg();
         SimdRegister xz = AllocTempSimdReg();
         if (!success()) { return; }
-        as_.Movdqu(xn, {.base = Assembler::rbp, .disp = vn_off});
+        if (args.q) LoadVReg(xn, args.rn);
+        else as_.Movq(xn, {.base = Assembler::rbp, .disp = vn_off});
+        RecordFpInputDenormals(xn, xn, is_double, is_double || !args.q ? 2 : 4);
+        if (!success()) return;
         as_.Pxor(xz, xz);
         using Op = Decoder::AdvSimdTwoRegMiscOpcode;
         switch (args.opcode) {
