@@ -183,10 +183,12 @@ class ScopedSegvHandler {
     action.sa_sigaction = SegvHandler;
     action.sa_flags = SA_SIGINFO;
     sigemptyset(&action.sa_mask);
-    EXPECT_EQ(sigaction(SIGSEGV, &action, &old_action_), 0);
+    installed_ = sigaction(SIGSEGV, &action, &old_action_) == 0;
   }
   ~ScopedSegvHandler() {
-    sigaction(SIGSEGV, &old_action_, nullptr);
+    if (installed_) {
+      sigaction(SIGSEGV, &old_action_, nullptr);
+    }
     g_recovery_map = nullptr;
     g_page = nullptr;
     g_entry = nullptr;
@@ -194,8 +196,11 @@ class ScopedSegvHandler {
   ScopedSegvHandler(const ScopedSegvHandler&) = delete;
   ScopedSegvHandler& operator=(const ScopedSegvHandler&) = delete;
 
+  bool installed() const { return installed_; }
+
  private:
   struct sigaction old_action_ = {};
+  bool installed_ = false;
 };
 
 // Starts all functions at the same time and waits for them.
@@ -324,6 +329,7 @@ TEST(Arm64ExclusiveMonitor, FaultReleasesTheLock) {
   std::atomic<uint64_t>* entry = GetExclusiveMonitorEntry(ToGuestAddr(cell));
   ASSERT_EQ(entry, GetExclusiveMonitorEntry(ToGuestAddr(other_cell)));
   ScopedSegvHandler segv_handler(cell, entry);
+  ASSERT_TRUE(segv_handler.installed());
 
   for (Tier tier : kTiers) {
     for (int prot : {PROT_READ, PROT_NONE}) {

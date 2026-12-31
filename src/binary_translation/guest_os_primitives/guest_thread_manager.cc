@@ -142,6 +142,10 @@ void BeforeHostFork() {
   HostSigset mask, old_mask{};
   HostSigfillset(&mask);
   RTSigprocmaskSyscallOrDie(SIG_BLOCK, &mask, &old_mask);
+  // For the guest this is a syscall, whose ERET clears the monitor of the parent, too.
+  if (GuestThread* thread = FindCurrentThread()) {
+    ClearExclusiveReservation(*thread->state());
+  }
   LockGuestRuntimeForFork(g_fork_files);
   g_fork_mask = old_mask;
 }
