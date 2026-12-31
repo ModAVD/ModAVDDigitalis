@@ -129,6 +129,9 @@ GuestThread* GuestThread::CreateClone(const GuestThread* parent, bool share_sign
   MprotectOrDie(top_guard_addr, kPageSize, PROT_NONE);
 
   SetCPUState(*thread->state(), GetCPUState(*parent->state()));
+  // region digitalis
+  ClearExclusiveReservation(*thread->state());
+  // endregion
   SetTlsAddr(*thread->state(), GetTlsAddr(*parent->state()));
 
   if (share_signal_actions) {

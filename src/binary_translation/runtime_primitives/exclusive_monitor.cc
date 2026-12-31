@@ -16,8 +16,6 @@
 
 #include "berberis/runtime_primitives/exclusive_monitor.h"
 
-#include <sys/mman.h>
-
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -39,16 +37,8 @@ std::atomic<int32_t> g_table{0};
 int32_t MapTable() {
   void* table = MmapImplOrDie({.size = kTableSize, .berberis_flags = kMmapBerberis32Bit});
   const auto addr = reinterpret_cast<uintptr_t>(table);
-  CHECK_LE(addr + kTableSize, static_cast<uintptr_t>(std::numeric_limits<int32_t>::max()));
-#if defined(__linux__)
-#if !defined(MADV_WIPEONFORK)
-#define MADV_WIPEONFORK 18
-#endif
-  // Another thread may hold a lock at the time of a fork. In the child nobody would unlock it, and
-  // all store-exclusives to the addresses of that entry would fail. Unlike pthread_atfork this also
-  // covers a raw clone, and leaves alone a child that shares the memory. Linux has it since 4.14.
-  madvise(table, kTableSize, MADV_WIPEONFORK);
-#endif
+  // The last byte.
+  CHECK_LE(addr + kTableSize - 1, static_cast<uintptr_t>(std::numeric_limits<int32_t>::max()));
   int32_t current = 0;
   if (!g_table.compare_exchange_strong(current, static_cast<int32_t>(addr))) {
     MunmapOrDie(table, kTableSize);
@@ -62,6 +52,19 @@ int32_t MapTable() {
 int32_t GetExclusiveMonitorTable() {
   const int32_t table = g_table.load(std::memory_order_acquire);
   return table != 0 ? table : MapTable();
+}
+
+void UnlockExclusiveMonitorAfterFork() {
+  const int32_t table = g_table.load(std::memory_order_relaxed);
+  if (table == 0) return;
+  auto* entries = reinterpret_cast<std::atomic<uint64_t>*>(static_cast<uintptr_t>(table));
+  for (size_t i = 0; i < kExclusiveMonitorEntries; i++) {
+    const uint64_t entry = entries[i].load(std::memory_order_relaxed);
+    // Its owner may have written already, so this is the next version.
+    if ((entry & 0xff) != 0) {
+      entries[i].store(entry + kExclusiveMonitorUnlock, std::memory_order_relaxed);
+    }
+  }
 }
 
 }  // namespace berberis

@@ -163,6 +163,14 @@ void SetCPUState(ThreadState& state, const CPUState& cpu) {
   state.cpu = cpu;
 }
 
+// region digitalis
+void ClearExclusiveReservation([[maybe_unused]] ThreadState& state) {
+#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
+  state.cpu.reservation_address = 0;
+#endif
+}
+// endregion
+
 void SetInsnAddr(CPUState& cpu, GuestAddr addr) {
   cpu.insn_addr = addr;
 }

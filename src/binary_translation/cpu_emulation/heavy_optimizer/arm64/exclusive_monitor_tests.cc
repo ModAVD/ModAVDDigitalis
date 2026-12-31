@@ -6,9 +6,7 @@
 
 #include <signal.h>
 #include <sys/mman.h>
-#include <sys/wait.h>
 #include <ucontext.h>
-#include <unistd.h>
 
 #include <atomic>
 #include <cstddef>
@@ -176,6 +174,30 @@ void SegvHandler(int, siginfo_t*, void* raw_context) {
   signal(SIGSEGV, SIG_DFL);
 }
 
+class ScopedSegvHandler {
+ public:
+  ScopedSegvHandler(void* page, std::atomic<uint64_t>* entry) {
+    g_page = page;
+    g_entry = entry;
+    struct sigaction action = {};
+    action.sa_sigaction = SegvHandler;
+    action.sa_flags = SA_SIGINFO;
+    sigemptyset(&action.sa_mask);
+    EXPECT_EQ(sigaction(SIGSEGV, &action, &old_action_), 0);
+  }
+  ~ScopedSegvHandler() {
+    sigaction(SIGSEGV, &old_action_, nullptr);
+    g_recovery_map = nullptr;
+    g_page = nullptr;
+    g_entry = nullptr;
+  }
+  ScopedSegvHandler(const ScopedSegvHandler&) = delete;
+  ScopedSegvHandler& operator=(const ScopedSegvHandler&) = delete;
+
+ private:
+  struct sigaction old_action_ = {};
+};
+
 // Starts all functions at the same time and waits for them.
 void RunThreads(const std::vector<std::function<void()>>& functions) {
   std::atomic<size_t> ready{0};
@@ -299,15 +321,9 @@ TEST(Arm64ExclusiveMonitor, FaultReleasesTheLock) {
   ScopedMmap map(kSharedEntryDistance + kPageSize);
   auto* cell = static_cast<uint64_t*>(map.data());
   auto* other_cell = cell + kSharedEntryDistance / sizeof(uint64_t);
-  g_page = cell;
-  g_entry = GetExclusiveMonitorEntry(ToGuestAddr(cell));
-  ASSERT_EQ(g_entry, GetExclusiveMonitorEntry(ToGuestAddr(other_cell)));
-
-  struct sigaction sa = {}, old_sa = {};
-  sa.sa_sigaction = SegvHandler;
-  sa.sa_flags = SA_SIGINFO;
-  sigemptyset(&sa.sa_mask);
-  ASSERT_EQ(sigaction(SIGSEGV, &sa, &old_sa), 0);
+  std::atomic<uint64_t>* entry = GetExclusiveMonitorEntry(ToGuestAddr(cell));
+  ASSERT_EQ(entry, GetExclusiveMonitorEntry(ToGuestAddr(other_cell)));
+  ScopedSegvHandler segv_handler(cell, entry);
 
   for (Tier tier : kTiers) {
     for (int prot : {PROT_READ, PROT_NONE}) {
@@ -320,7 +336,7 @@ TEST(Arm64ExclusiveMonitor, FaultReleasesTheLock) {
         ThreadState state{};
         state.cpu.x[1] = ToGuestAddr(cell);
         load.Run(&state);
-        const uint64_t version = g_entry->load();
+        const uint64_t version = entry->load();
         ASSERT_EQ(version & 0xff, 0u);
 
         ASSERT_EQ(mprotect(cell, kPageSize, prot), 0);
@@ -335,7 +351,7 @@ TEST(Arm64ExclusiveMonitor, FaultReleasesTheLock) {
           g_recovery_map = nullptr;
           ASSERT_EQ(mprotect(cell, kPageSize, PROT_READ | PROT_WRITE), 0);
           EXPECT_EQ(state.cpu.insn_addr, store.pc());
-          EXPECT_EQ(g_entry->load(), version);
+          EXPECT_EQ(entry->load(), version);
           EXPECT_EQ(cell[0], kA0);
           // The guest returns from its signal handler to the same instruction.
           store.Run(&state);
@@ -355,25 +371,22 @@ TEST(Arm64ExclusiveMonitor, FaultReleasesTheLock) {
       }
     }
   }
-  sigaction(SIGSEGV, &old_sa, nullptr);
-  g_page = nullptr;
 }
 
-// Another thread may hold a lock during a fork. Nobody would unlock it in the child.
-TEST(Arm64ExclusiveMonitor, ForkedChildStartsUnlocked) {
-  static uint64_t cell;
-  std::atomic<uint64_t>* entry = GetExclusiveMonitorEntry(ToGuestAddr(&cell));
-  ASSERT_TRUE(TryLockExclusiveMonitor(ToGuestAddr(&cell), entry->load()));
-  const pid_t pid = fork();
-  if (pid == 0) {
-    _exit(entry->load() & 0xff);
-  }
-  UnlockExclusiveMonitor(ToGuestAddr(&cell));
-  ASSERT_GT(pid, 0);
-  int status;
-  ASSERT_EQ(waitpid(pid, &status, 0), pid);
-  EXPECT_TRUE(WIFEXITED(status));
-  EXPECT_EQ(WEXITSTATUS(status), 0);
+// Another thread may have had a lock when the child was forked. With a real fork():
+// NativeCallsGuest.ForkedChildStartsWithoutReservation.
+TEST(Arm64ExclusiveMonitor, UnlockAfterFork) {
+  alignas(16) static uint64_t cells[4];
+  const GuestAddr addr = ToGuestAddr(&cells[0]);
+  std::atomic<uint64_t>* entry = GetExclusiveMonitorEntry(addr);
+  std::atomic<uint64_t>* other_entry = GetExclusiveMonitorEntry(ToGuestAddr(&cells[2]));
+  ASSERT_NE(entry, other_entry);
+  const uint64_t version = entry->load();
+  const uint64_t other_version = other_entry->load();
+  ASSERT_TRUE(TryLockExclusiveMonitor(addr, version));
+  UnlockExclusiveMonitorAfterFork();
+  EXPECT_EQ(entry->load(), version + kExclusiveMonitorNextVersion);
+  EXPECT_EQ(other_entry->load(), other_version);
 }
 
 // The free list of lock objects in Unity's il2cpp: a list without a counter against ABA. It relies

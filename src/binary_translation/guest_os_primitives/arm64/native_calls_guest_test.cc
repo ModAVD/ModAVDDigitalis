@@ -57,6 +57,7 @@
 #include "berberis/guest_state/guest_state.h"
 #include "berberis/runtime/berberis.h"
 #include "berberis/runtime_library/runtime_library.h"
+#include "berberis/runtime_primitives/exclusive_monitor.h"
 
 #include "guest_thread_manager_impl.h"
 #include "guest_thread_map.h"
@@ -598,6 +599,61 @@ TEST(NativeCallsGuest, FirstCallInChildForkedByGuest) {
   });
 }
 
+// What DoThunk___clone_for_fork in the libc proxy does.
+uint64_t ForkForGuest(uint64_t) {
+  GuestThread* thread = GetCurrentGuestThread();
+  const pid_t pid = fork();
+  if (pid == 0) {
+    ResetCurrentGuestThreadAfterFork(thread);
+  }
+  return pid;
+}
+
+// On a real CPU, fork() is a syscall and so clears the exclusive monitor.
+TEST(NativeCallsGuest, ForkedChildStartsWithoutReservation) {
+  EXPECT_SUCCESS([] {
+    InitBerberis();
+    SetTimeout();
+    alignas(8) static uint32_t code[] = {
+        0xa9be7bfd,  // stp x29, x30, [sp, #-32]!
+        0xf9000bf3,  // str x19, [sp, #16]
+        0x910003fd,  // mov x29, sp
+        0xaa0003f3,  // mov x19, x0
+        0xc85ffe6a,  // ldaxr x10, [x19]
+        0x580000e9,  // ldr x9, &code[12]
+        0xd63f0120,  // blr x9
+        0xc80afe7f,  // stlxr w10, xzr, [x19]
+        0xb9000a6a,  // str w10, [x19, #8]
+        0xf9400bf3,  // ldr x19, [sp, #16]
+        0xa8c27bfd,  // ldp x29, x30, [sp], #32
+        0xd65f03c0,  // ret
+        0,           // ForkForGuest
+        0,
+    };
+    WrapHostFunction(ForkForGuest, "ForkForGuest");
+    const uint64_t fork_addr = ToGuestAddr(ForkForGuest);
+    memcpy(&code[12], &fork_addr, sizeof(fork_addr));
+    SetExecutable(code);
+
+    alignas(16) static uint64_t cells[4];
+    // As if another thread was just in a store-exclusive.
+    const GuestAddr locked_addr = ToGuestAddr(&cells[2]);
+    std::atomic<uint64_t>* locked = GetExclusiveMonitorEntry(locked_addr);
+    REQUIRE(TryLockExclusiveMonitor(locked_addr, locked->load()));
+    const auto pid = static_cast<pid_t>(InGot<uint64_t(uint64_t*)>(code)(cells));
+    if (pid == 0) {
+      REQUIRE(cells[1] == 1);
+      REQUIRE((*locked & 0xff) == 0);
+      _exit(0);
+    }
+    REQUIRE(pid > 0);
+    REQUIRE((*locked & 0xff) != 0);
+    UnlockExclusiveMonitor(locked_addr);
+    REQUIRE(Reap(pid));
+    _exit(0);
+  });
+}
+
 // Some shared memory calls keep the parent waiting: it must not lose its guest state.
 TEST(NativeCallsGuest, CallInVforkedChild) {
   EXPECT_SUCCESS([] {
@@ -618,6 +674,35 @@ TEST(NativeCallsGuest, CallInVforkedChild) {
       REQUIRE(result == 7);
       REQUIRE(add(5, 6) == 11);
     }
+    _exit(0);
+  });
+}
+
+// The child gets a copy of the parent's CPUState, which is only a part of the reservation.
+TEST(NativeCallsGuest, VforkedChildStartsWithoutReservation) {
+  EXPECT_SUCCESS([] {
+    InitBerberis();
+    alignas(8) static const uint32_t code[] = {
+        0xc801fc1f,  // stlxr w1, xzr, [x0]
+        0x2a0103e0,  // mov w0, w1
+        0xd65f03c0,  // ret
+    };
+    SetExecutable(code);
+    static auto* func = InGot<uint32_t(uint64_t*)>(code);
+    alignas(16) static uint64_t cell;
+    REQUIRE(func(&cell) == 1);
+    CPUState& cpu = GetCurrentGuestThread()->state()->cpu;
+    cpu.reservation_address = ToGuestAddr(&cell);
+    cpu.reservation_value = 0;
+    static volatile uint32_t result;
+    const pid_t pid = vfork();
+    if (pid == 0) {
+      result = func(&cell);
+      _exit(0);
+    }
+    REQUIRE(pid > 0);
+    REQUIRE(Reap(pid));
+    REQUIRE(result == 1);
     _exit(0);
   });
 }
@@ -693,27 +778,44 @@ TEST(NativeCallsGuest, WhileSignalsArrive) {
   });
 }
 
-// The return from a signal handler is an ERET, which clears the exclusive monitor.
+// A signal handler starts and returns by an ERET, which clears the exclusive monitor.
 TEST(NativeCallsGuest, SignalHandlerClearsExclusiveMonitor) {
   EXPECT_SUCCESS([] {
     InitBerberis();
-    alignas(8) static uint32_t handler[] = {
-        0x58000089,  // ldr x9, &handler[4]
-        0x5280002a,  // mov w10, #1
-        0xb900012a,  // str w10, [x9]
-        0xd65f03c0,  // ret
-        0,           // &handled
-        0,
-    };
+    static uint64_t cell;
     static std::atomic<uint32_t> handled;
-    const GuestAddr handled_addr = ToGuestAddr(&handled);
-    memcpy(&handler[4], &handled_addr, sizeof(handled_addr));
-    SetExecutable(handler);
-    Guest_sigaction action{}, old_action{};
-    action.guest_sa_sigaction = ToGuestAddr(handler);
-    action.sa_flags = SA_SIGINFO;
-    int error = 0;
-    REQUIRE(SetGuestSignalHandler(SIGUSR1, &action, &old_action, &error));
+    // The second one tries to use the reservation of the interrupted code.
+    alignas(8) static uint32_t handlers[2][10] = {
+        {
+            0x580000c9,  // ldr x9, &handler[6]
+            0x580000ea,  // ldr x10, &handler[8]
+            0x5280002b,  // mov w11, #1
+            0x1100056b,  // add w11, w11, #1
+            0xb900012b,  // str w11, [x9]
+            0xd65f03c0,  // ret
+            0,           // &handled
+            0,
+            0,  // &cell
+            0,
+        },
+        {
+            0x580000c9,  // ldr x9, &handler[6]
+            0x580000ea,  // ldr x10, &handler[8]
+            0xc80bfd5f,  // stlxr w11, xzr, [x10]
+            0x1100056b,  // add w11, w11, #1
+            0xb900012b,  // str w11, [x9]
+            0xd65f03c0,  // ret
+            0,           // &handled
+            0,
+            0,  // &cell
+            0,
+        },
+    };
+    const GuestAddr addrs[] = {ToGuestAddr(&handled), ToGuestAddr(&cell)};
+    for (auto& handler : handlers) {
+      memcpy(&handler[6], addrs, sizeof(addrs));
+      SetExecutable(handler);
+    }
     SetTimeout();
 
     // Waits for the handler between a load-exclusive and its store-exclusive.
@@ -730,22 +832,29 @@ TEST(NativeCallsGuest, SignalHandlerClearsExclusiveMonitor) {
     SetExecutable(code);
     auto* func =
         InGot<uint32_t(uint64_t*, std::atomic<uint32_t>*, std::atomic<uint32_t>*)>(code);
-    static uint64_t cell;
     static std::atomic<uint32_t> has_loaded;
     handled = 1;
     REQUIRE(func(&cell, &has_loaded, &handled) == 0);
 
-    for (int i = 0; i < 100; i++) {
-      handled = 0;
-      has_loaded = 0;
-      const pid_t tid = syscall(SYS_gettid);
-      std::thread sender([tid] {
-        while (!has_loaded) {
-        }
-        syscall(SYS_tgkill, getpid(), tid, SIGUSR1);
-      });
-      REQUIRE(func(&cell, &has_loaded, &handled) == 1);
-      sender.join();
+    for (const auto& handler : handlers) {
+      Guest_sigaction action{}, old_action{};
+      action.guest_sa_sigaction = ToGuestAddr(handler);
+      action.sa_flags = SA_SIGINFO;
+      int error = 0;
+      REQUIRE(SetGuestSignalHandler(SIGUSR1, &action, &old_action, &error));
+      for (int i = 0; i < 100; i++) {
+        handled = 0;
+        has_loaded = 0;
+        const pid_t tid = syscall(SYS_gettid);
+        std::thread sender([tid] {
+          while (!has_loaded) {
+          }
+          syscall(SYS_tgkill, getpid(), tid, SIGUSR1);
+        });
+        REQUIRE(func(&cell, &has_loaded, &handled) == 1);
+        REQUIRE(handled == 2);
+        sender.join();
+      }
     }
     _exit(0);
   });

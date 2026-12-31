@@ -43,7 +43,9 @@ namespace berberis {
 // Nobody else takes part: not the other atomics (LSE), plain stores, host code or the kernel. If
 // one of them writes between a load-exclusive and its store-exclusive, that fails because the value
 // differs, and as it is a CMPXCHG, it does not overwrite such a write either. But it does not
-// notice if they have changed the value and changed it back.
+// notice if they have changed the value and changed it back. The same goes for a store-exclusive
+// through another mapping of the same page, or in another process that shares the page: it uses
+// another entry, or the table of that process.
 //
 // Translated code does the same inline, see LoadStoreExclusive in the translators. No guest code,
 // signal handlers included, runs between locking and unlocking. If the write faults, the recovery
@@ -86,6 +88,10 @@ inline void UnlockExclusiveMonitor(GuestAddr addr) {
   entry->store(entry->load(std::memory_order_relaxed) + kExclusiveMonitorUnlock,
                std::memory_order_release);
 }
+
+// For the child of a fork that has its own copy of the memory, before it runs guest code. Another
+// thread of the parent may have had a lock, and in the child nobody else would unlock it.
+void UnlockExclusiveMonitorAfterFork();
 
 }  // namespace berberis
 
