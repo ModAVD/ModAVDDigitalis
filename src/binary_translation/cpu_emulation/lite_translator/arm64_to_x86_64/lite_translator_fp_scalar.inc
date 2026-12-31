@@ -373,19 +373,12 @@
     // DAZ cannot set IDC. Detect 0 < |x| < min_normal from the original
     // bits and clear those lanes before comparing against the lower bound.
     auto* normal = as_.MakeLabel();
-    as_.Movl(scratch, {.base = as_.rbp, .disp = offsetof(ThreadState, cpu.cached_fpcr)});
-    as_.Testl(scratch, int32_t{1 << 24});
+    as_.Testb({.base = as_.rbp, .disp = offsetof(ThreadState, cpu.cached_fpcr) + 3}, int8_t{1});
     as_.Jcc(Condition::kZero, *normal);
     as_.Movdqa(high, x);
-    as_.Pslld(high, int8_t{1});
-    as_.Movq(scratch, reinterpret_cast<intptr_t>(&kFcvtSubnormalTest));
-    as_.Paddd(high, {.base = scratch, .disp = offsetof(FcvtSubnormalTest, bias)});
-    as_.Movdqa(zero, {.base = scratch, .disp = offsetof(FcvtSubnormalTest, end)});
-    as_.Pcmpgtd(zero, high);
+    FpSubnormalMask(high, zero, scratch, false);
     as_.Movmskps(scratch, zero);
-    as_.Addl(scratch, int32_t{127});  // 0..15 nonzero carries into IDC.
-    as_.Andl(scratch, int32_t{1 << 7});
-    as_.Orl({.base = as_.rbp, .disp = offsetof(ThreadState, cpu.emulated_fpsr)}, scratch);
+    RecordFpDenormalMask(scratch);
     as_.Pandn(zero, x);
     as_.Movdqa(x, zero);
     as_.Bind(normal);

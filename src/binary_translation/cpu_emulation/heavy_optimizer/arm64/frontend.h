@@ -557,7 +557,6 @@ class HeavyOptimizerFrontend {
   [[nodiscard]] FpRegister EmitU64ToFp(Register src, bool is_double);
 
   // FCVT[NPMZ][SU] from an S or D, including the scaled Z forms.
-  void EmitFcvtException(Register bits);
   void EmitFcvtInteger(const Decoder::FpIntConvArgs& args,
                        bool is_double,
                        FcvtRound mode,
@@ -1292,6 +1291,11 @@ class HeavyOptimizerFrontend {
   Register EmitFpHostCompare(const ScalarCompare& compare, bool swap);
   // Computes the NZCV of `compare` and stores it to cpu.flags, without branches.
   void EmitFpNZCV(const ScalarCompare& compare);
+  [[nodiscard]] Register TestFpcr(int32_t bits);
+  void SkipIfIdcSet(MachineBasicBlock* done);
+  [[nodiscard]] MachineReg FpSubnormalMask(FpRegister input, bool is_double);
+  void RecordFpDenormalMask(MachineReg mask, bool is_double, int lanes);
+  void AccumulateFpExceptions(Register bits);
   void RecordFpInputDenormals(uint8_t rn, uint8_t rm, bool is_double, int lanes);
   void EmitFpCompare(FpRegister n, FpRegister m, bool is_double, bool signal_nans);
   // Lets B.cond, CSEL and FCSEL compare FP operands themselves, and leaves the

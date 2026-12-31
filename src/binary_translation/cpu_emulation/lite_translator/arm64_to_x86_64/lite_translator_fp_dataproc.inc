@@ -866,56 +866,81 @@
     else load(m, m_off);
   }
 
-  // DAZ flushes the inputs but leaves no IDC in MXCSR. In the FZ
-  // path, test 0 < |x| < min_normal on the original bits, using only
-  // the active lanes. The same operand twice only needs one test.
+  // Classify each lane without floating-point operations. The input
+  // register is scratch. Only the signs of the resulting mask are used
+  // for doubles, so the SSE2 path can compare the high dword separately.
+  void FpSubnormalMask(SimdRegister x, SimdRegister mask, Register tmp, bool is_double) {
+    if (is_double && !host_platform::kHasSSE4_2) {
+      SimdRegister test = AllocTempSimdReg();
+      if (!success()) return;
+      as_.Psllq(x, int8_t{1});
+      as_.Psrlq(x, int8_t{1});
+      as_.Pxor(mask, mask);
+      as_.Pcmpeqd(mask, x);
+      as_.Movdqa(test, mask);
+      as_.Psllq(test, int8_t{32});
+      as_.Pand(mask, test);
+      as_.Movl(tmp, int32_t{0x00100000});
+      as_.Movd(test, tmp);
+      as_.Pshufd(test, test, int8_t{0});
+      as_.Pcmpgtd(test, x);
+      as_.Pandn(mask, test);
+      return;
+    }
+    as_.Movq(tmp, reinterpret_cast<intptr_t>(&kFpSubnormalTest));
+    if (is_double) {
+      as_.Psllq(x, int8_t{1});
+      as_.Paddq(x, {.base = tmp, .disp = offsetof(FpSubnormalTest, bias64)});
+      as_.Movdqa(mask, {.base = tmp, .disp = offsetof(FpSubnormalTest, end64)});
+      as_.Pcmpgtq(mask, x);
+    } else {
+      as_.Pslld(x, int8_t{1});
+      as_.Paddd(x, {.base = tmp, .disp = offsetof(FpSubnormalTest, bias)});
+      as_.Movdqa(mask, {.base = tmp, .disp = offsetof(FpSubnormalTest, end)});
+      as_.Pcmpgtd(mask, x);
+    }
+  }
+
+  void RecordFpDenormalMask(Register mask) {
+    as_.Addl(mask, int32_t{127});  // A nonempty mask carries into IDC.
+    as_.Andl(mask, int32_t{1 << 7});
+    as_.Orl({.base = as_.rbp, .disp = offsetof(ThreadState, cpu.emulated_fpsr)}, mask);
+  }
+
+  // DAZ flushes the inputs but leaves no IDC in MXCSR. Only the FZ
+  // path needs this check. Skip it while IDC is already set.
   void RecordFpInputDenormals(SimdRegister n, SimdRegister m, bool is_double, int lanes) {
     Register mask = AllocTempReg();
     Register other = AllocTempReg();
-    SimdRegister magnitude = AllocTempSimdReg();
-    SimdRegister zero = AllocTempSimdReg();
-    SimdRegister unit = AllocTempSimdReg();
-    SimdRegister test = AllocTempSimdReg();
+    SimdRegister x = AllocTempSimdReg();
+    SimdRegister tiny = AllocTempSimdReg();
     if (!success()) return;
     auto* done = as_.MakeLabel();
-    as_.Movl(mask, {.base = as_.rbp, .disp = offsetof(ThreadState, cpu.cached_fpcr)});
-    as_.Testl(mask, int32_t{1 << 24});
+    as_.Testb({.base = as_.rbp, .disp = offsetof(ThreadState, cpu.cached_fpcr) + 3}, int8_t{1});
     as_.Jcc(Condition::kZero, *done);
-    as_.Movl(mask, is_double ? int32_t{0x00100000} : int32_t{0x00800000});
-    as_.Movd(unit, mask);
-    as_.Pshufd(unit, unit, int8_t{0});
-    auto inspect = [&](SimdRegister x, Register result) {
-      as_.Movdqa(magnitude, x);
-      if (is_double) {
-        as_.Psllq(magnitude, int8_t{1});
-        as_.Psrlq(magnitude, int8_t{1});
-      } else {
-        as_.Pslld(magnitude, int8_t{1});
-        as_.Psrld(magnitude, int8_t{1});
-      }
-      as_.Pxor(zero, zero);
-      as_.Pcmpeqd(zero, magnitude);
-      if (is_double) {
-        // MOVMSKPD reads the high dword. Both halves must be zero.
-        as_.Movdqa(test, zero);
-        as_.Psllq(test, int8_t{32});
-        as_.Pand(zero, test);
-      }
-      as_.Movdqa(test, unit);
-      as_.Pcmpgtd(test, magnitude);
-      as_.Pandn(zero, test);
-      if (is_double) as_.Movmskpd(result, zero);
-      else as_.Movmskps(result, zero);
-    };
-    inspect(n, mask);
-    if (n != m) {
-      inspect(m, other);
+    as_.Testb({.base = as_.rbp, .disp = offsetof(ThreadState, cpu.emulated_fpsr)}, int8_t{-128});
+    as_.Jcc(Condition::kNotZero, *done);
+    as_.Movdqa(x, n);
+    const bool pack = n != m && lanes * (is_double ? 8 : 4) <= 8;
+    if (pack) {
+      if (!is_double && lanes == 1) as_.Punpckldq(x, m);
+      else as_.Punpcklqdq(x, m);
+      lanes *= 2;
+    }
+    FpSubnormalMask(x, tiny, mask, is_double);
+    if (!success()) return;
+    if (is_double) as_.Movmskpd(mask, tiny);
+    else as_.Movmskps(mask, tiny);
+    if (n != m && !pack) {
+      as_.Movdqa(x, m);
+      FpSubnormalMask(x, tiny, other, is_double);
+      if (!success()) return;
+      if (is_double) as_.Movmskpd(other, tiny);
+      else as_.Movmskps(other, tiny);
       as_.Orl(mask, other);
     }
     if (lanes < (is_double ? 2 : 4)) as_.Andl(mask, (1 << lanes) - 1);
-    as_.Addl(mask, int32_t{127});  // A nonzero mask carries into IDC.
-    as_.Andl(mask, int32_t{1 << 7});
-    as_.Orl({.base = as_.rbp, .disp = offsetof(ThreadState, cpu.emulated_fpsr)}, mask);
+    RecordFpDenormalMask(mask);
     as_.Bind(done);
   }
 
