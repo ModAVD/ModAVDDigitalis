@@ -5941,6 +5941,58 @@ void HeavyOptimizerFrontend::EmitBfcvt(uint32_t args) {
   builder_.GenSetSimd<16>(GetVRegOffset(rd), result[0]);
 }
 
+// Only explicit half widening uses AHP. Arithmetic follows its own
+// rules for FP16 operands. The caller has selected the active halves.
+void HeavyOptimizerFrontend::EmitFcvtFromHalf(FpRegister src) {
+  using Cond = x86_64::Assembler::Condition;
+  const auto x = src.machine_reg();
+  Register control = std::get<0>(Gen<x86_64::MovlRegOp>(
+      {.base = x86_64::kMachineRegRBP, .disp = offsetof(ThreadState, cpu.cached_fpcr)}));
+  Register ahp = std::get<0>(Gen<x86_64::TestlRegImm>(control, half_convert::kAhp));
+  auto* ir = builder_.ir();
+  auto* alternative = ir->NewBasicBlock();
+  auto* ieee = ir->NewBasicBlock();
+  auto* done = ir->NewBasicBlock();
+  alternative->MarkAsCold();
+  ir->AddEdge(builder_.bb(), alternative);
+  ir->AddEdge(builder_.bb(), ieee);
+  builder_.Gen<CondBranch>(Cond::kNotZero, alternative, ieee, ahp);
+
+  builder_.StartBasicBlock(ieee);
+  // Convert before choosing the default NaN, preserving IOC for sNaNs
+  // even if a later instruction overwrites the destination.
+  GenRaw<x86_64::Vcvtph2psXRegXReg>(x, x)->set_has_side_effects();
+  Register dn = std::get<0>(Gen<x86_64::TestlRegImm>(control, half_convert::kDn));
+  EmitCold(Cond::kNotZero, dn, [&] {
+    auto mask = CopySimd(src).machine_reg();
+    auto canonical = EmitSplat32(0x7fc00000).machine_reg();
+    GenRaw<x86_64::CmpunordpsXRegXReg>(mask, x);
+    GenRaw<x86_64::PxorXRegXReg>(x, canonical);
+    GenRaw<x86_64::PandnXRegXReg>(mask, x);
+    GenRaw<x86_64::PxorXRegXReg>(mask, canonical);
+    GenRaw<x86_64::MovdqaXRegXReg>(x, mask);
+  });
+  ir->AddEdge(builder_.bb(), done);
+  builder_.Gen<berberis::Branch>(done);
+
+  // Exponent 31 is finite in AHP. Temporarily lower only those exponents
+  // by one, so F16C cannot interpret their fraction as a signaling NaN.
+  builder_.StartBasicBlock(alternative);
+  auto mask = CopySimd(src).machine_reg();
+  auto exponent = EmitSplat32(0x7c007c00).machine_reg();
+  GenRaw<x86_64::PandXRegXReg>(mask, exponent);
+  GenRaw<x86_64::PcmpeqwXRegXReg>(mask, exponent);
+  GenRaw<x86_64::PandXRegXReg>(mask, EmitSplat32(0x04000400).machine_reg());
+  GenRaw<x86_64::PxorXRegXReg>(x, mask);
+  GenRaw<x86_64::Vcvtph2psXRegXReg>(x, x);
+  GenRaw<x86_64::PunpcklwdXRegXReg>(mask, AllocZeroedSimdReg().machine_reg());
+  GenRaw<x86_64::PslldXRegImm>(mask, int8_t{13});
+  GenRaw<x86_64::PadddXRegXReg>(x, mask);
+  ir->AddEdge(alternative, done);
+  builder_.Gen<berberis::Branch>(done);
+  builder_.StartBasicBlock(done);
+}
+
 // FMOV(reg) / FABS / FNEG for FP32 (ftype=00) and FP64 (ftype=01). These are
 // pure bit operations: copy (FMOV), sign-bit clear (FABS), sign-bit flip
 // (FNEG). Everything stays in the XMM domain — read the scalar into an XMM,
@@ -5988,7 +6040,8 @@ void HeavyOptimizerFrontend::FpDataProc1(const Decoder::FpDataProc1Args& args) {
     }
     if (args.opcode == 0b000100 || args.opcode == 0b000101) {
       // FCVT Sd,Hn (widen half->single) / FCVT Dd,Hn (->double).
-      FpRegister w = EmitWidenHalfToF32(args.rn);  // [f32(half),+0,+0,+0]
+      FpRegister w = GetScalarHalf(args.rn);
+      EmitFcvtFromHalf(w);
       if (args.opcode == 0b000101) {
         FpRegister d = AllocZeroedSimdReg();
         GenRaw<x86_64::Cvtss2sdXRegXReg>(d.machine_reg(), w.machine_reg());
@@ -12803,13 +12856,14 @@ void HeavyOptimizerFrontend::AdvSimdTwoRegMiscLowering(const Decoder::AdvSimdTwo
       if (args.q) {
         GenRaw<x86_64::PsrldqXRegImm>(xn.machine_reg(), int8_t{8});
       }
-      FpRegister res = AllocTempSimdReg();
       if (from_half) {
-        GenRaw<x86_64::Vcvtph2psXRegXReg>(res.machine_reg(), xn.machine_reg());
+        EmitFcvtFromHalf(xn);
+        builder_.GenSetSimd<16>(GetVRegOffset(args.rd), xn.machine_reg());
       } else {
+        FpRegister res = AllocTempSimdReg();
         GenRaw<x86_64::Cvtps2pdXRegXReg>(res.machine_reg(), xn.machine_reg());
+        builder_.GenSetSimd<16>(GetVRegOffset(args.rd), res.machine_reg());
       }
-      builder_.GenSetSimd<16>(GetVRegOffset(args.rd), res.machine_reg());
       return;
     }
 

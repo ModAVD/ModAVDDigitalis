@@ -991,18 +991,20 @@ class HeavyOptimizerFrontend {
         std::get<0>(Gen<x86_64::MovsdXRegOp>({.base = x86_64::kMachineRegRBP, .disp = off}))};
   }
 
-  // Widen a scalar FP16 in V[reg] bits[15:0] to an FP32 in lane 0 of a fresh XMM,
-  // forcing lanes 1..3 to +0.0. GetVRegScalar's 64-bit MOVSD may leave garbage in
-  // bits[63:16], so PAND with [0x0000FFFF,0,0,0] isolates the half BEFORE
-  // VCVTPH2PS (which reads each 16-bit lane independently). Keeping lanes 1..3 at
-  // +0.0 makes the later VCVTPS2PH narrow yield [half,0,0,0] so SetVRegScalar's
-  // MOVSS lane-0 copy is clean. Bit-exact with the lite tier's Pxor+Pinsrw widen.
-  // Caller must have already checked host_platform::kHasF16C.
-  [[nodiscard]] FpRegister EmitWidenHalfToF32(uint8_t reg) {
+  // F16C reads four halfwords, even for a scalar conversion. Clear
+  // the other lanes after the load so forwarding cannot reintroduce them.
+  [[nodiscard]] FpRegister GetScalarHalf(uint8_t reg) {
     FpRegister raw = GetVRegScalar(reg, /*is_double=*/false);  // MOVSD: [half,junk,0,0]
     FpRegister mask = AllocTempSimdReg();
     GenRaw<x86_64::MovdXRegReg>(mask.machine_reg(), GetImm(uint64_t{0x0000FFFF}));
     GenRaw<x86_64::PandXRegXReg>(raw.machine_reg(), mask.machine_reg());      // [half,0,0,0]
+    return raw;
+  }
+
+  void EmitFcvtFromHalf(FpRegister src);
+
+  [[nodiscard]] FpRegister EmitWidenHalfToF32(uint8_t reg) {
+    FpRegister raw = GetScalarHalf(reg);
     GenRaw<x86_64::Vcvtph2psXRegXReg>(raw.machine_reg(), raw.machine_reg());  // [f32,+0,+0,+0]
     return raw;
   }

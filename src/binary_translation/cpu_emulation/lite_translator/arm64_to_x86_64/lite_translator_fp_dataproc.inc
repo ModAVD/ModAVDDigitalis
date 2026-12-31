@@ -188,6 +188,55 @@
     return done;
   }
 
+  // FCVT and FCVTL widen half subnormals exactly even with FZ16.
+  // The caller selects the four active halves, clearing unused lanes.
+  void EmitFcvtFromHalf(SimdRegister x) {
+    Register control = AllocTempReg();
+    Register scratch = AllocTempReg();
+    SimdRegister mask = AllocTempSimdReg();
+    SimdRegister constant = AllocTempSimdReg();
+    if (!success()) return;
+    auto splat = [&](int32_t bits) {
+      as_.Movl(scratch, bits);
+      as_.Movd(constant, scratch);
+      as_.Pshufd(constant, constant, int8_t{0});
+    };
+    auto* alternative = as_.MakeLabel();
+    auto* done = as_.MakeLabel();
+    as_.Movl(control, {.base = as_.rbp, .disp = offsetof(ThreadState, cpu.cached_fpcr)});
+    as_.Testl(control, int32_t{half_convert::kAhp});
+    as_.Jcc(Condition::kNotZero, *alternative);
+    as_.Vcvtph2ps(x, x);
+    as_.Testl(control, int32_t{half_convert::kDn});
+    as_.Jcc(Condition::kZero, *done);
+    // Convert first so a signaling NaN still raises IOC.
+    as_.Movdqa(mask, x);
+    as_.Cmpunordps(mask, x);
+    splat(0x7fc00000);
+    as_.Pxor(x, constant);
+    as_.Pandn(mask, x);
+    as_.Pxor(mask, constant);
+    as_.Movdqa(x, mask);
+    as_.Jmp(*done);
+
+    as_.Bind(alternative);
+    // Exponent 31 is finite in AHP. Convert it as exponent 30 to
+    // avoid raising IOC, then add one to the single-precision exponent.
+    as_.Movdqa(mask, x);
+    splat(0x7c007c00);
+    as_.Pand(mask, constant);
+    as_.Pcmpeqw(mask, constant);
+    splat(0x04000400);
+    as_.Pand(mask, constant);
+    as_.Pxor(x, mask);
+    as_.Vcvtph2ps(x, x);
+    as_.Pxor(constant, constant);
+    as_.Punpcklwd(mask, constant);
+    as_.Pslld(mask, int8_t{13});
+    as_.Paddd(x, mask);
+    as_.Bind(done);
+  }
+
   void FpDataProc1Lowering(const Decoder::FpDataProc1Args& args) {
     // JIT path for FP one-source ops across FP16/FP32/FP64.
     //
@@ -266,7 +315,8 @@
         as_.Pxor(xmm_src, xmm_src);
         as_.Pinsrw(xmm_src, {.base = Assembler::rbp, .disp = src_offset},
                    int8_t{0});
-        as_.Vcvtph2ps(xmm_src, xmm_src);   // half->single in lane 0
+        EmitFcvtFromHalf(xmm_src);
+        if (!success()) return;
         if (to_double) {
           as_.Pxor(xmm_dst, xmm_dst);
           as_.Cvtss2sd(xmm_dst, xmm_src);  // single->double in lane 0; dst

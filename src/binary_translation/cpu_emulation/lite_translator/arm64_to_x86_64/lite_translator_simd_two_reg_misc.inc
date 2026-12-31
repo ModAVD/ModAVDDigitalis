@@ -385,7 +385,8 @@
           // FP16 -> FP32 widen (4 lanes) via F16C; widening is exact.
           if (!host_platform::kHasF16C) { success_ = false; return; }
           if (args.q) as_.Psrldq(xn, int8_t{8});  // FCVTL2: high 4 halves -> low
-          as_.Vcvtph2ps(xn, xn);
+          EmitFcvtFromHalf(xn);
+          if (!success()) return;
         } else {
           success_ = false;
           return;

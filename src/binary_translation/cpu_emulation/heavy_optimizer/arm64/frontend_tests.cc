@@ -8102,6 +8102,7 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, FcvtIntegerRoundsBeforeRaisingInvalid) {
       {0x9e180020, 0x7f7fffff, 0, INT64_MAX, kIoc},
       {0x9e590020, 0xfff8000000000001, 0, 0, kIoc},
       {0x1e28003f, 0x7f8000013fc00000, 0, 42, kIxc},  // FCVTPS WZR, S1
+      {0x9e38003f, 0x3fc00000, 0, 42, kIxc},          // Only CVTT can raise IXC here.
       {0x9e38003f, 0x7fc00000, 0, 42, kIoc},          // FCVTZS XZR, S1
   };
   for (const auto& c : cases) {
@@ -8165,7 +8166,7 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, FcvtIntegerDeadResultsStillRaiseFlags) {
   static constexpr uint32_t code[] = {
       0x1e28003f,  // FCVTPS WZR, S1: 1.5, IXC
       0x2f20fc42,  // FCVTZU V2.2S, V2.2S, #32: overflow, IOC only
-      EorVec(true, 2, 2, 2),
+      EorVec(true, 2, 3, 3),
   };
   SetV128(&state_, 1, 0x3fc00000, 0);
   SetV128(&state_, 2, 0x7f7fffff, UINT64_MAX);
@@ -8183,6 +8184,45 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, FcvtIntegerDeadResultsStillRaiseFlags) {
   EXPECT_EQ(flags, 0x11u);
   EXPECT_EQ(VLo64(&state_, 2), 0u);
   EXPECT_EQ(VUpperHi64(&state_, 2), 0u);
+}
+
+TEST_F(Arm64HeavyOptimizerFrontendTest, FcvtFromHalfUsesAlternativeFormatBeforeDefaultNaN) {
+  constexpr uint32_t kSticky = (1u << 27) | 2;
+  constexpr uint32_t kFz16 = 1u << 19, kDn = 1u << 25, kAhp = 1u << 26;
+  static constexpr struct {
+    uint32_t op;
+    uint32_t control;
+    uint64_t low, high;
+    uint64_t low_result, high_result;
+    uint32_t flags;
+  } cases[] = {
+      // V1 is both source and destination. Unselected signaling NaNs
+      // must not affect the converted lanes or the sticky flags.
+      {0x1ee24021, kAhp, 0x7c017c00, 0, 0x47800000, 0, 0},
+      {0x1ee2c021, kAhp | kDn, 0xfc01, 0, 0xc0f0040000000000, 0, 0},
+      {0x1ee24021, kDn, 0xfc01, 0, 0x7fc00000, 0, 1},
+      {0x1ee2c021, kDn, 0x7c01fe01, 0, 0x7ff8000000000000, 0, 0},
+      {0x0e217821, kAhp | kDn, 0x7fff00017c00fc01, 0, 0x47800000c7802000,
+       0x47ffe00033800000, 0},
+      {0x4e217821, kDn | kFz16, 0x7c017c017c017c01, 0x3c00fe0100018001,
+       0x33800000b3800000, 0x3f8000007fc00000, 0},
+      {0x4e217821, kDn, 0, 0x7c00fc007c01fc01, 0x7fc000007fc00000, 0x7f800000ff800000, 1},
+  };
+  for (const auto& c : cases) {
+    for (bool heavy : {false, true}) {
+      SCOPED_TRACE(::testing::Message() << std::hex << c.op << " FPCR=" << c.control
+                                        << " heavy=" << heavy);
+      TranslatedInsn insn(c.op, heavy);
+      ASSERT_TRUE(insn.success());
+      SetV128(&state_, 1, c.low, c.high);
+      state_.cpu.cached_fpcr = c.control;
+      state_.cpu.emulated_fpsr = kSticky;
+      const auto host_flags = insn.Run(&state_);
+      EXPECT_EQ(VLo64(&state_, 1), c.low_result);
+      EXPECT_EQ(VUpperHi64(&state_, 1), c.high_result);
+      EXPECT_EQ(state_.cpu.emulated_fpsr | host_flags, kSticky | c.flags);
+    }
+  }
 }
 
 TEST_F(Arm64HeavyOptimizerFrontendTest, FcvtasWFromSTieAway) {
