@@ -326,20 +326,23 @@
       // bit fit even for MIN * MIN. Only that pair reaches +2^(w-1).
       const Assembler::Operand n{.base = as_.rbp, .disp = VRegOffset(args.rn)};
       const Assembler::Operand m{.base = as_.rbp, .disp = VRegOffset(args.rm)};
-      const auto qc = PrepareScalarQc();
-      Register value = AllocTempReg();
+      const unsigned bytes = 1u << args.size;
+      const auto qc = PrepareScalarQc(args.rn, bytes);
+      Register value = qc.value;
       Register other = AllocTempReg();
       SimdRegister dst = AllocTempSimdReg();
       if (!success()) return;
       const bool half = args.size == 1;
       if (half) {
-        as_.Movsxwl(value, n);
+        if (qc.reuse_value) as_.Movsxwl(value, value);
+        else as_.Movsxwl(value, n);
         as_.Movsxwl(other, m);
         as_.Imull(value, other);
         if (is_sqrdmulh_scalar) as_.Addl(value, int32_t{1 << 14});
         as_.Sarl(value, int8_t{15});
       } else {
-        as_.Movsxlq(value, n);
+        if (qc.reuse_value) as_.Movsxlq(value, value);
+        else as_.Movsxlq(value, n);
         as_.Movsxlq(other, m);
         as_.Imulq(value, other);
         if (is_sqrdmulh_scalar) as_.Addq(value, int32_t{1 << 30});
@@ -353,7 +356,7 @@
       if (half) as_.Movzxwl(value, value);
       as_.Movd(dst, value);
       StoreVReg(args.rd, dst);
-      CommitScalarQc(qc, Condition::kEqual);
+      CommitScalarQc(qc, Condition::kEqual, args.rd, bytes);
       return;
     }
 
@@ -364,25 +367,26 @@
       const bool sign = is_sqadd_scalar || is_sqsub_scalar;
       const Assembler::Operand n{.base = as_.rbp, .disp = VRegOffset(args.rn)};
       const Assembler::Operand m{.base = as_.rbp, .disp = VRegOffset(args.rm)};
-      const auto qc = PrepareScalarQc();
-      Register value = AllocTempReg();
+      const unsigned bytes = 1u << args.size;
+      const auto qc = PrepareScalarQc(args.rn, bytes);
+      Register value = qc.value;
       SimdRegister dst = AllocTempSimdReg();
       if (!success()) return;
       switch (args.size) {
         case 0:
-          as_.Movzxbl(value, n);
+          if (!qc.reuse_value) as_.Movzxbl(value, n);
           if (add) as_.Addb(value, m); else as_.Subb(value, m);
           break;
         case 1:
-          as_.Movzxwl(value, n);
+          if (!qc.reuse_value) as_.Movzxwl(value, n);
           if (add) as_.Addw(value, m); else as_.Subw(value, m);
           break;
         case 2:
-          as_.Movl(value, n);
+          if (!qc.reuse_value) as_.Movl(value, n);
           if (add) as_.Addl(value, m); else as_.Subl(value, m);
           break;
         case 3:
-          as_.Movq(value, n);
+          if (!qc.reuse_value) as_.Movq(value, n);
           if (add) as_.Addq(value, m); else as_.Subq(value, m);
           break;
         default:
@@ -407,7 +411,7 @@
       as_.Cmovq(saturated, value, limit);
       as_.Movq(dst, value);
       StoreVReg(args.rd, dst);
-      CommitScalarQc(qc, saturated);
+      CommitScalarQc(qc, saturated, args.rd, bytes);
       return;
     }
     // SSHL / USHL scalar D form (non-saturating variable

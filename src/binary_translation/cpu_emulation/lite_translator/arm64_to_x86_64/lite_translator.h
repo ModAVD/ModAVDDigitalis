@@ -679,12 +679,18 @@ class LiteTranslator {
   struct ScalarQc {
     Register current;
     Register saturated;
+    Register value;
+    bool reuse_value;
   };
 
-  ScalarQc PrepareScalarQc() {
-    ScalarQc qc{AllocTempReg(), AllocTempReg()};
+  ScalarQc PrepareScalarQc(unsigned rn, unsigned bytes) {
+    ScalarQc qc{AllocTempReg(), AllocTempReg(), AllocTempReg(), false};
     const bool reuse = last_qc_.next_pc == pc_ && last_qc_.end_offset == as_.pc() &&
                        last_qc_.regs.current == qc.current && last_qc_.regs.saturated == qc.saturated;
+    // Only a zero-extended result fitting in the requested width can
+    // replace a load. The actual temp must have been reallocated as well.
+    qc.reuse_value = reuse && last_qc_.regs.value == qc.value &&
+                     last_qc_.guest == rn && last_qc_.bytes <= bytes;
     if (success() && !reuse) {
       as_.Movl(qc.current, {.base = as_.rbp, .disp = offsetof(ThreadState, cpu.emulated_fpsr)});
       as_.Movl(qc.saturated, qc.current);
@@ -693,10 +699,10 @@ class LiteTranslator {
     return qc;
   }
 
-  void CommitScalarQc(ScalarQc qc, Condition saturated) {
+  void CommitScalarQc(ScalarQc qc, Condition saturated, unsigned rd, unsigned bytes) {
     as_.Cmovl(saturated, qc.current, qc.saturated);
     as_.Movl({.base = as_.rbp, .disp = offsetof(ThreadState, cpu.emulated_fpsr)}, qc.current);
-    last_qc_ = {pc_ + 4, as_.pc(), qc};
+    last_qc_ = {pc_ + 4, as_.pc(), qc, rd, bytes};
   }
 
   // SQRDMLAH/SQRDMLSH: compute (d << (bits - 1)) +/- n*m + round in
@@ -1284,7 +1290,9 @@ class LiteTranslator {
   struct LastScalarQc {
     GuestAddr next_pc = 0;
     uint32_t end_offset = 0;
-    ScalarQc regs{no_register, no_register};
+    ScalarQc regs{no_register, no_register, no_register, false};
+    unsigned guest = 32;
+    unsigned bytes = 0;
   };
   LastScalarQc last_qc_;
   // Two committed full-Q values immediately after a non-writeback pair

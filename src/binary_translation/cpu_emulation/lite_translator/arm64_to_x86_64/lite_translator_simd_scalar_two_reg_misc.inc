@@ -30,14 +30,19 @@
                                   bool signed_dst,
                                   int8_t shift,
                                   bool round) {
-    const auto qc = PrepareScalarQc();
+    // A value no wider than the destination needs no sign extension
+    // when read as the double-width source of a following narrow.
+    const unsigned bytes = src_bits / 16;
+    const auto qc = PrepareScalarQc(rn, bytes);
+    Register value = qc.value;
     Register limit = AllocTempReg();
-    Register value = AllocTempReg();
     Register bound = AllocTempReg();
     SimdRegister dst = AllocTempSimdReg();
     if (!success()) return;
     const int32_t off = VRegOffset(rn);
-    if (src_bits == 64) {
+    if (qc.reuse_value) {
+      as_.Movl(value, value);
+    } else if (src_bits == 64) {
       as_.Movq(value, {.base = Assembler::rbp, .disp = off});
     } else if (src_bits == 32) {
       if (signed_src) as_.Movsxlq(value, {.base = Assembler::rbp, .disp = off});
@@ -55,27 +60,42 @@
       if (round) as_.Adcq(value, bound);
     }
 
-    // For signed destinations, bias [MIN, MAX] to [0, 2^w). One
-    // unsigned range test then covers both ends, including negative
-    // inputs to SQXTUN. Shift the full qword for a D source.
     const int8_t bits = src_bits / 2;
     const int32_t high = static_cast<int32_t>((uint64_t{1} << (bits - signed_dst)) - 1);
-    if (signed_src) {
-      as_.Movq(limit, value);
-      as_.Sarq(limit, int8_t{63});
-      as_.Xorl(limit, high);
-    } else {
+    // At the full signed shift the minimum is representable. Only the
+    // carry from rounding can make the positive end exceed INT_MAX.
+    Condition saturated;
+    if (signed_dst && shift == bits) {
       as_.Movl(limit, high);
+      as_.Cmpq(value, high);
+      saturated = Condition::kGreater;
+    } else {
+      if (signed_src) {
+        as_.Movq(limit, value);
+        as_.Sarq(limit, int8_t{63});
+        as_.Xorl(limit, high);
+      } else {
+        as_.Movl(limit, high);
+      }
+      // Bias a signed destination to [0, 2^bits). For H/S sources
+      // compare in a dword. A D source needs all 64 bits.
+      if (bits < 32) {
+        if (signed_dst) as_.Leal(bound, {.base = value, .disp = 1 << (bits - 1)});
+        as_.Cmpl(signed_dst ? bound : value, (1 << bits) - 1);
+        saturated = Condition::kAbove;
+      } else {
+        as_.Movq(bound, value);
+        if (signed_dst) as_.Subq(bound, INT32_MIN);
+        as_.Shrq(bound, bits);
+        saturated = Condition::kNotZero;
+      }
     }
-    as_.Movq(bound, value);
-    if (signed_dst) as_.Subq(bound, static_cast<int32_t>(-(int64_t{1} << (bits - 1))));
-    as_.Shrq(bound, bits);
-    as_.Cmovl(Condition::kNotZero, value, limit);
+    as_.Cmovl(saturated, value, limit);
     if (bits == 8) as_.Movzxbl(value, value);
     if (bits == 16) as_.Movzxwl(value, value);
     as_.Movd(dst, value);
     StoreVReg(rd, dst);
-    CommitScalarQc(qc, Condition::kNotZero);
+    CommitScalarQc(qc, saturated, rd, bytes);
   }
 
   //

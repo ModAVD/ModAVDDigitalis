@@ -23328,6 +23328,34 @@ TEST_F(Arm64LiteTranslateRegionTest, ConsecutiveScalarSaturationKeepsQcAndLiveFl
   }
 }
 
+TEST_F(Arm64LiteTranslateRegionTest, ConsecutiveScalarResultsRespectOperandWidth) {
+  const uint32_t code[] = {
+      SqdmulhScalarS(0, 1, 2),  // -1, zero-extended from S
+      UqaddScalarD(3, 0, 4),    // D reads 0xffffffff, not -1
+      SqsubScalarB(5, 3, 6),    // B reads only the low byte of D
+      SqaddScalarH(7, 5, 8),
+      SqdmulhScalarH(9, 7, 10),
+      0x7e21292b,               // SQXTUN B11, H9
+      UqaddScalarS(12, 11, 8),
+  };
+  state_.cpu.emulated_fpsr = 0x91;
+  state_.cpu.v[1] = 1;
+  state_.cpu.v[2] = UINT32_MAX;
+  state_.cpu.v[4] = 1;
+  state_.cpu.v[6] = 1;
+  state_.cpu.v[8] = 1;
+  state_.cpu.v[10] = 0x8000;
+  ASSERT_TRUE(Run(code, ToGuestAddr(code) + sizeof(code)));
+  EXPECT_EQ(static_cast<uint64_t>(state_.cpu.v[0]), UINT32_MAX);
+  EXPECT_EQ(static_cast<uint64_t>(state_.cpu.v[3]), 0x100000000ULL);
+  EXPECT_EQ(static_cast<uint64_t>(state_.cpu.v[5]), 0xffu);
+  EXPECT_EQ(static_cast<uint64_t>(state_.cpu.v[7]), 0x100u);
+  EXPECT_EQ(static_cast<uint64_t>(state_.cpu.v[9]), 0xff00u);
+  EXPECT_EQ(static_cast<uint64_t>(state_.cpu.v[11]), 0u);
+  EXPECT_EQ(static_cast<uint64_t>(state_.cpu.v[12]), 1u);
+  EXPECT_EQ(state_.cpu.emulated_fpsr, 0x91u | (1u << 27));
+}
+
 TEST_F(Arm64LiteTranslateRegionTest, SatArithScalarBHEncodingsMatchLlvmMc) {
   EXPECT_EQ(SqaddScalarB(0, 1, 2), 0x5e220c20u);
   EXPECT_EQ(SqaddScalarH(0, 1, 2), 0x5e620c20u);
