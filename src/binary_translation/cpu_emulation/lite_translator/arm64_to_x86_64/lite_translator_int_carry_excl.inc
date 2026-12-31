@@ -320,29 +320,111 @@
     as_.Push(Assembler::rax);
   }
 
+  // The entry of the exclusive monitor (see exclusive_monitor.h) that EmitMonitorIndex has found.
+  static Assembler::Operand MonitorEntry(Register index) {
+    return {.base = index, .disp = GetExclusiveMonitorTable()};
+  }
+
+  void EmitMonitorIndex(Register index, Register base) {
+    as_.Movl(index, base);
+    as_.Shrl(index, kExclusiveMonitorShift);
+    as_.Andl(index, kExclusiveMonitorOffsetMask);
+  }
+
+  // The first half of a load-exclusive. It goes before the load of the value, but only a load that
+  // did not fault may replace the reservation.
+  void EmitMonitorVersion(Register version, Register base) {
+    EmitMonitorIndex(version, base);
+    as_.Movq(version, MonitorEntry(version));
+    as_.Andq(version, kExclusiveMonitorVersionMask);
+  }
+
+  // For a store-exclusive: goes to `fail` if the reservation is for another address, if somebody
+  // has written since the load-exclusive, or if somebody has the lock. Clears the reservation.
+  // Clobbers RAX, temp and the flags.
+  void TryLockMonitor(Register index, Register temp, Register base, AssemblerBase::Label* fail) {
+    const Assembler::Operand address{.base = Assembler::rbp,
+                                     .disp = offsetof(ThreadState, cpu.reservation_address)};
+    as_.Movq(Assembler::rax, address);
+    as_.Movq(address, int32_t{0});
+    as_.Cmpq(Assembler::rax, base);
+    as_.Jcc(Condition::kNotEqual, *fail);
+    EmitMonitorIndex(index, base);
+    as_.Movq(Assembler::rax,
+             {.base = Assembler::rbp, .disp = offsetof(ThreadState, reservation_version)});
+    as_.Leaq(temp, {.base = Assembler::rax, .disp = 1});
+    as_.LockCmpXchgq(MonitorEntry(index), temp);
+    as_.Jcc(Condition::kNotEqual, *fail);
+  }
+
+  // Clobbers the flags.
+  void UnlockMonitor(Register index) {
+    as_.Addq(MonitorEntry(index), kExclusiveMonitorUnlock);
+  }
+
+  // The second half of STXR, and of STXP with 32-bit registers.
+  void EmitStoreExclusive(const Decoder::LoadStoreExclusiveArgs& args,
+                          Register base,
+                          Register new_val,
+                          Register temp,
+                          int size_log2) {
+    Register monitor = AllocTempReg();
+    if (!success()) return;
+    const Assembler::Operand mem{.base = base, .disp = 0};
+    auto* fail = as_.MakeLabel();
+    auto* done = as_.MakeLabel();
+    TryLockMonitor(monitor, temp, base, fail);
+    as_.Movq(Assembler::rax,
+             {.base = Assembler::rbp, .disp = offsetof(ThreadState, cpu.reservation_value)});
+    auto* recovery = as_.MakeLabel();
+    as_.SetRecoveryPoint(recovery);
+    switch (size_log2) {
+      case 0: as_.LockCmpXchgb(mem, new_val); break;
+      case 1: as_.LockCmpXchgw(mem, new_val); break;
+      case 2: as_.LockCmpXchgl(mem, new_val); break;
+      case 3: as_.LockCmpXchgq(mem, new_val); break;
+    }
+    AddRecoveryExit(recovery, /*interpret=*/false, monitor);
+    as_.Setcc(Condition::kNotEqual, Assembler::rax);
+    as_.Movzxbl(Assembler::rax, Assembler::rax);
+    UnlockMonitor(monitor);
+    as_.Jmp(*done);
+    as_.Bind(fail);
+    as_.Movl(Assembler::rax, 1);
+    as_.Bind(done);
+    // Not on each path: it may change the mapping.
+    if (args.rs < 31) SetRegNoRename(args.rs, Assembler::rax);
+  }
+
   void EmitAtomicPair64(const Decoder::LoadStoreExclusiveArgs& args, Register base) {
     using Op = Decoder::AtomicOp;
     // RAX is outside the pool. Keep the address, then the high result, in a
     // temp that survives both the operand setup and the register restores.
-    auto scratch = gp_allocator_.AllocTempIf([](Register reg) {
-      return reg != Assembler::rbx && reg != Assembler::rcx && reg != Assembler::rdx;
-    });
-    if (!scratch) {
+    auto alloc = [&] {
+      return gp_allocator_.AllocTempIf([](Register reg) {
+        return reg != Assembler::rbx && reg != Assembler::rcx && reg != Assembler::rdx;
+      });
+    };
+    auto scratch = alloc();
+    // The index of the monitor, for LDXP the version. CASP does not take part.
+    auto monitor = args.op == Op::kCasp ? scratch : alloc();
+    if (!scratch || !monitor) {
       success_ = false;
       return;
     }
-    as_.Movq(*scratch, base);
     const Assembler::Operand address{.base = Assembler::rbp,
                                      .disp = offsetof(ThreadState, cpu.reservation_address)};
     const int32_t value = offsetof(ThreadState, cpu.reservation_value);
     const Assembler::Operand lo{.base = Assembler::rbp, .disp = value};
     const Assembler::Operand hi{.base = Assembler::rbp, .disp = value + 8};
     auto* done = as_.MakeLabel();
+    auto* fail = as_.MakeLabel();
     if (args.op == Op::kStxp) {
-      as_.Movl(Assembler::rax, 1);
-      as_.Cmpq(*scratch, address);
-      as_.Jcc(Condition::kNotEqual, *done);
+      TryLockMonitor(*monitor, *scratch, base, fail);
+    } else if (args.op == Op::kLdxp) {
+      EmitMonitorVersion(*monitor, base);
     }
+    as_.Movq(*scratch, base);
 
     as_.Push(Assembler::rbx);
     as_.Push(Assembler::rcx);
@@ -382,6 +464,7 @@
     as_.LockCmpXchg16b({.base = *scratch, .disp = 0});
     as_.Jmp(*complete);
     as_.Bind(recovery);
+    if (args.op == Op::kStxp) as_.Movb(MonitorEntry(*monitor), int8_t{0});
     // Restore guest mappings before the fault exit spills them.
     restore();
     ExitGeneratedCode(GetInsnAddr());
@@ -389,17 +472,22 @@
     if (args.op == Op::kStxp) {
       as_.Setcc(Condition::kNotEqual, Assembler::rax);
       as_.Movzxbl(Assembler::rax, Assembler::rax);
+      UnlockMonitor(*monitor);
     } else {
       as_.Movq(*scratch, Assembler::rdx);
     }
     restore();
-    as_.Bind(done);
     if (args.op == Op::kStxp) {
-      as_.Movq(address, int32_t{0});
+      as_.Jmp(*done);
+      as_.Bind(fail);
+      as_.Movl(Assembler::rax, 1);
+      as_.Bind(done);
       if (args.rs < 31) {
         SetRegNoRename(args.rs, Assembler::rax);
       }
     } else if (args.op == Op::kLdxp) {
+      as_.Movq({.base = Assembler::rbp, .disp = offsetof(ThreadState, reservation_version)},
+               *monitor);
       as_.Movq(address, base);
       as_.Movq(lo, Assembler::rax);
       as_.Movq(hi, *scratch);
@@ -677,8 +765,13 @@
       case Decoder::AtomicOp::kLdxr: {
         // Load-exclusive: load value and set reservation in ThreadState.
         if (args.acquire) PendingStlrFence();
+        Register version = AllocTempReg();
+        if (!success()) return;
+        EmitMonitorVersion(version, base);
         Register res = Load(lss, /*is_signed=*/false, /*is_64bit_target=*/true, base, 0);
         if (!success()) return;
+        as_.Movq({.base = Assembler::rbp, .disp = offsetof(ThreadState, reservation_version)},
+                 version);
 
         // Store reservation address.
         int32_t resv_addr_off = offsetof(ThreadState, cpu.reservation_address);
@@ -701,71 +794,16 @@
         // loops where most permanent register slots are already mapped, so
         // every extra simultaneous temp here risks exhausting the temp
         // reserve and failing the whole region at this instruction. RAX is
-        // required by LOCK CMPXCHG anyway; use it as the scratch for both
-        // the reservation-address compare and the expected value instead of
-        // dedicating a temp to each.
-        int32_t resv_val_off = offsetof(ThreadState, cpu.reservation_value);
-        int32_t resv_addr_off = offsetof(ThreadState, cpu.reservation_address);
-
-        // Get new value from rt.
+        // required by LOCK CMPXCHG anyway; use it as the scratch for the
+        // reservation-address compare, the version, the expected value and
+        // the status instead of dedicating a temp to each.
         Register new_val = (args.rt < 31) ? GetReg(args.rt) : AllocTempReg();
         if (!success()) return;
         if (args.rt >= 31) as_.Xorl(new_val, new_val);
-
-        // Compare the reservation address with base (via RAX), clearing the
-        // reservation in between — MOV does not touch flags, so the compare
-        // survives the clear.
-        as_.Movq(Assembler::rax, {.base = Assembler::rbp, .disp = resv_addr_off});
-        as_.Movq({.base = Assembler::rbp, .disp = resv_addr_off},
-                 static_cast<int32_t>(0));
-        AssemblerBase::Label* fail_label = as_.MakeLabel();
-        as_.Cmpq(Assembler::rax, base);
-        as_.Jcc(Condition::kNotEqual, *fail_label);
-
-        // Expected value into RAX for LOCK CMPXCHG.
-        as_.Movq(Assembler::rax, {.base = Assembler::rbp, .disp = resv_val_off});
-
-        AssemblerBase::Label* recovery_label = as_.MakeLabel();
-        as_.SetRecoveryPoint(recovery_label);
-
-        switch (args.size) {
-          case 0: as_.LockCmpXchgb(mem, new_val); break;
-          case 1: as_.LockCmpXchgw(mem, new_val); break;
-          case 2: as_.LockCmpXchgl(mem, new_val); break;
-          case 3: as_.LockCmpXchgq(mem, new_val); break;
-        }
-
-        AssemblerBase::Label* recovery_cont = as_.MakeLabel();
-        as_.Jmp(*recovery_cont);
-        as_.Bind(recovery_label);
-        ExitGeneratedCode(GetInsnAddr());
-        as_.Bind(recovery_cont);
-
-        // CMPXCHG sets ZF on success. Rs = 0 on success, 1 on failure.
-        if (args.rs < 31) {
-          Register status = AllocTempReg();
-          if (!success()) return;
-          as_.Movq(status, static_cast<int64_t>(1));  // assume failure
-          AssemblerBase::Label* done_label = as_.MakeLabel();
-          as_.Jcc(Condition::kNotEqual, *done_label);  // ZF=0 means CAS failed
-          as_.Xorl(status, status);  // success: status = 0
-          as_.Bind(done_label);
-          SetRegNoRename(args.rs, status);
-        }
-
-        AssemblerBase::Label* end_label = as_.MakeLabel();
-        as_.Jmp(*end_label);
-
-        // Reservation mismatch: store fails, Rs = 1.
-        as_.Bind(fail_label);
-        if (args.rs < 31) {
-          Register fail_status = AllocTempReg();
-          if (!success()) return;
-          as_.Movq(fail_status, static_cast<int64_t>(1));
-          SetRegNoRename(args.rs, fail_status);
-        }
-
-        as_.Bind(end_label);
+        Register temp = AllocTempReg();
+        if (!success()) return;
+        EmitStoreExclusive(args, base, new_val, temp, args.size);
+        if (!success()) return;
         break;
       }
 
@@ -1072,6 +1110,9 @@
         if (args.size == 2) {
           // 32-bit pair: a single aligned 64-bit load is atomic on x86.
           if (args.acquire) PendingStlrFence();
+          Register version = AllocTempReg();
+          if (!success()) return;
+          EmitMonitorVersion(version, base);
           Register pair = AllocTempReg();
           if (!success()) return;
           AssemblerBase::Label* recovery_label = as_.MakeLabel();
@@ -1079,6 +1120,8 @@
           as_.Movq(pair, mem);
           AddRecoveryExit(recovery_label);
           // Reservation: address = base, value = the 64-bit pair.
+          as_.Movq({.base = Assembler::rbp, .disp = offsetof(ThreadState, reservation_version)},
+                   version);
           as_.Movq({.base = Assembler::rbp, .disp = resv_addr_off}, base);
           as_.Movq({.base = Assembler::rbp, .disp = resv_val_off}, pair);
           // Rt = low 32 (zero-extended), Rt2 = high 32 (zero-extended).
@@ -1110,8 +1153,6 @@
       // clears the reservation. Mirrors interpreter.h's kStxp. The LOCK prefix is
       // a full barrier, so STLXP needs no extra fence.
       case Decoder::AtomicOp::kStxp: {
-        const int32_t resv_addr_off = offsetof(ThreadState, cpu.reservation_address);
-        const int32_t resv_val_off = offsetof(ThreadState, cpu.reservation_value);
         if (args.size == 2) {
           // 32-bit pair: new = (Rt2_lo32 << 32) | Rt_lo32; single 64-bit CAS
           // against the reserved 64-bit value.
@@ -1122,56 +1163,15 @@
           } else {
             as_.Xorl(new_val, new_val);
           }
+          Register hi_tmp = AllocTempReg();
+          if (!success()) return;
           if (args.rt2 < 31) {
-            Register hi_tmp = AllocTempReg();
-            if (!success()) return;
             as_.Movl(hi_tmp, GetReg(args.rt2));
             as_.Shlq(hi_tmp, int8_t{32});
             as_.Orq(new_val, hi_tmp);
           }
-          Register expected_val = AllocTempReg();
+          EmitStoreExclusive(args, base, new_val, hi_tmp, /*size_log2=*/3);
           if (!success()) return;
-          as_.Movq(expected_val, {.base = Assembler::rbp, .disp = resv_val_off});
-          Register resv_addr = AllocTempReg();
-          if (!success()) return;
-          as_.Movq(resv_addr, {.base = Assembler::rbp, .disp = resv_addr_off});
-          // Clear reservation.
-          as_.Movq({.base = Assembler::rbp, .disp = resv_addr_off},
-                   static_cast<int32_t>(0));
-          AssemblerBase::Label* fail_label = as_.MakeLabel();
-          as_.Cmpq(resv_addr, base);
-          as_.Jcc(Condition::kNotEqual, *fail_label);
-
-          as_.Movq(Assembler::rax, expected_val);
-          AssemblerBase::Label* recovery_label = as_.MakeLabel();
-          as_.SetRecoveryPoint(recovery_label);
-          as_.LockCmpXchgq(mem, new_val);
-          AssemblerBase::Label* recovery_cont = as_.MakeLabel();
-          as_.Jmp(*recovery_cont);
-          as_.Bind(recovery_label);
-          ExitGeneratedCode(GetInsnAddr());
-          as_.Bind(recovery_cont);
-          // CMPXCHG sets ZF on success. Rs = 0 on success, 1 on failure.
-          if (args.rs < 31) {
-            Register status = AllocTempReg();
-            if (!success()) return;
-            as_.Movq(status, static_cast<int64_t>(1));
-            AssemblerBase::Label* done_label = as_.MakeLabel();
-            as_.Jcc(Condition::kNotEqual, *done_label);
-            as_.Xorl(status, status);
-            as_.Bind(done_label);
-            SetRegNoRename(args.rs, status);
-          }
-          AssemblerBase::Label* end_label = as_.MakeLabel();
-          as_.Jmp(*end_label);
-          as_.Bind(fail_label);
-          if (args.rs < 31) {
-            Register fail_status = AllocTempReg();
-            if (!success()) return;
-            as_.Movq(fail_status, static_cast<int64_t>(1));
-            SetRegNoRename(args.rs, fail_status);
-          }
-          as_.Bind(end_label);
         } else if (args.size == 3) {
           EmitAtomicPair64(args, base);
         } else {

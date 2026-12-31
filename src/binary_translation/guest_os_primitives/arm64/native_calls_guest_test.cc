@@ -693,6 +693,64 @@ TEST(NativeCallsGuest, WhileSignalsArrive) {
   });
 }
 
+// The return from a signal handler is an ERET, which clears the exclusive monitor.
+TEST(NativeCallsGuest, SignalHandlerClearsExclusiveMonitor) {
+  EXPECT_SUCCESS([] {
+    InitBerberis();
+    alignas(8) static uint32_t handler[] = {
+        0x58000089,  // ldr x9, &handler[4]
+        0x5280002a,  // mov w10, #1
+        0xb900012a,  // str w10, [x9]
+        0xd65f03c0,  // ret
+        0,           // &handled
+        0,
+    };
+    static std::atomic<uint32_t> handled;
+    const GuestAddr handled_addr = ToGuestAddr(&handled);
+    memcpy(&handler[4], &handled_addr, sizeof(handled_addr));
+    SetExecutable(handler);
+    Guest_sigaction action{}, old_action{};
+    action.guest_sa_sigaction = ToGuestAddr(handler);
+    action.sa_flags = SA_SIGINFO;
+    int error = 0;
+    REQUIRE(SetGuestSignalHandler(SIGUSR1, &action, &old_action, &error));
+    SetTimeout();
+
+    // Waits for the handler between a load-exclusive and its store-exclusive.
+    alignas(8) static const uint32_t code[] = {
+        0xc85ffc03,  // ldaxr x3, [x0]
+        0x52800024,  // mov w4, #1
+        0x889ffc24,  // stlr w4, [x1]
+        0x88dffc45,  // ldar w5, [x2]
+        0x34ffffe5,  // cbz w5, .-4
+        0xc806fc03,  // stlxr w6, x3, [x0]
+        0x2a0603e0,  // mov w0, w6
+        0xd65f03c0,  // ret
+    };
+    SetExecutable(code);
+    auto* func =
+        InGot<uint32_t(uint64_t*, std::atomic<uint32_t>*, std::atomic<uint32_t>*)>(code);
+    static uint64_t cell;
+    static std::atomic<uint32_t> has_loaded;
+    handled = 1;
+    REQUIRE(func(&cell, &has_loaded, &handled) == 0);
+
+    for (int i = 0; i < 100; i++) {
+      handled = 0;
+      has_loaded = 0;
+      const pid_t tid = syscall(SYS_gettid);
+      std::thread sender([tid] {
+        while (!has_loaded) {
+        }
+        syscall(SYS_tgkill, getpid(), tid, SIGUSR1);
+      });
+      REQUIRE(func(&cell, &has_loaded, &handled) == 1);
+      sender.join();
+    }
+    _exit(0);
+  });
+}
+
 // The first call in a process is logged. A guest signal handler must not run within that: it has to
 // be translated and may log, too, and then waits for a lock that its own thread holds.
 TEST(NativeCallsGuest, NoGuestSignalHandlerWhileLogging) {

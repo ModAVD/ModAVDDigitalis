@@ -144,6 +144,8 @@ class GuestContext {
                  (pstate & 1u << 30 ? CPUState::kFlagZero : 0) |
                  (pstate & 1u << 29 ? CPUState::kFlagCarry : 0) |
                  (pstate & 1u << 28 ? CPUState::kFlagOverflow : 0);
+    // As the ERET of the kernel does.
+    cpu->reservation_address = 0;
 
     // Restore FPSIMD from its record in __reserved.
     // If the guest handler clobbered it, we leave cpu->v / fpsr / fpcr at the

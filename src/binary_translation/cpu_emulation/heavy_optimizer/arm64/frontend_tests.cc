@@ -49,6 +49,7 @@
 #include "berberis/interpreter/arm64/interpreter.h"
 #include "berberis/lite_translator/lite_translate_region.h"
 #include "berberis/runtime_primitives/code_pool.h"
+#include "berberis/runtime_primitives/exclusive_monitor.h"
 #include "berberis/runtime_primitives/platform.h"
 #include "berberis/runtime_primitives/translation_cache.h"
 #include "berberis/test_utils/scoped_exec_region.h"
@@ -15836,6 +15837,7 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, StxrStaleValueFails) {
   state_.cpu.x[1] = ToGuestAddr(&buf);
   state_.cpu.x[3] = 0x9999999999999999ULL;
   state_.cpu.reservation_address = ToGuestAddr(&buf);    // address matches
+  state_.reservation_version = GetExclusiveMonitorVersion(ToGuestAddr(&buf));
   state_.cpu.reservation_value = 0xBADBADBADBADBADBULL;  // but value is stale
 
   state_.cpu.insn_addr = ToGuestAddr(stxr_code);
@@ -16477,6 +16479,7 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, Stxp64Success) {
   state_.cpu.x[1] = 0xBBBBBBBBBBBBBBBBULL;  // new.hi
   state_.cpu.x[2] = ToGuestAddr(&buf);
   state_.cpu.reservation_address = ToGuestAddr(&buf);
+  state_.reservation_version = GetExclusiveMonitorVersion(ToGuestAddr(&buf));
   state_.cpu.reservation_value =
       (static_cast<unsigned __int128>(0x2222222222222222ULL) << 64) | 0x1111111111111111ULL;
   state_.cpu.insn_addr = ToGuestAddr(code);
@@ -16495,6 +16498,7 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, Stxp64FailStale) {
   state_.cpu.x[1] = 0xBBBBBBBBBBBBBBBBULL;
   state_.cpu.x[2] = ToGuestAddr(&buf);
   state_.cpu.reservation_address = ToGuestAddr(&buf);
+  state_.reservation_version = GetExclusiveMonitorVersion(ToGuestAddr(&buf));
   // reservation_value is what LDXP *thought* was there; memory now differs.
   state_.cpu.reservation_value =
       (static_cast<unsigned __int128>(0x2222222222222222ULL) << 64) | 0x1111111111111111ULL;
