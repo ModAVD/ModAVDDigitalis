@@ -13,6 +13,7 @@
 #ifndef BERBERIS_INTERPRETER_ARM64_FCVT_AWAY_H_
 #define BERBERIS_INTERPRETER_ARM64_FCVT_AWAY_H_
 
+#include <array>
 #include <cstdint>
 
 #include "berberis/guest_state/guest_state.h"
@@ -109,6 +110,41 @@ constexpr FcvtLimits GetFcvtLimits(bool is_double,
     }
   }
   return {positive, negative};
+}
+
+// Four S lanes share a scale. Keep the constants next to each other so
+// both JITs can load them from one base without GP -> SIMD broadcasts.
+struct alignas(16) FcvtLaneFactors {
+  using Lanes = std::array<uint32_t, 4>;
+  static constexpr Lanes Splat(uint32_t v) { return {v, v, v, v}; }
+
+  Lanes split;     // 2^(31 - fbits)
+  Lanes upper;     // 2^(32 - fbits)
+  Lanes opposite;  // -upper
+  Lanes scale;     // 2^fbits
+  Lanes lower;     // lower boundary for unsigned results
+};
+
+inline const FcvtLaneFactors& GetFcvtLaneFactors(unsigned fbits, FcvtRound mode) {
+  // Only truncation has scaled forms. Nearest and floor use different
+  // lower bounds (-0.5 and 0, both inclusive).
+  static constexpr auto factors = [] {
+    std::array<FcvtLaneFactors, 35> rows{};
+    for (unsigned i = 0; i < rows.size(); ++i) {
+      const unsigned n = i <= 32 ? i : 0;
+      const uint32_t bound = (127 + 32 - n) << 23;
+      const uint32_t lower = i == 33 ? 0xbf000000u
+                             : i == 34 ? 0
+                                       : 0x80000000u | ((127 - n) << 23);
+      rows[i] = {FcvtLaneFactors::Splat((127 + 31 - n) << 23),
+                 FcvtLaneFactors::Splat(bound),
+                 FcvtLaneFactors::Splat(bound | 0x80000000u),
+                 FcvtLaneFactors::Splat((127 + n) << 23),
+                 FcvtLaneFactors::Splat(lower)};
+    }
+    return rows;
+  }();
+  return factors[mode == FcvtRound::kNearest ? 33 : mode == FcvtRound::kDown ? 34 : fbits];
 }
 
 // Scale the exponent before rounding. Converting via a floating product

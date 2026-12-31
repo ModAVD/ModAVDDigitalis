@@ -327,9 +327,8 @@
     }
   }
 
-  // CVTTPS2DQ can consume the common range directly. A bad lane is
-  // replaced with a quiet NaN before conversion, raising IOC without a
-  // spurious IXC/OFC. The other lanes can still raise their own IXC.
+  // The comparison and conversion masks are per lane. In particular a
+  // saturating lane must not suppress IXC from another lane.
   void EmitFcvtIntegerLanes(unsigned rd,
                             unsigned rn,
                             bool q,
@@ -337,96 +336,88 @@
                             FcvtRound mode,
                             unsigned fbits) {
     SimdRegister x = AllocTempSimdReg();
-    SimdRegister constant = AllocTempSimdReg();
     SimdRegister high = AllocTempSimdReg();
-    SimdRegister low = AllocTempSimdReg();
     SimdRegister zero = AllocTempSimdReg();
     SimdRegister offset = AllocTempSimdReg();
+    SimdRegister factor = AllocTempSimdReg();
     Register scratch = AllocTempReg();
     if (!success()) return;
-    auto splat = [&](uint32_t bits) {
-      as_.Movl(scratch, static_cast<int32_t>(bits));
-      as_.Movd(constant, scratch);
-      as_.Pshufd(constant, constant, int8_t{0});
-      return constant;
-    };
-    auto convert = [&] {
-      if (fbits) as_.Mulps(x, splat((127 + fbits) << 23));
-      if (mode != FcvtRound::kZero) as_.Roundps(x, x, FcvtRoundImm(mode));
-      as_.Cvttps2dq(x, x);
-    };
     if (q) LoadVReg(x, rn);
     else as_.Movq(x, {.base = as_.rbp, .disp = VRegOffset(rn)});
 
-    // DAZ does not report IDC. Flush only nonzero subnormals. In
-    // particular, a flushed negative input is valid for unsigned floor.
+    // DAZ cannot set IDC. Detect 0 < |x| < min_normal from the original
+    // bits and clear those lanes before comparing against the lower bound.
     auto* normal = as_.MakeLabel();
     as_.Movl(scratch, {.base = as_.rbp, .disp = offsetof(ThreadState, cpu.cached_fpcr)});
     as_.Testl(scratch, int32_t{1 << 24});
     as_.Jcc(Condition::kZero, *normal);
     as_.Movdqa(high, x);
-    as_.Pand(high, splat(0x7fffffff));
-    as_.Pxor(low, low);
-    as_.Pcmpeqd(low, high);
-    splat(0x00800000);
-    as_.Pcmpgtd(constant, high);
-    as_.Pandn(low, constant);
-    as_.Movmskps(scratch, low);
-    as_.Testl(scratch, scratch);
-    as_.Jcc(Condition::kZero, *normal);
-    as_.Orl({.base = as_.rbp, .disp = offsetof(ThreadState, cpu.emulated_fpsr)}, int32_t{1 << 7});
-    as_.Pandn(low, x);
-    as_.Movdqa(x, low);
-    as_.Bind(normal);
-
-    const uint32_t split = (127 + 31 - fbits) << 23;
-    auto* special = as_.MakeLabel();
-    auto* done = as_.MakeLabel();
-    as_.Movdqa(high, x);
-    if (!is_unsigned) as_.Pand(high, splat(0x7fffffff));
-    as_.Pcmpgtd(high, splat(split - 1));
-    if (is_unsigned) as_.Por(high, x);
-    as_.Movmskps(scratch, high);
-    as_.Testl(scratch, scratch);
-    as_.Jcc(Condition::kNotZero, *special);
-    convert();
-    as_.Jmp(*done);
-
-    as_.Bind(special);
-    const auto limits = GetFcvtLimits(false, false, is_unsigned, mode, fbits);
-    as_.Movdqa(zero, x);
-    as_.Cmpunordps(zero, x);
-    as_.Movdqa(high, x);
-    as_.Pcmpgtd(high, splat(static_cast<uint32_t>(limits.positive - 1)));
-    as_.Movdqa(low, x);
-    as_.Pcmpgtd(low, splat(0x80000000u + static_cast<uint32_t>(limits.negative - 1)));
-    as_.Movdqa(offset, x);
-    as_.Psrad(offset, int8_t{31});
-    as_.Pand(low, offset);
-    as_.Por(x, high);
-    as_.Por(x, low);
-    if (is_unsigned) {
-      // Only subtract the offset from valid lanes in [2^31, 2^32)
-      // after accounting for the scale. Invalid lanes are now all ones.
-      as_.Por(zero, low);
-      as_.Movdqa(offset, x);
-      as_.Pcmpgtd(offset, splat(split - 1));
-      splat(split);
-      as_.Pand(constant, offset);
-      as_.Subps(x, constant);
-      as_.Pslld(offset, int8_t{31});
-    }
-    convert();
-    if (is_unsigned) {
-      as_.Por(x, offset);
-      as_.Por(x, high);
-    } else {
-      as_.Pxor(x, high);  // CVTT's INT_MIN -> INT_MAX for positive overflow.
-    }
+    as_.Pslld(high, int8_t{1});
+    as_.Psrld(high, int8_t{1});
+    as_.Pxor(zero, zero);
+    as_.Pcmpeqd(zero, high);
+    as_.Movl(scratch, int32_t{0x00800000});
+    as_.Movd(factor, scratch);
+    as_.Pshufd(factor, factor, int8_t{0});
+    as_.Pcmpgtd(factor, high);
+    as_.Pandn(zero, factor);
+    as_.Movmskps(scratch, zero);
+    as_.Addl(scratch, int32_t{127});  // 0..15 nonzero carries into IDC.
+    as_.Andl(scratch, int32_t{1 << 7});
+    as_.Orl({.base = as_.rbp, .disp = offsetof(ThreadState, cpu.emulated_fpsr)}, scratch);
     as_.Pandn(zero, x);
     as_.Movdqa(x, zero);
-    as_.Bind(done);
-    StoreVReg(rd, x);
+    as_.Bind(normal);
+
+    using Table = FcvtLaneFactors;
+    const auto& factors = GetFcvtLaneFactors(fbits, mode);
+    as_.Movq(scratch, reinterpret_cast<intptr_t>(&factors));
+    auto load = [&](SimdRegister dst, int32_t disp) {
+      as_.Movdqa(dst, {.base = scratch, .disp = disp});
+    };
+    if (is_unsigned) {
+      // Invalid lanes become quiet NaNs before any arithmetic. CVTT
+      // raises IOC for them. An unordered lower comparison selects 0.
+      load(zero, offsetof(Table, lower));
+      if (mode == FcvtRound::kNearest || mode == FcvtRound::kDown) as_.Cmpleps(zero, x);
+      else as_.Cmpltps(zero, x);
+      as_.Pxor(factor, factor);
+      as_.Pcmpeqd(zero, factor);
+      load(high, offsetof(Table, upper));
+      as_.Movdqa(factor, high);
+      as_.Cmpleps(high, x);
+      load(offset, offsetof(Table, split));
+      as_.Cmpleps(offset, x);
+      as_.Pand(offset, factor);
+      as_.Por(x, zero);
+      as_.Por(x, high);
+      // Subtracting 2^32 (before scaling) is exact on the upper half
+      // and gives the signed representative with the desired low bits.
+      as_.Subps(x, offset);
+    } else {
+      load(high, offsetof(Table, split));
+      as_.Cmpleps(high, x);
+      as_.Movdqa(zero, x);
+      as_.Cmpunordps(zero, x);
+      if (fbits) {
+        // Limit the product to +/-2^32, preserving NaNs as source 2.
+        load(factor, offsetof(Table, upper));
+        load(offset, offsetof(Table, opposite));
+        as_.Minps(factor, x);
+        as_.Maxps(offset, factor);
+        as_.Movdqa(x, offset);
+      }
+    }
+    if (fbits) {
+      load(factor, offsetof(Table, scale));
+      as_.Mulps(x, factor);
+    }
+    if (mode != FcvtRound::kZero) as_.Roundps(x, x, FcvtRoundImm(mode));
+    as_.Cvttps2dq(x, x);
+    if (is_unsigned) as_.Por(x, high);
+    else as_.Pxor(x, high);  // CVTT's INT_MIN -> INT_MAX on positive overflow.
+    as_.Pandn(zero, x);
+    StoreVReg(rd, zero);
   }
 
   // FP data-processing (3 source): FMADD, FMSUB, FNMADD, FNMSUB at S/D.

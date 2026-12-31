@@ -8090,6 +8090,11 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, FcvtIntegerRoundsBeforeRaisingInvalid) {
       {0x1e680020, 0x41dfffffffd00000, 0, INT32_MAX, kIoc},  // FCVTPS, 2^31 - 0.75
       {0x1e700020, 0xc1e0000000080000, 0, 0x80000000, kIoc},  // FCVTMS, -2^31 - 0.25
       {0x1e780020, 0xc1e0000000080000, 0, 0x80000000, kIxc},  // FCVTZS
+      {0x9e780020, 0xc3e0000000000000, 0, uint64_t{1} << 63, 0},  // FCVTZS X0, D1
+      {0x9e780020, 0xc3e0000000000001, 0, uint64_t{1} << 63, kIoc},
+      {0x9e780020, 0x43e0000000000000, 0, INT64_MAX, kIoc},
+      {0x9e780020, 0xfff8000000000000, 0, 0, kIoc},
+      {0x9e780020, 0x1, kFz, 0, kIdc},
       {0x1e310020, 0x7f80000180000001, 0, 0, kIoc},  // FCVTMU, dirty upper S
       {0x1e310020, 0x7f80000180000001, kFz, 0, kIdc},
       {0x1e300020, 0x7f8000013fc00000, 0, 1, kIxc},
@@ -8138,6 +8143,14 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, FcvtIntegerCombinesOnlyActiveLaneFlags) 
   } cases[] = {
       {0x2e21a821, 0x3fc00000bf000000, kPoison, 0, 2ULL << 32, 0, 0x10},  // FCVTNU .2S
       {0x2e21b821, 0x3fc00000bf000000, kPoison, 0, 1ULL << 32, 0, 0x11},  // FCVTMU .2S
+      {0x2e21b821, 0x8000000180000000, kPoison, kFz, 0, 0, 0x80},
+      // FCVTPU: the endpoint -1 is invalid. Its neighbor toward zero and
+      // -0.5 both give zero with IXC. Either sign of a NaN gives zero.
+      {0x2ea1a821, 0xbf000000bf7fffff, kPoison, 0, 0, 0, 0x10},
+      {0x2ea1a821, 0xbf800001bf800000, kPoison, 0, 0, 0, 1},
+      {0x6ea1a821, 0x4f7fffff4f000000, 0x7fc00000ffc00000, 0, 0xffffff0080000000, 0, 1},
+      {0x6f20fc21, 0x7f7fffff3f800000, 0x3f7fffff3f000000, 0,
+       UINT64_MAX, 0xffffff0080000000, 1},  // FCVTZU .4S #32
       {0x6e21b821, 0x3fc0000080000001, 0x7f7fffff4f000000, kFz,
        1ULL << 32, 0xffffffff80000000, 0x91},  // IDC, IXC, IOC in three different lanes
       {0x2f20fc21, 0x7f7fffff3f000000, kPoison, 0, 0xffffffff80000000, 0, 1},  // FCVTZU #32
