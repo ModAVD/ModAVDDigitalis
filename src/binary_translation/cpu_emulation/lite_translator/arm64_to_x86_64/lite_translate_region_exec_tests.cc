@@ -42,6 +42,7 @@
 #include "berberis/lite_translator/lite_translate_region.h"
 #include "berberis/runtime_library/runtime_library.h"
 #include "berberis/runtime_primitives/code_pool.h"
+#include "berberis/runtime_primitives/exclusive_monitor.h"
 #include "berberis/runtime_primitives/host_code.h"
 #include "berberis/runtime_primitives/platform.h"
 #include "berberis/runtime_primitives/translation_cache.h"
@@ -9053,6 +9054,7 @@ TEST_F(Arm64LiteTranslateRegionTest, StxpFailsOnStaleValueX) {
   state_.cpu.x[4] = 0xDEADBEEFDEADBEEFULL;
   state_.cpu.x[5] = 0xFACEFACEFACEFACEULL;
   state_.cpu.reservation_address = ToGuestAddr(&pair_mem);
+  state_.reservation_version = GetExclusiveMonitorVersion(ToGuestAddr(&pair_mem));
   // Reserved value differs from current memory -> CAS must fail.
   state_.cpu.reservation_value =
       (static_cast<__uint128_t>(0xDEADDEADDEADDEADULL) << 64) |
@@ -50967,6 +50969,7 @@ TEST_F(Arm64LiteTranslateRegionTest, StxrUnderRegisterPressureJit) {
   state_.cpu.x[8] = ToGuestAddr(&mem);
   state_.cpu.x[9] = 42;
   state_.cpu.reservation_address = ToGuestAddr(&mem);
+  state_.reservation_version = GetExclusiveMonitorVersion(ToGuestAddr(&mem));
   state_.cpu.reservation_value = 0;
   static const uint32_t c1[] = {0xc80a7d09U};  // stxr w10, x9, [x8]
   { SCOPED_TRACE("c1");
@@ -50976,6 +50979,7 @@ TEST_F(Arm64LiteTranslateRegionTest, StxrUnderRegisterPressureJit) {
   }
   static const uint32_t c2[] = {0x880afd09U};  // stlxr w10, w9, [x8]
   state_.cpu.reservation_address = ToGuestAddr(&mem);
+  state_.reservation_version = GetExclusiveMonitorVersion(ToGuestAddr(&mem));
   state_.cpu.reservation_value = 42;
   { SCOPED_TRACE("c2");
   EXPECT_TRUE(Run(c2, ToGuestAddr(c2) + sizeof(c2)));

@@ -236,11 +236,11 @@ TEST(UContextLayout, LoadTakesHostPartFromUcontext) {
 
   EXPECT_EQ(mxcsr, kMxcsr);
   EXPECT_EQ(mxcsr_repaired, static_cast<uint32_t>(_MM_MASK_MASK | _MM_ROUND_UP));
-  EXPECT_EQ(restored.reservation_address, orig.reservation_address);
-  EXPECT_TRUE(restored.reservation_value == orig.reservation_value);
+  // The rt_sigreturn of a real kernel ends in an ERET, which clears the exclusive monitor.
+  EXPECT_EQ(restored.reservation_address, 0u);
   // FPCR changes from 0 to rounding toward zero and FZ.
   EXPECT_EQ(mxcsr_guest_part, HostMxcsrWithGuestFpcr(_MM_MASK_MASK, orig.cached_fpcr));
-  EXPECT_EQ(restored_guest_part.reservation_address, current.reservation_address);
+  EXPECT_EQ(restored_guest_part.reservation_address, 0u);
   for (const CPUState& cpu : {restored, restored_guest_part}) {
     EXPECT_EQ(cpu.x[30], orig.x[30]);
     EXPECT_EQ(cpu.sp, orig.sp);

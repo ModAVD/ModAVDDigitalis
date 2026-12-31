@@ -89,6 +89,7 @@ cc_test_library {
     ],
     srcs: [
         "address_bounds_tests.cc",
+        "exclusive_monitor_tests.cc",
         "frontend_tests.cc",
         "heavy_differential_fuzz_tests.cc",
         "heavy_fault_differential_fuzz_tests.cc",

@@ -390,9 +390,10 @@ class HeavyOptimizerFrontend {
   // LDXR/STXR/LDAXR/STLXR (exclusive) and LDAR/STLR (acquire/release). Defined
   // in the .cc (STXR needs basic-block manipulation for the reservation-address
   // check and CMPXCHG status branch). Mirrors lite_translator.h::LoadStoreExclusive
-  // exactly: LDXR records cpu.reservation_address + the 64-bit cpu.reservation_value;
-  // STXR re-checks the address, does a sized LOCK CMPXCHG against the saved value,
-  // and writes status 0 (success) / 1 (fail) to Rs. Acquire/release are free on
+  // exactly: LDXR records cpu.reservation_address + the 64-bit cpu.reservation_value
+  // + reservation_version; STXR re-checks the address and the version, does a sized
+  // LOCK CMPXCHG against the saved value, and writes status 0 (success) / 1 (fail)
+  // to Rs. exclusive_monitor.h explains the version. Acquire/release are free on
   // x86-TSO. The LSE atomics / pair / CAS / SWP ops in args.op still bail.
   void LoadStoreExclusive(const Decoder::LoadStoreExclusiveArgs& args, Register base);
 
@@ -1392,10 +1393,26 @@ class HeavyOptimizerFrontend {
 
   // Branch on the host FLAGS of the guest memory access just emitted, with the same recovery.
   // FLAGS cannot cross that split, so the recovery block is a third successor of this block.
+  // It unlocks locked_monitor, which TryLockMonitor returned.
   void GenCondBranchOnLastAccess(x86_64::Assembler::Condition cond,
                                  MachineBasicBlock* then_bb,
                                  MachineBasicBlock* else_bb,
-                                 Register flags);
+                                 Register flags,
+                                 std::optional<Register> locked_monitor = std::nullopt);
+
+  // The exclusive monitor, see exclusive_monitor.h. The index of an entry stands for the entry.
+  [[nodiscard]] static x86_64::MemoryOperand MonitorEntry(Register index);
+  [[nodiscard]] Register GetMonitorIndex(Register base);
+  // For a load-exclusive. It goes before the load of the value, but only a load that did not fault
+  // may replace the reservation.
+  [[nodiscard]] Register GetMonitorVersion(Register base);
+  // For a store-exclusive. Returns the index, or goes to fail_bb if the reservation is for another
+  // address, if somebody has written since the load-exclusive, or if somebody has the lock. Clears
+  // the reservation.
+  [[nodiscard]] Register TryLockMonitor(Register base, MachineBasicBlock* fail_bb);
+  void UnlockMonitor(Register index);
+  // The CMPXCHG of a store-exclusive has just been emitted.
+  void FinishStoreExclusive(uint8_t rs, Register index, Register flags, MachineBasicBlock* fail_bb);
 
   void ResolveJumps();
   void ReplaceJumpWithBranch(MachineBasicBlock* bb, MachineBasicBlock* target_bb);

@@ -55,6 +55,7 @@
 #include "berberis/interpreter/arm64/half_step.h"
 #include "berberis/interpreter/arm64/interpreter.h"
 #include "berberis/lite_translator/lite_translate_region.h"
+#include "berberis/runtime_primitives/exclusive_monitor.h"
 #include "berberis/runtime_primitives/platform.h"
 
 #include "allocator.h"
@@ -248,9 +249,12 @@ class LiteTranslator {
   // path falls through the access instead of jumping over an inline stub after
   // every load and store. The stub flushes the mapped registers modified so
   // far: exactly what an inline ExitGeneratedCode(GetInsnAddr()) at this point
-  // would emit.
-  void AddRecoveryExit(AssemblerBase::Label* recovery_label, bool interpret = false) {
-    auto& exit = recovery_exits_.emplace_back(recovery_label, GetInsnAddr(), interpret);
+  // would emit. The stub unlocks locked_monitor, the index TryLockMonitor has locked.
+  void AddRecoveryExit(AssemblerBase::Label* recovery_label,
+                       bool interpret = false,
+                       Register locked_monitor = no_register) {
+    auto& exit =
+        recovery_exits_.emplace_back(recovery_label, GetInsnAddr(), interpret, locked_monitor);
     CaptureModifiedRegs(&exit.modified);
   }
 
@@ -1273,6 +1277,7 @@ class LiteTranslator {
     AssemblerBase::Label* label;
     GuestAddr pc;
     bool interpret;
+    Register locked_monitor;
     RegisterSnapshot modified;
   };
   // Out-of-line stubs of FpNaNGuardResult, with two free temporaries.

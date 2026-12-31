@@ -320,6 +320,9 @@ void RunGuestSyscall(ThreadState* state) {
   }
   ScopedErrno scoped_errno;
   FencePendingStlr(state);
+  // As the ERET of the kernel does. The child of a fork relies on it, too: its exclusive monitor
+  // starts over.
+  state->cpu.reservation_address = 0;
 
   // ARM64 Linux takes arguments in x0-x5 and syscall number in x8.
   long guest_nr = state->cpu.x[8];
