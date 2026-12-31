@@ -3485,13 +3485,10 @@ class Interpreter {
     switch (args.op) {
       case Op::kScvtf: {
         // Signed integer -> FP, divided by 2^fbits
-        int64_t int_val;
-        if (args.sf) {
-          int_val = static_cast<int64_t>(state_->cpu.x[args.rn]);
-        } else {
-          int_val = static_cast<int64_t>(static_cast<int32_t>(
-              static_cast<uint32_t>(state_->cpu.x[args.rn])));
-        }
+        // Register 31 is WZR/XZR for the fixed-point form as well.
+        const uint64_t reg = args.rn < 31 ? state_->cpu.x[args.rn] : 0;
+        const int64_t int_val = args.sf ? static_cast<int64_t>(reg)
+                                        : static_cast<int32_t>(reg);
         state_->cpu.v[args.rd] = 0;
         // Convert (one rounding), then scale by 2^-fbits (exact: fbits <= 64 can't underflow).
         if (args.ftype == 0b00) {

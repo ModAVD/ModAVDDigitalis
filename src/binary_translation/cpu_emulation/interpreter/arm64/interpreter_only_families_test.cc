@@ -294,6 +294,21 @@ TEST_F(Arm64InterpreterOnlyTest, DirectedHalfToInteger) {
   EXPECT_EQ(state_.cpu.emulated_fpsr, kSticky | kIoc);
 }
 
+TEST_F(Arm64InterpreterOnlyTest, FixedPointFromZeroRegister) {
+  for (uint32_t insn : {0x1e0283e0u,   // SCVTF S0, WZR, #32
+                        0x9e4203e0u,   // SCVTF D0, XZR, #64
+                        0x1e0383e0u,   // UCVTF S0, WZR, #32
+                        0x9e4303e0u}) {  // UCVTF D0, XZR, #64
+    state_.cpu.sp = 0x1230;
+    state_.cpu.emulated_fpsr = 0x91;
+    SetVReg(0, UINT64_MAX, UINT64_MAX);
+    Interpret(insn);
+    EXPECT_VREG(0, 0ULL, 0ULL);
+    EXPECT_EQ(state_.cpu.emulated_fpsr, 0x91u);
+    EXPECT_EQ(state_.cpu.sp, 0x1230u);
+  }
+}
+
 TEST_F(Arm64InterpreterOnlyTest, IntegerConversionFlagsAfterRounding) {
   constexpr uint32_t kSticky = (1u << 27) | 2;
   constexpr uint32_t kIoc = 1, kIxc = 16, kIdc = 128, kFz = 1u << 24;
