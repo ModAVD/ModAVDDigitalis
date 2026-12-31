@@ -6166,10 +6166,14 @@ void HeavyOptimizerFrontend::EmitFcvtFromHalf(FpRegister src) {
   auto nan = CopySimd(src).machine_reg();
   auto positive = load(offsetof(Masks, nan));
   GenRaw<x86_64::CmpunordpsXRegXReg>(nan, x);
-  GenRaw<x86_64::PxorXRegXReg>(x, positive);
-  GenRaw<x86_64::PandnXRegXReg>(nan, x);
-  GenRaw<x86_64::PxorXRegXReg>(nan, positive);
-  GenRaw<x86_64::MovdqaXRegXReg>(x, nan);
+  if (host_platform::kHasAVX) {
+    GenRaw<x86_64::VblendvpsXRegXRegXRegXReg>(x, x, positive, nan);
+  } else {
+    GenRaw<x86_64::PxorXRegXReg>(x, positive);
+    GenRaw<x86_64::PandnXRegXReg>(nan, x);
+    GenRaw<x86_64::PxorXRegXReg>(nan, positive);
+    GenRaw<x86_64::MovdqaXRegXReg>(x, nan);
+  }
   finish();
 
   builder_.StartBasicBlock(done);
@@ -17707,6 +17711,11 @@ HeavyOptimizerFrontend::FpRegister HeavyOptimizerFrontend::EmitFpStep(uint8_t rn
   };
   // dst = mask ? value : dst. Changes mask and value.
   auto select = [&](MachineReg dst, MachineReg mask, MachineReg value) {
+    // Each double-precision mask has identical bits in both dwords.
+    if (host_platform::kHasAVX) {
+      GenRaw<x86_64::VblendvpsXRegXRegXRegXReg>(dst, dst, value, mask);
+      return;
+    }
     GenRaw<x86_64::PandXRegXReg>(value, mask);
     GenRaw<x86_64::PandnXRegXReg>(mask, dst);
     GenRaw<x86_64::PorXRegXReg>(mask, value);
@@ -17862,8 +17871,28 @@ HeavyOptimizerFrontend::FpRegister HeavyOptimizerFrontend::EmitFpStep(uint8_t rn
   compare_unordered(nan_n, n);
   compare_unordered(nan_m, m);
 
+  // Keep both DN alternatives and their join out of the finite path.
+  // A conditional edge directly into the join would need a spill block.
+  auto* canonical = ir->NewBasicBlock();
+  auto* propagate = ir->NewBasicBlock();
+  auto* replace = ir->NewBasicBlock();
+  canonical->MarkAsCold();
+  propagate->MarkAsCold();
+  replace->MarkAsCold();
+  auto payload = AllocTempSimdReg().machine_reg();
+  auto dn = TestFpcr(1 << 25);
+  ir->AddEdge(builder_.bb(), canonical);
+  ir->AddEdge(builder_.bb(), propagate);
+  builder_.Gen<CondBranch>(Cond::kNotZero, canonical, propagate, dn);
+
+  builder_.StartBasicBlock(canonical);
+  GenRaw<x86_64::MovdqaXRegXReg>(payload, constant(offsetof(Table, nan)));
+  ir->AddEdge(canonical, replace);
+  builder_.Gen<berberis::Branch>(replace);
+
   // FRECPS processes {-n, m}. Prefer the first NaN unless it is
   // quiet and the second is signaling.
+  builder_.StartBasicBlock(propagate);
   auto quiet = constant(offsetof(Table, exponent_unit));
   GenRaw<x86_64::PsrldXRegImm>(quiet, int8_t{1});
   auto take_n = CopySimd(FpRegister{m}).machine_reg();
@@ -17878,14 +17907,13 @@ HeavyOptimizerFrontend::FpRegister HeavyOptimizerFrontend::EmitFpStep(uint8_t rn
   if (is_double) GenRaw<x86_64::PsllqXRegImm>(negated, int8_t{63});
   else GenRaw<x86_64::PslldXRegImm>(negated, int8_t{31});
   GenRaw<x86_64::PxorXRegXReg>(negated, n);
-  auto payload = CopySimd(FpRegister{m}).machine_reg();
+  GenRaw<x86_64::MovdqaXRegXReg>(payload, m);
   select(payload, take_n, negated);
   GenRaw<x86_64::PorXRegXReg>(payload, quiet);
-  EmitCold(Cond::kNotZero, TestFpcr(1 << 25), [&] {
-    GenRaw<x86_64::MovdqaXRegXReg>(payload, constant(offsetof(Table, nan)));
-  });
-  // The continuation after DN still belongs to the non-finite path.
-  builder_.bb()->MarkAsCold();
+  ir->AddEdge(propagate, replace);
+  builder_.Gen<berberis::Branch>(replace);
+
+  builder_.StartBasicBlock(replace);
   GenRaw<x86_64::PorXRegXReg>(nan_n, nan_m);
   select(result, nan_n, payload);
   ir->AddEdge(builder_.bb(), done);
