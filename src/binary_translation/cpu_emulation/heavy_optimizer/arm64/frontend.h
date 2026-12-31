@@ -1043,8 +1043,9 @@ class HeavyOptimizerFrontend {
   // Sets FPSR.QC if bit 27 of bits is set.
   void EmitOrFpsrQc(Register bits);
   // Consumes an exactness mask or the reverse difference of an unsigned subtract.
-  enum class QcLanes { kByte, kHalf, kLow64, kFull };
+  enum class QcLanes { kByte, kHalf, kLow64, kFull, kNarrowByte, kNarrowHalf };
   void EmitExactQc(FpRegister exact, QcLanes lanes, bool underflow = false);
+  void EmitScalarNarrowQc(FpRegister original, uint8_t size, bool signed_dst);
   void CombineExactQc();
   void KeepScalarLane(FpRegister value, uint8_t size);
   [[nodiscard]] FpRegister EmitSaturatingAddSub(

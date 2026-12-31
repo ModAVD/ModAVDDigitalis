@@ -7708,6 +7708,28 @@ void HeavyOptimizerFrontend::EmitExactQc(FpRegister exact, QcLanes lanes, bool u
                        std::prev(insns.end())});
 }
 
+// Only the low H or S contributes to a scalar narrow. Bias a signed
+// interval to [0, 2^w) modulo the source width. The upper w bits then
+// detect saturation, including negative signed-to-unsigned inputs.
+void HeavyOptimizerFrontend::EmitScalarNarrowQc(FpRegister original, uint8_t size, bool signed_dst) {
+  Register raw = std::get<0>(Gen<x86_64::MovdRegXReg>(original.machine_reg()));
+  if (signed_dst) {
+    raw = std::get<0>(GenInPlace<x86_64::AddlRegImm>(raw, size == 0 ? 0x80 : 0x8000));
+  }
+  auto& insns = builder_.bb()->insn_list();
+  auto before = std::prev(insns.end());
+  Register excess = size == 0 ? std::get<0>(GenInPlace<x86_64::AndlRegImm>(raw, 0xff00))
+                              : std::get<0>(GenInPlace<x86_64::ShrlRegImm>(raw, int8_t{16}));
+  // excess <= 0xffff. A nonzero value carries into QC, zero does not.
+  EmitOrFpsrQc(std::get<0>(GenInPlace<x86_64::AddlRegImm>(excess, (1 << 27) - 1)));
+  exact_qc_.push_back({GetInsnAddr(),
+                       raw,
+                       size == 0 ? QcLanes::kNarrowByte : QcLanes::kNarrowHalf,
+                       std::nullopt,
+                       std::next(before),
+                       std::prev(insns.end())});
+}
+
 // Consecutive non-faulting SIMD operations can share one FPSR update. A lane
 // stayed exact only if it stayed exact in every operation. Wait for ResolveJumps
 // so a branch into the sequence never inherits a mask from a skipped instruction.
@@ -7723,6 +7745,15 @@ void HeavyOptimizerFrontend::CombineExactQc() {
       continue;
     }
     auto& insns = bb->insn_list();
+    // The same upper bits determine saturation for every scalar narrow
+    // of the same width. Combine before masking, after the per-input bias.
+    if (curr.lanes == QcLanes::kNarrowByte || curr.lanes == QcLanes::kNarrowHalf) {
+      insns.erase(prev.first, std::next(prev.last));
+      auto* any = builder_.ir()->NewInsn<x86_64::OrlRegReg, x86_64::kNoSSA>(
+          curr.mask, prev.mask, GetFlagsRegister());
+      insns.insert(curr.first, any);
+      continue;
+    }
     // For adjacent unsigned subtracts, OR the reverse differences and test
     // once. A mixed chain instead combines the exactness masks after the test.
     if (prev.zero_test && curr.zero_test) {
@@ -7986,18 +8017,12 @@ HeavyOptimizerFrontend::FpRegister HeavyOptimizerFrontend::EmitSaturatingNarrow(
   } else {
     GenRaw<x86_64::PackusdwXRegXReg>(x.machine_reg(), xz.machine_reg());
   }
-  // Re-extend the low half for the exactness check. Keep the SSE2 fallback.
-  if (scalar && !signed_dst) {
-    // The source is already zero above lane zero. Any bit above
-    // the destination, including the sign bit of SQXTUN, means QC.
-    if (size == 0) {
-      GenRaw<x86_64::PsrlwXRegImm>(original.machine_reg(), int8_t{8});
-    } else {
-      GenRaw<x86_64::PsrldXRegImm>(original.machine_reg(), int8_t{16});
-    }
-    EmitExactQc(original, QcLanes::kFull, /*underflow=*/true);
+  if (scalar) {
+    EmitScalarNarrowQc(original, size, signed_dst);
+    KeepScalarLane(x, size);
     return x;
   }
+  // Re-extend the low half for the exactness check. Keep the SSE2 fallback.
   FpRegister restored = CopySimd(x);
   if (host_platform::kHasSSE4_1) {
     WidenIntegerLanes({restored}, size, /*high=*/false, signed_dst);
@@ -13138,13 +13163,13 @@ void HeavyOptimizerFrontend::AdvSimdScalarTwoRegMisc(const Decoder::AdvSimdScala
   if (!success()) {
     return;
   }
-  // The packed narrowing of a single nonzero lane already clears the
-  // upper bytes. The D-to-S shuffle still needs the final MOVQ.
+  // H and S inputs are packed independently of inactive lanes. The
+  // D-to-S path uses the full vector for QC and needs a final MOVQ.
   if (args.opcode == Decoder::AdvSimdScalarTwoRegMiscOpcode::kSqxtn ||
       args.opcode == Decoder::AdvSimdScalarTwoRegMiscOpcode::kUqxtn ||
       args.opcode == Decoder::AdvSimdScalarTwoRegMiscOpcode::kSqxtun) {
     FpRegister x = GetVRegVector(args.rn, /*q=*/true);
-    KeepScalarLane(x, args.size + 1);
+    if (args.size == 2) KeepScalarLane(x, 3);
     auto result = EmitSaturatingNarrow(x, args.size,
                                        args.opcode != Decoder::AdvSimdScalarTwoRegMiscOpcode::kUqxtn,
                                        args.opcode == Decoder::AdvSimdScalarTwoRegMiscOpcode::kSqxtn,

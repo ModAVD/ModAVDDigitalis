@@ -14770,6 +14770,41 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, ScalarQcIgnoresOtherLanesAndSkippedSatur
   }
 }
 
+TEST_F(Arm64HeavyOptimizerFrontendTest, ScalarNarrowQcCombinesOnlyActiveSourceBits) {
+  static const uint32_t code[] = {
+      CbzX(0, 8),
+      SqxtnScalar(false, 0, 0b10100, 1, 1),  // SQXTN B
+      SqxtnScalar(true, 0, 0b10100, 2, 2),   // UQXTN B
+      SqxtnScalar(true, 0, 0b10010, 3, 3),   // SQXTUN B
+      SqxtnScalar(false, 1, 0b10100, 4, 4),  // SQXTN H
+      SqxtnScalar(true, 1, 0b10100, 5, 5),   // UQXTN H
+      SqxtnScalar(true, 1, 0b10010, 6, 6),   // SQXTUN H
+  };
+  for (uint32_t enter : {0u, 1u}) {
+    for (unsigned sat = 0; sat <= 6; ++sat) {
+      state_.cpu.x[0] = enter;
+      state_.cpu.emulated_fpsr = 0x91;
+      // Biasing the exact negative endpoints wraps at the source width.
+      SetV128(&state_, 1, 0xffffffffffffff80ULL - (sat == 1), UINT64_MAX);
+      SetV128(&state_, 2, 0xffffffffffff00ffULL + (sat == 2), UINT64_MAX);
+      SetV128(&state_, 3, sat == 3 ? UINT64_MAX : 0xffffffffffff0000ULL, UINT64_MAX);
+      SetV128(&state_, 4, 0xffffffffffff8000ULL - (sat == 4), UINT64_MAX);
+      SetV128(&state_, 5, 0xffffffff0000ffffULL + (sat == 5), UINT64_MAX);
+      SetV128(&state_, 6, sat == 6 ? UINT64_MAX : 0xffffffff00000000ULL, UINT64_MAX);
+      bool ok = false;
+      RunRegion(&state_, code, ToGuestAddr(code) + sizeof(code), &ok);
+      ASSERT_TRUE(ok);
+      const bool saturated = sat > 1 || (sat == 1 && enter);
+      EXPECT_EQ(state_.cpu.emulated_fpsr, 0x91u | (saturated ? 1u << 27 : 0u));
+      constexpr uint32_t expected[] = {0, 0x80, 0xff, 0, 0x8000, 0xffff, 0};
+      for (unsigned i = enter ? 1 : 2; i <= 6; ++i) {
+        EXPECT_EQ(VLo64(&state_, i), expected[i]);
+        EXPECT_EQ(VUpperHi64(&state_, i), 0u);
+      }
+    }
+  }
+}
+
 TEST_F(Arm64HeavyOptimizerFrontendTest, ScalarQcNarrowAfterFullWrite) {
   // Write all lanes, narrow in place and consume all lanes again.
   static const uint32_t code[] = {AddVec(1, true, 1, 2, 3),
