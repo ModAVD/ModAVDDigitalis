@@ -1361,6 +1361,10 @@ class HeavyOptimizerFrontend {
   [[nodiscard]] FpRegister GetVRegVector(uint8_t reg, bool q);
   [[nodiscard]] FpRegister EmitSplat32(uint32_t bits);
   void EmitFrinta(FpRegister x, bool is_double);
+  [[nodiscard]] FpRegister EmitFcvtzsLanes(FpRegister x);
+  [[nodiscard]] FpRegister EmitFcvtzuLanes(FpRegister input,
+                                           FcvtRound mode = FcvtRound::kZero,
+                                           unsigned fbits = 0);
   [[nodiscard]] FpRegister EmitFcvtIntegerLanes(FpRegister input,
                                                  bool is_unsigned,
                                                  FcvtRound mode,
