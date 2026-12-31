@@ -23256,6 +23256,39 @@ constexpr uint32_t UqsubScalarD(uint8_t rd, uint8_t rn, uint8_t rm) {
                          rd, rn, rm);
 }
 
+TEST_F(Arm64LiteTranslateRegionTest, ScalarAddSubQcWithDestinationAliasingSecondInput) {
+  constexpr uint32_t kQc = 1u << 27;
+  constexpr uint16_t kFlags = CPUState::kFlagCarry | CPUState::kFlagOverflow;
+  static constexpr struct {
+    uint32_t insn;
+    uint64_t n, m, result;
+    bool saturates;
+  } cases[] = {
+      {SqaddScalarB(2, 1, 2), 0x80, 0xff, 0x80, true},
+      {SqaddScalarB(2, 1, 2), 0x81, 0xff, 0x80, false},
+      {SqsubScalarH(2, 1, 2), 0x7fff, 0xffff, 0x7fff, true},
+      {SqsubScalarH(2, 1, 2), 0x7ffe, 0xffff, 0x7fff, false},
+      {UqaddScalarS(2, 1, 2), UINT32_MAX, 1, UINT32_MAX, true},
+      {UqsubScalarD(2, 1, 2), 0, 1, 0, true},
+      {SqaddScalarD(2, 1, 2), uint64_t{1} << 63, UINT64_MAX, uint64_t{1} << 63, true},
+      {SqsubScalarD(2, 1, 2), INT64_MAX, UINT64_MAX, INT64_MAX, true},
+  };
+  for (auto c : cases) {
+    for (uint32_t initial : {0x91u, 0x91u | kQc}) {
+      state_.cpu.flags = kFlags;
+      state_.cpu.emulated_fpsr = initial;
+      state_.cpu.v[1] = (__uint128_t{UINT64_MAX} << 64) | c.n;
+      state_.cpu.v[2] = (__uint128_t{UINT64_MAX} << 64) | c.m;
+      const uint32_t code[] = {c.insn};
+      ASSERT_TRUE(Run(code, ToGuestAddr(code) + sizeof(code)));
+      EXPECT_EQ(static_cast<uint64_t>(state_.cpu.v[2]), c.result);
+      EXPECT_EQ(static_cast<uint64_t>(state_.cpu.v[2] >> 64), 0u);
+      EXPECT_EQ(state_.cpu.emulated_fpsr, initial | (c.saturates ? kQc : 0u));
+      EXPECT_EQ(state_.cpu.flags, kFlags);
+    }
+  }
+}
+
 TEST_F(Arm64LiteTranslateRegionTest, SatArithScalarBHEncodingsMatchLlvmMc) {
   EXPECT_EQ(SqaddScalarB(0, 1, 2), 0x5e220c20u);
   EXPECT_EQ(SqaddScalarH(0, 1, 2), 0x5e620c20u);

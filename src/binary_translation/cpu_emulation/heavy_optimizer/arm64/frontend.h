@@ -1043,13 +1043,14 @@ class HeavyOptimizerFrontend {
   // Sets FPSR.QC if bit 27 of bits is set.
   void EmitOrFpsrQc(Register bits);
   // Consumes an exactness mask or the reverse difference of an unsigned subtract.
-  void EmitExactQc(FpRegister exact, bool full, bool underflow = false);
+  enum class QcLanes { kByte, kHalf, kLow64, kFull };
+  void EmitExactQc(FpRegister exact, QcLanes lanes, bool underflow = false);
   void CombineExactQc();
-  [[nodiscard]] FpRegister GetScalarLane(uint8_t reg, uint8_t size);
+  void KeepScalarLane(FpRegister value, uint8_t size);
   [[nodiscard]] FpRegister EmitSaturatingAddSub(
-      FpRegister xn, FpRegister xm, uint8_t size, bool q, bool is_add, bool is_signed);
+      FpRegister xn, FpRegister xm, uint8_t size, QcLanes lanes, bool is_add, bool is_signed);
   [[nodiscard]] FpRegister EmitSaturatingNarrow(
-      FpRegister x, uint8_t size, bool signed_src, bool signed_dst);
+      FpRegister x, uint8_t size, bool signed_src, bool signed_dst, bool scalar = false);
   [[nodiscard]] FpRegister EmitSaturatingAddSub64(FpRegister xn,
                                                   FpRegister xm,
                                                   bool is_add,
@@ -1450,7 +1451,7 @@ class HeavyOptimizerFrontend {
   struct ExactQc {
     GuestAddr pc;
     MachineReg mask;
-    bool full;
+    QcLanes lanes;
     std::optional<MachineInsnList::iterator> zero_test;
     MachineInsnList::iterator first;
     MachineInsnList::iterator last;

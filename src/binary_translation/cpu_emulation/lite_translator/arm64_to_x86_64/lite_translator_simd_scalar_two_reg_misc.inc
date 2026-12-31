@@ -22,8 +22,7 @@
 // Methods:
 //   AdvSimdScalarTwoRegMisc
 
-  // Narrow only the low lane. Compare at source width before truncating:
-  // an exact endpoint and a saturated result can have identical low bits.
+  // Shift and round at source width before checking the destination range.
   void EmitScalarSaturatingNarrow(uint8_t rd,
                                   uint8_t rn,
                                   int src_bits,
@@ -33,7 +32,6 @@
                                   bool round) {
     Register value = AllocTempReg();
     Register bound = AllocTempReg();
-    Register result = AllocTempReg();
     SimdRegister dst = AllocTempSimdReg();
     if (!success()) return;
     const int32_t off = VRegOffset(rn);
@@ -55,25 +53,26 @@
       if (round) as_.Adcq(value, bound);
     }
 
-    const int dst_bits = src_bits / 2;
-    const int64_t limit = int64_t{1} << (signed_dst ? dst_bits - 1 : dst_bits);
-    as_.Movq(result, value);
-    as_.Movq(bound, limit - 1);
-    as_.Cmpq(value, bound);
-    as_.Cmovq(signed_src ? Condition::kGreater : Condition::kAbove, result, bound);
-    if (signed_src) {
-      as_.Movq(bound, signed_dst ? -limit : int64_t{0});
-      as_.Cmpq(value, bound);
-      as_.Cmovq(Condition::kLess, result, bound);
-    }
+    // For signed destinations, bias [MIN, MAX] to [0, 2^w). One
+    // unsigned range test then covers both ends, including negative
+    // inputs to SQXTUN. Shift the full qword for a D source.
+    const int8_t bits = src_bits / 2;
+    const int32_t high = static_cast<int32_t>((uint64_t{1} << (bits - signed_dst)) - 1);
+    as_.Movq(bound, value);
+    if (signed_dst) as_.Subq(bound, static_cast<int32_t>(-(int64_t{1} << (bits - 1))));
+    as_.Shrq(bound, bits);
     auto* exact = as_.MakeLabel();
-    as_.Cmpq(value, result);
-    as_.Jcc(Condition::kEqual, *exact);
+    as_.Jcc(Condition::kZero, *exact);
+    if (signed_src) {
+      as_.Sarq(value, int8_t{63});
+      as_.Xorl(value, high);
+    } else {
+      as_.Movl(value, high);
+    }
     SetFpsrQc();
     as_.Bind(exact);
-
-    if (dst_bits < 32) as_.Andl(result, (int32_t{1} << dst_bits) - 1);
-    as_.Movd(dst, result);
+    if (bits < 32) as_.Andl(value, (int32_t{1} << bits) - 1);
+    as_.Movd(dst, value);
     StoreVReg(rd, dst);
   }
 

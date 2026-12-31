@@ -887,26 +887,12 @@ class LiteTranslator {
                             bool is_signed) {
     SimdRegister xn = AllocTempSimdReg();
     SimdRegister xm = AllocTempSimdReg();
+    SimdRegister wrap = AllocTempSimdReg();
     if (!success()) return;
     LoadVReg(xn, args.rn);
     LoadVReg(xm, args.rm);
-    EmitSaturatingAddSub8Or16(xn, xm, args.size, args.q, is_add, is_signed);
-    if (!success()) return;
-    if (!args.q) MaskLow64(xn);
-    StoreVReg(args.rd, xn);
-  }
-
-  // Scalar callers load only lane zero, so the other lanes cannot saturate.
-  void EmitSaturatingAddSub8Or16(SimdRegister xn,
-                                SimdRegister xm,
-                                uint8_t size,
-                                bool q,
-                                bool is_add,
-                                bool is_signed) {
-    SimdRegister wrap = AllocTempSimdReg();
-    if (!success()) return;
     as_.Movdqa(wrap, xn);
-    if (size == 0b00) {
+    if (args.size == 0b00) {
       if (is_add) {
         as_.Paddb(wrap, xm);
         if (is_signed) as_.Paddsb(xn, xm); else as_.Paddusb(xn, xm);
@@ -924,7 +910,10 @@ class LiteTranslator {
       }
     }
     as_.Pcmpeqd(wrap, xn);
-    SetFpsrQcFromDwordMask(wrap, q, /*mask_is_exact=*/true);
+    SetFpsrQcFromDwordMask(wrap, args.q, /*mask_is_exact=*/true);
+    if (!success()) return;
+    if (!args.q) MaskLow64(xn);
+    StoreVReg(args.rd, xn);
   }
 
   // SQADD/UQADD/SQSUB/UQSUB .2D.
