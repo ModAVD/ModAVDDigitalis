@@ -6005,48 +6005,64 @@ void HeavyOptimizerFrontend::EmitFcvtFromHalf(FpRegister src) {
   const auto x = src.machine_reg();
   Register control = std::get<0>(Gen<x86_64::MovlRegOp>(
       {.base = x86_64::kMachineRegRBP, .disp = offsetof(ThreadState, cpu.cached_fpcr)}));
-  Register ahp = std::get<0>(Gen<x86_64::TestlRegImm>(control, half_convert::kAhp));
   auto* ir = builder_.ir();
+  auto* standard = ir->NewBasicBlock();
+  auto* special = ir->NewBasicBlock();
   auto* alternative = ir->NewBasicBlock();
-  auto* ieee = ir->NewBasicBlock();
+  auto* canonical = ir->NewBasicBlock();
   auto* done = ir->NewBasicBlock();
+  special->MarkAsCold();
   alternative->MarkAsCold();
-  ir->AddEdge(builder_.bb(), alternative);
-  ir->AddEdge(builder_.bb(), ieee);
-  builder_.Gen<CondBranch>(Cond::kNotZero, alternative, ieee, ahp);
-
-  builder_.StartBasicBlock(ieee);
-  // Convert before choosing the default NaN, preserving IOC for sNaNs
-  // even if a later instruction overwrites the destination.
+  canonical->MarkAsCold();
+  auto test = [&](int32_t bits, MachineBasicBlock* set, MachineBasicBlock* clear) {
+    Register flags = std::get<0>(Gen<x86_64::TestlRegImm>(control, bits));
+    ir->AddEdge(builder_.bb(), set);
+    ir->AddEdge(builder_.bb(), clear);
+    builder_.Gen<CondBranch>(Cond::kNotZero, set, clear, flags);
+  };
+  auto finish = [&] {
+    ir->AddEdge(builder_.bb(), done);
+    builder_.Gen<berberis::Branch>(done);
+  };
+  test(half_convert::kAhp | half_convert::kDn, special, standard);
+  builder_.StartBasicBlock(standard);
   GenRaw<x86_64::Vcvtph2psXRegXReg>(x, x)->set_has_side_effects();
-  Register dn = std::get<0>(Gen<x86_64::TestlRegImm>(control, half_convert::kDn));
-  EmitCold(Cond::kNotZero, dn, [&] {
-    auto mask = CopySimd(src).machine_reg();
-    auto canonical = EmitSplat32(0x7fc00000).machine_reg();
-    GenRaw<x86_64::CmpunordpsXRegXReg>(mask, x);
-    GenRaw<x86_64::PxorXRegXReg>(x, canonical);
-    GenRaw<x86_64::PandnXRegXReg>(mask, x);
-    GenRaw<x86_64::PxorXRegXReg>(mask, canonical);
-    GenRaw<x86_64::MovdqaXRegXReg>(x, mask);
-  });
-  ir->AddEdge(builder_.bb(), done);
-  builder_.Gen<berberis::Branch>(done);
+  finish();
 
-  // Exponent 31 is finite in AHP. Temporarily lower only those exponents
-  // by one, so F16C cannot interpret their fraction as a signaling NaN.
+  builder_.StartBasicBlock(special);
+  using Masks = half_convert::WidenMasks;
+  Register base = GetImm(reinterpret_cast<uintptr_t>(&half_convert::kWidenMasks));
+  auto load = [&](int32_t offset) {
+    return std::get<0>(Gen<x86_64::MovdqaXRegOp>({.base = base, .disp = offset}));
+  };
+  test(half_convert::kAhp, alternative, canonical);
+  builder_.StartBasicBlock(canonical);
+  // Quiet signaling NaNs with F16C before replacing the payload.
+  GenRaw<x86_64::Vcvtph2psXRegXReg>(x, x)->set_has_side_effects();
+  auto nan = CopySimd(src).machine_reg();
+  auto positive = load(offsetof(Masks, nan));
+  GenRaw<x86_64::CmpunordpsXRegXReg>(nan, x);
+  GenRaw<x86_64::PxorXRegXReg>(x, positive);
+  GenRaw<x86_64::PandnXRegXReg>(nan, x);
+  GenRaw<x86_64::PxorXRegXReg>(nan, positive);
+  GenRaw<x86_64::MovdqaXRegXReg>(x, nan);
+  finish();
+
+  // Exponent 31 denotes a finite number under AHP, including with DN
+  // set. Adjust it before F16C, then restore one binary32 exponent unit.
   builder_.StartBasicBlock(alternative);
   auto mask = CopySimd(src).machine_reg();
-  auto exponent = EmitSplat32(0x7c007c00).machine_reg();
+  auto exponent = load(offsetof(Masks, exponent));
   GenRaw<x86_64::PandXRegXReg>(mask, exponent);
   GenRaw<x86_64::PcmpeqwXRegXReg>(mask, exponent);
-  GenRaw<x86_64::PandXRegXReg>(mask, EmitSplat32(0x04000400).machine_reg());
+  GenRaw<x86_64::PandXRegOp>(mask, {.base = base, .disp = offsetof(Masks, step)});
   GenRaw<x86_64::PxorXRegXReg>(x, mask);
   GenRaw<x86_64::Vcvtph2psXRegXReg>(x, x);
-  GenRaw<x86_64::PunpcklwdXRegXReg>(mask, AllocZeroedSimdReg().machine_reg());
+  // Bit 10 becomes bit 23. Its duplicate in bit 26 shifts out.
+  GenRaw<x86_64::PunpcklwdXRegXReg>(mask, mask);
   GenRaw<x86_64::PslldXRegImm>(mask, int8_t{13});
   GenRaw<x86_64::PadddXRegXReg>(x, mask);
-  ir->AddEdge(alternative, done);
-  builder_.Gen<berberis::Branch>(done);
+  finish();
   builder_.StartBasicBlock(done);
 }
 

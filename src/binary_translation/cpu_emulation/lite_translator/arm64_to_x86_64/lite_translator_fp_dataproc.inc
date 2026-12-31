@@ -196,23 +196,22 @@
     SimdRegister mask = AllocTempSimdReg();
     SimdRegister constant = AllocTempSimdReg();
     if (!success()) return;
-    auto splat = [&](int32_t bits) {
-      as_.Movl(scratch, bits);
-      as_.Movd(constant, scratch);
-      as_.Pshufd(constant, constant, int8_t{0});
-    };
+    using Masks = half_convert::WidenMasks;
+    auto* standard = as_.MakeLabel();
     auto* alternative = as_.MakeLabel();
     auto* done = as_.MakeLabel();
     as_.Movl(control, {.base = as_.rbp, .disp = offsetof(ThreadState, cpu.cached_fpcr)});
+    as_.Testl(control, int32_t{half_convert::kAhp | half_convert::kDn});
+    as_.Jcc(Condition::kZero, *standard);
+
+    as_.Movq(scratch, reinterpret_cast<intptr_t>(&half_convert::kWidenMasks));
     as_.Testl(control, int32_t{half_convert::kAhp});
     as_.Jcc(Condition::kNotZero, *alternative);
+    // Keep the invalid exception from converting a signaling NaN.
     as_.Vcvtph2ps(x, x);
-    as_.Testl(control, int32_t{half_convert::kDn});
-    as_.Jcc(Condition::kZero, *done);
-    // Convert first so a signaling NaN still raises IOC.
     as_.Movdqa(mask, x);
     as_.Cmpunordps(mask, x);
-    splat(0x7fc00000);
+    as_.Movdqa(constant, {.base = scratch, .disp = offsetof(Masks, nan)});
     as_.Pxor(x, constant);
     as_.Pandn(mask, x);
     as_.Pxor(mask, constant);
@@ -220,20 +219,22 @@
     as_.Jmp(*done);
 
     as_.Bind(alternative);
-    // Exponent 31 is finite in AHP. Convert it as exponent 30 to
-    // avoid raising IOC, then add one to the single-precision exponent.
+    // Exponent 31 is finite in AHP. Widen it as exponent 30 to
+    // avoid an invalid exception, then restore one exponent unit.
     as_.Movdqa(mask, x);
-    splat(0x7c007c00);
+    as_.Movdqa(constant, {.base = scratch, .disp = offsetof(Masks, exponent)});
     as_.Pand(mask, constant);
     as_.Pcmpeqw(mask, constant);
-    splat(0x04000400);
-    as_.Pand(mask, constant);
+    as_.Pand(mask, {.base = scratch, .disp = offsetof(Masks, step)});
     as_.Pxor(x, mask);
     as_.Vcvtph2ps(x, x);
-    as_.Pxor(constant, constant);
-    as_.Punpcklwd(mask, constant);
+    as_.Punpcklwd(mask, mask);  // The high copy of bit 10 shifts out.
     as_.Pslld(mask, int8_t{13});
     as_.Paddd(x, mask);
+    as_.Jmp(*done);
+
+    as_.Bind(standard);
+    as_.Vcvtph2ps(x, x);
     as_.Bind(done);
   }
 

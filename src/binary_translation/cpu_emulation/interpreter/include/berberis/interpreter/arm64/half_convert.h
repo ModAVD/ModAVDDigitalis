@@ -30,6 +30,16 @@ constexpr uint32_t kUnderflow = 1u << 3;
 constexpr uint32_t kInexact = 1u << 4;
 constexpr uint16_t kSign = 0x8000;
 
+// Vector constants shared by the two x86 widening paths. Each dword
+// contains two half encodings before conversion and one single after it.
+struct alignas(16) WidenMasks {
+  uint32_t exponent[4] = {0x7c007c00, 0x7c007c00, 0x7c007c00, 0x7c007c00};
+  uint32_t step[4] = {0x04000400, 0x04000400, 0x04000400, 0x04000400};
+  uint32_t nan[4] = {0x7fc00000, 0x7fc00000, 0x7fc00000, 0x7fc00000};
+};
+
+inline constexpr WidenMasks kWidenMasks{};
+
 // Round magnitude * 2^scale once. Arm detects tininess before rounding,
 // even when the rounded result is the smallest normal half.
 inline uint16_t Round(ThreadState* state,
