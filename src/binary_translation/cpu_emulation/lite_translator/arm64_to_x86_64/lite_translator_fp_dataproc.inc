@@ -191,7 +191,6 @@
   // FCVT and FCVTL widen half subnormals exactly even with FZ16.
   // The caller selects the four active halves, clearing unused lanes.
   void EmitFcvtFromHalf(SimdRegister x) {
-    Register control = AllocTempReg();
     Register scratch = AllocTempReg();
     SimdRegister mask = AllocTempSimdReg();
     SimdRegister constant = AllocTempSimdReg();
@@ -200,12 +199,13 @@
     auto* standard = as_.MakeLabel();
     auto* alternative = as_.MakeLabel();
     auto* done = as_.MakeLabel();
-    as_.Movl(control, {.base = as_.rbp, .disp = offsetof(ThreadState, cpu.cached_fpcr)});
-    as_.Testl(control, int32_t{half_convert::kAhp | half_convert::kDn});
+    const Assembler::Operand control{.base = as_.rbp,
+                                     .disp = offsetof(ThreadState, cpu.cached_fpcr) + 3};
+    as_.Testb(control, int8_t{(half_convert::kAhp | half_convert::kDn) >> 24});
     as_.Jcc(Condition::kZero, *standard);
 
     as_.Movq(scratch, reinterpret_cast<intptr_t>(&half_convert::kWidenMasks));
-    as_.Testl(control, int32_t{half_convert::kAhp});
+    as_.Testb(control, int8_t{half_convert::kAhp >> 24});
     as_.Jcc(Condition::kNotZero, *alternative);
     // Keep the invalid exception from converting a signaling NaN.
     as_.Vcvtph2ps(x, x);

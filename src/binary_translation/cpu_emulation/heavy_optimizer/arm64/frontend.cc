@@ -6112,8 +6112,6 @@ void HeavyOptimizerFrontend::EmitBfcvt(uint32_t args) {
 void HeavyOptimizerFrontend::EmitFcvtFromHalf(FpRegister src) {
   using Cond = x86_64::Assembler::Condition;
   const auto x = src.machine_reg();
-  Register control = std::get<0>(Gen<x86_64::MovlRegOp>(
-      {.base = x86_64::kMachineRegRBP, .disp = offsetof(ThreadState, cpu.cached_fpcr)}));
   auto* ir = builder_.ir();
   auto* standard = ir->NewBasicBlock();
   auto* special = ir->NewBasicBlock();
@@ -6123,17 +6121,17 @@ void HeavyOptimizerFrontend::EmitFcvtFromHalf(FpRegister src) {
   special->MarkAsCold();
   alternative->MarkAsCold();
   canonical->MarkAsCold();
-  auto test = [&](int32_t bits, MachineBasicBlock* set, MachineBasicBlock* clear) {
-    Register flags = std::get<0>(Gen<x86_64::TestlRegImm>(control, bits));
-    ir->AddEdge(builder_.bb(), set);
-    ir->AddEdge(builder_.bb(), clear);
-    builder_.Gen<CondBranch>(Cond::kNotZero, set, clear, flags);
+  auto test = [&](int32_t bits, Cond cond, MachineBasicBlock* taken, MachineBasicBlock* other) {
+    Register flags = TestFpcr(bits);
+    ir->AddEdge(builder_.bb(), taken);
+    ir->AddEdge(builder_.bb(), other);
+    builder_.Gen<CondBranch>(cond, taken, other, flags);
   };
   auto finish = [&] {
     ir->AddEdge(builder_.bb(), done);
     builder_.Gen<berberis::Branch>(done);
   };
-  test(half_convert::kAhp | half_convert::kDn, special, standard);
+  test(half_convert::kAhp | half_convert::kDn, Cond::kNotZero, special, standard);
   builder_.StartBasicBlock(standard);
   GenRaw<x86_64::Vcvtph2psXRegXReg>(x, x)->set_has_side_effects();
   finish();
@@ -6144,18 +6142,7 @@ void HeavyOptimizerFrontend::EmitFcvtFromHalf(FpRegister src) {
   auto load = [&](int32_t offset) {
     return std::get<0>(Gen<x86_64::MovdqaXRegOp>({.base = base, .disp = offset}));
   };
-  test(half_convert::kAhp, alternative, canonical);
-  builder_.StartBasicBlock(canonical);
-  // Quiet signaling NaNs with F16C before replacing the payload.
-  GenRaw<x86_64::Vcvtph2psXRegXReg>(x, x)->set_has_side_effects();
-  auto nan = CopySimd(src).machine_reg();
-  auto positive = load(offsetof(Masks, nan));
-  GenRaw<x86_64::CmpunordpsXRegXReg>(nan, x);
-  GenRaw<x86_64::PxorXRegXReg>(x, positive);
-  GenRaw<x86_64::PandnXRegXReg>(nan, x);
-  GenRaw<x86_64::PxorXRegXReg>(nan, positive);
-  GenRaw<x86_64::MovdqaXRegXReg>(x, nan);
-  finish();
+  test(half_convert::kAhp, Cond::kZero, canonical, alternative);
 
   // Exponent 31 denotes a finite number under AHP, including with DN
   // set. Adjust it before F16C, then restore one binary32 exponent unit.
@@ -6172,6 +6159,19 @@ void HeavyOptimizerFrontend::EmitFcvtFromHalf(FpRegister src) {
   GenRaw<x86_64::PslldXRegImm>(mask, int8_t{13});
   GenRaw<x86_64::PadddXRegXReg>(x, mask);
   finish();
+
+  builder_.StartBasicBlock(canonical);
+  // Quiet signaling NaNs with F16C before replacing the payload.
+  GenRaw<x86_64::Vcvtph2psXRegXReg>(x, x)->set_has_side_effects();
+  auto nan = CopySimd(src).machine_reg();
+  auto positive = load(offsetof(Masks, nan));
+  GenRaw<x86_64::CmpunordpsXRegXReg>(nan, x);
+  GenRaw<x86_64::PxorXRegXReg>(x, positive);
+  GenRaw<x86_64::PandnXRegXReg>(nan, x);
+  GenRaw<x86_64::PxorXRegXReg>(nan, positive);
+  GenRaw<x86_64::MovdqaXRegXReg>(x, nan);
+  finish();
+
   builder_.StartBasicBlock(done);
 }
 
