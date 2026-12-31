@@ -203,10 +203,21 @@ bool GuestSignalAction::Change(int sig,
     claim = ConvertGuestSigactionToHost(new_sa, claimed_host_sa_sigaction, new_host_sa);
   }
 
+  // region digitalis
+  // IsClaimedUnlocked must not be true while the host has another action. So it becomes false
+  // before the host gives up the claimed one, and true (see Claim) only after the host has it.
+  if (new_sa && !claim) {
+    SetHostClaimed(false);
+  }
+  // endregion
+
   // Even if we only set new action for already claimed signal, we still need to call host
   // sigaction to update kernel action mask and flags!
   HostStructSigaction* old_host_sa = &host_sa;
   if (!DoSigaction(sig, new_host_sa, old_host_sa, error)) {
+    // region digitalis
+    SetHostClaimed(IsClaimed());
+    // endregion
     return false;
   }
 
@@ -218,9 +229,9 @@ bool GuestSignalAction::Change(int sig,
       // region digitalis
 #if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
       // Host code may have set another action since then.
-      if (old_sa->guest_sa_sigaction == unclaimed_guest_sa_.handler) {
-        old_sa->sa_flags |= unclaimed_guest_sa_.flags & SA_RESTORER;
-        old_sa->sa_restorer = unclaimed_guest_sa_.restorer;
+      if (old_sa->guest_sa_sigaction == unclaimed_handler_) {
+        old_sa->sa_flags |= unclaimed_flags_ & SA_RESTORER;
+        old_sa->sa_restorer = unclaimed_restorer_;
       }
 #endif
       // endregion
@@ -234,7 +245,9 @@ bool GuestSignalAction::Change(int sig,
       Unclaim();
       // region digitalis
 #if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
-      unclaimed_guest_sa_ = {new_sa->guest_sa_sigaction, new_sa->sa_flags, new_sa->sa_restorer};
+      unclaimed_handler_ = new_sa->guest_sa_sigaction;
+      unclaimed_restorer_ = new_sa->sa_restorer;
+      unclaimed_flags_ = static_cast<uint32_t>(new_sa->sa_flags);
 #endif
       // endregion
     }

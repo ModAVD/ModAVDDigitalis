@@ -19,6 +19,7 @@
 
 #include <array>
 #include <csignal>
+#include <cstdint>
 
 #include "berberis/base/checks.h"
 #include "berberis/guest_os_primitives/guest_signal.h"
@@ -64,6 +65,12 @@ class GuestSignalAction {
     if (!IsClaimed()) return nullptr;
     return &claimed_guest_sa_;
   }
+
+  // Whether the host action is the claimed one. Unlike the rest, this needs no lock of the actions.
+  // Another thread may change the action right after. Not for the signals of ChangeGuestOnly.
+  [[nodiscard]] bool IsClaimedUnlocked() const {
+    return __atomic_load_n(&host_claimed_, __ATOMIC_ACQUIRE);
+  }
   // endregion
 
  private:
@@ -72,22 +79,30 @@ class GuestSignalAction {
   void Claim(const Guest_sigaction* sa) {
     CHECK_NE(Guest_SIG_DFL, sa->guest_sa_sigaction);
     claimed_guest_sa_ = *sa;
+    SetHostClaimed(true);
   }
 
-  void Unclaim() { claimed_guest_sa_.guest_sa_sigaction = Guest_SIG_DFL; }
+  void Unclaim() {
+    claimed_guest_sa_.guest_sa_sigaction = Guest_SIG_DFL;
+    SetHostClaimed(false);
+  }
+
+  void SetHostClaimed(bool claimed) { __atomic_store_n(&host_claimed_, claimed, __ATOMIC_RELEASE); }
 
   Guest_sigaction claimed_guest_sa_;  // Guest_SIG_DFL when not claimed.
   // region digitalis
 #if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
   // The last action the guest has set without a handler of its own, for its SA_RESTORER and
   // sa_restorer: the action the host has instead does not keep them. Not a Guest_sigaction, with
-  // its mask the table of all signals would not fit into the page NewForever has for it.
-  struct {
-    GuestAddr handler;
-    unsigned long flags;
-    GuestAddr restorer;
-  } unclaimed_guest_sa_{};
+  // its mask the table of all signals would not fit into the page NewForever has for it. For the
+  // same reason the flags are cut to the 32 bits the kernel defines, and these are not a struct.
+  GuestAddr unclaimed_handler_{};
+  GuestAddr unclaimed_restorer_{};
+  uint32_t unclaimed_flags_{};
 #endif
+  // For IsClaimedUnlocked. A copy of the object reads it plainly, so copy only with the lock of the
+  // actions, which all writers hold.
+  bool host_claimed_ = false;
   // endregion
 };
 

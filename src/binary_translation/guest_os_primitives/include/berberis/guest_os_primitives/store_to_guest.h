@@ -17,9 +17,17 @@
 #ifndef BERBERIS_GUEST_OS_PRIMITIVES_STORE_TO_GUEST_H_
 #define BERBERIS_GUEST_OS_PRIMITIVES_STORE_TO_GUEST_H_
 
+#include <cerrno>
+#include <cstddef>
 #include <cstdint>
+#include <cstring>
+#include <type_traits>
+
+#include "berberis/base/copy_user.h"
 
 namespace berberis {
+
+// Despite the name of this file, there are loads from the guest here as well.
 
 #if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64) && defined(__x86_64__)
 // Stores two words at an address that the guest has passed to a system call. For results that the
@@ -35,7 +43,58 @@ extern "C" __attribute__((__visibility__("hidden"))) bool berberis_StorePairToGu
 // The same for one word.
 extern "C" __attribute__((__visibility__("hidden"))) bool berberis_StoreWordToGuest(void* addr,
                                                                                     uint64_t word);
+
+// The same for a load of one word. *word is unchanged if it returns false.
+extern "C" __attribute__((__visibility__("hidden"))) bool berberis_LoadWordFromGuest(
+    const void* addr,
+    uint64_t* word);
+
+// Whether HandleHostSignal gets the faults of the functions above, as far as that can be found out
+// without system calls: not if the guest has set SIGSEGV or SIGBUS to SIG_DFL or SIG_IGN, or has a
+// host function for one. Whether the thread blocks them is not known here.
+bool GuestFaultsAreRecoverable();
 #endif
+
+// Like CopyFromUser and CopyToUser, but without system calls where GuestFaultsAreRecoverable. A
+// word at a time, from the lowest address. On false, errno is EFAULT and part of the destination
+// may have been written.
+template <typename T>
+inline bool CopyStructFromGuest(T* to, const void* from) {
+  static_assert(std::is_trivially_copyable_v<T> && sizeof(T) % sizeof(uint64_t) == 0);
+#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64) && defined(__x86_64__)
+  if (GuestFaultsAreRecoverable()) {
+    for (size_t offset = 0; offset < sizeof(T); offset += sizeof(uint64_t)) {
+      uint64_t word;
+      if (!berberis_LoadWordFromGuest(static_cast<const char*>(from) + offset, &word)) {
+        errno = EFAULT;
+        return false;
+      }
+      memcpy(reinterpret_cast<char*>(to) + offset, &word, sizeof(word));
+    }
+    return true;
+  }
+#endif
+  return CopyFromUser(to, from, sizeof(T));
+}
+
+template <typename T>
+inline bool CopyStructToGuest(void* to, const T& from) {
+  static_assert(std::is_trivially_copyable_v<T> && sizeof(T) % sizeof(uint64_t) == 0);
+#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64) && defined(__x86_64__)
+  if (GuestFaultsAreRecoverable()) {
+    for (size_t offset = 0; offset < sizeof(T); offset += sizeof(uint64_t)) {
+      uint64_t word;
+      memcpy(&word, reinterpret_cast<const char*>(&from) + offset, sizeof(word));
+      if (!berberis_StoreWordToGuest(static_cast<char*>(to) + offset, word)) {
+        errno = EFAULT;
+        return false;
+      }
+    }
+    return true;
+  }
+#endif
+  return CopyToUser(to, &from, sizeof(T));
+}
 
 }  // namespace berberis
 

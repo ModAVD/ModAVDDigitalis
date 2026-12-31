@@ -242,6 +242,10 @@ GuestThread* GetCurrentGuestThread() {
 }
 
 // region digitalis
+GuestThread* GetCachedGuestThread() {
+  return g_current_thread;
+}
+
 GuestThread* FindCurrentThread() {
   if (GuestThread* thread = g_current_thread) {
     return thread;

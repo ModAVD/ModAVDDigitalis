@@ -17,14 +17,12 @@
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
-#include <sys/uio.h>
 #include <unistd.h>
 
-#include <cerrno>
 #include <cstddef>
 #include <tuple>
 
-#include "berberis/base/gettid.h"
+#include "berberis/guest_os_primitives/store_to_guest.h"
 #include "berberis/guest_state/guest_addr.h"
 #include "berberis/kernel_api/fcntl_emulation.h"
 #include "berberis/kernel_api/sys_ptrace_emulation.h"
@@ -70,15 +68,7 @@ int ConvertHostStatToGuestArch(const struct stat& host_stat, GuestAddr guest_add
   guest_stat.st_ctim = host_stat.st_ctim;
 
   // The host stat is larger and cannot be written to the guest buffer.
-  // Have the kernel perform just the final copy to the guest in this process.
-  const iovec local{&guest_stat, sizeof(guest_stat)};
-  const iovec remote{ToHostAddr<void>(guest_addr), sizeof(guest_stat)};
-  const ssize_t copied = process_vm_writev(GettidSyscall(), &local, 1, &remote, 1, 0);
-  if (copied != sizeof(guest_stat)) {
-    if (copied >= 0) errno = EFAULT;
-    return -1;
-  }
-  return 0;
+  return CopyStructToGuest(ToHostAddr<void>(guest_addr), guest_stat) ? 0 : -1;
 }
 
 }  // namespace berberis
