@@ -62,6 +62,67 @@ static void last_abort_ignored(void) {
     REC(rt_sigaction, 900, last_wait(child) & ~128);
 }
 
+static volatile long last_code, last_sender, last_receiver;
+static void last_saw_sender(int sig, siginfo_t *info, void *vp) {
+    last_code = info->si_code;
+    last_sender = info->si_pid;
+    last_receiver = SYS(gettid, 0, 0, 0, 0, 0, 0);
+    d13_saw_signal(sig, info, vp);
+}
+
+static void last_abort_from_thread(void) {
+    /* Watchdogs end a thread that hangs in this way, and its handler writes the report. */
+    clear_mask();
+    install_b3_action(SIGABRT, (uintptr_t)last_saw_sender, SA_SIGINFO, 0);
+    install_b3_action(SIGUSR1, (uintptr_t)last_saw_sender, SA_SIGINFO, 0);
+    s2_main_tid = SYS(gettid, 0, 0, 0, 0, 0, 0);
+    s2_worker_kind = S2_SEND_SIGNAL;
+    s2_sent_signal = d13_negative ? SIGUSR1 : SIGABRT;
+    s2_results[0] = 1;
+    if (s2_start(0, 0) <= 0) finish(217);
+    s2_join(0);
+    yield_guest();  /* The signal is there at the end of a system call. */
+    REC(tgkill, 900, s2_results[0]);
+    REC(tgkill, 901, d13_sigseen);
+    REC(tgkill, 902, last_code);
+    REC(tgkill, 903, last_sender == SYS(getpid, 0, 0, 0, 0, 0, 0));
+    REC(tgkill, 904, last_receiver == s2_main_tid);
+}
+
+static void last_abort_from_process(void) {
+    clear_mask();
+    install_b3_action(SIGABRT, (uintptr_t)last_saw_sender, SA_SIGINFO, 0);
+    install_b3_action(SIGUSR1, (uintptr_t)last_saw_sender, SA_SIGINFO, 0);
+    const long own = SYS(getpid, 0, 0, 0, 0, 0, 0), child = last_fork(0);
+    if (child == 0) finish(SYS(kill, own, d13_negative ? SIGUSR1 : SIGABRT, 0, 0, 0, 0) == 0 ? 73 : 74);
+    const long status = last_wait(child);
+    yield_guest();
+    REC(kill, 900, status);
+    REC(kill, 901, d13_sigseen);
+    REC(kill, 902, last_code);
+    REC(kill, 903, last_sender == child);
+}
+
+static void last_abort_blocked(void) {
+    /* The action counts that is there when the signal gets through. But ignoring a
+     * signal also drops the one that waits. */
+    const struct b3_action ignored = {1, 0, 0, 0};
+    clear_mask();
+    last_block(1ull << (SIGABRT - 1));
+    last_raise(SIGABRT);
+    install_b3_action(SIGABRT, (uintptr_t)last_saw_sender, SA_SIGINFO, 0);
+    clear_mask();
+    REC(rt_sigaction, 900, d13_sigseen);
+    REC(rt_sigaction, 901, last_code);
+    d13_sigseen = 0;
+    last_block(1ull << (SIGABRT - 1));
+    last_raise(SIGABRT);
+    last_done(SYS(rt_sigaction, d13_negative ? SIGUSR1 : SIGABRT, &ignored, 0, 8, 0, 0));
+    install_b3_action(SIGABRT, (uintptr_t)last_saw_sender, SA_SIGINFO, 0);
+    clear_mask();
+    REC(rt_sigaction, 902, d13_sigseen);
+}
+
 static void last_siginfo_without_handler(void) {
     /* SA_SIGINFO only says how to call a handler. The kernel keeps it, but does not
      * look at it for SIG_IGN and SIG_DFL. */

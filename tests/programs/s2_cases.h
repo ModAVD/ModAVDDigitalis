@@ -146,7 +146,7 @@ static void check_s2_self_maps_flags(void) {
 /* How threads and the process end. The main thread is only the first thread:
  * after its exit the others go on, its registered word is cleared and the stack
  * the kernel gave it (argc, argv, environment) stays readable. */
-enum { S2_CHURN = 1, S2_MAIN_EXITS, S2_MAIN_EXITS_LAST_THREAD, S2_GROUP_EXIT };
+enum { S2_CHURN = 1, S2_MAIN_EXITS, S2_MAIN_EXITS_LAST_THREAD, S2_GROUP_EXIT, S2_SEND_SIGNAL };
 #define S2_THREADS 4
 #define S2_CHURN_ROUNDS 500
 
@@ -164,6 +164,7 @@ static volatile uint64_t s2_results[S2_THREADS];
 static volatile unsigned s2_finished, s2_spinning;
 static volatile unsigned s2_worker_kind;
 static volatile long s2_main_tid;
+static volatile int s2_sent_signal;
 static volatile uintptr_t s2_first_words[2];
 static int s2_main_word;
 
@@ -247,6 +248,10 @@ long s2_worker(const uint64_t *own) {
     if (s2_worker_kind == S2_CHURN) {
         s2_results[own[0]] = s2_churn_result(own[0], own[1]);
         b4_add_one(&s2_finished);
+        return 0;
+    }
+    if (s2_worker_kind == S2_SEND_SIGNAL) {
+        s2_results[own[0]] = SYS(tgkill, SYS(getpid, 0, 0, 0, 0, 0, 0), s2_main_tid, s2_sent_signal, 0, 0, 0);
         return 0;
     }
     if (s2_worker_kind != S2_GROUP_EXIT) return s2_after_main();

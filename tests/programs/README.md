@@ -1074,7 +1074,9 @@ the first that could list them.
 
 Two entries came later, `syscall/rt_sigaction/SA_SIGINFO-SIG_IGN` and
 `syscall/rt_sigaction/SIGABRT-ignored`. Run [52742310348](https://github.com/ModAVD/ModAVDDigitalis/actions/runs/52742310348)
-measured them, the second one with a known error.
+measured them, the second one with a known error that is corrected since.
+`SIGABRT-from-other-thread`, `SIGABRT-from-other-process` and `SIGABRT-blocked` came with the
+correction.
 
 ### Cases
 
@@ -1113,10 +1115,11 @@ end with an event and have a limit, and times are only compared with "not before
 - `last-siginfo-without-handler` sets `SIG_IGN` and `SIG_DFL` together with
   `SA_SIGINFO`. The process goes on after the ignored signal and reads the action and
   its flags back. The default action ends a child by that signal.
-- `last-abort-ignored` is a test ahead of its correction. A child ignores `SIGABRT`,
-  sends it to itself and has to go on. The translator leaves the host's action for
-  this signal in place, so the child ends by it in every mode, as run
-  [52742310348](https://github.com/ModAVD/ModAVDDigitalis/actions/runs/52742310348) measured.
+- `last-abort-ignored`: a child ignores `SIGABRT`, sends it to itself and has to go
+  on. `last-abort-from-thread` and `last-abort-from-process`: the handler of
+  `SIGABRT` runs in the thread that another thread or a child sends it to, and gets
+  the right `si_code` and sender. `last-abort-blocked`: `SIGABRT` waits while the
+  action changes. A new handler gets it, but ignoring the signal drops it.
 
 The other known errors of these cases are in `known-failures.txt` with the run that
 measured them. They came from trial runs on a fork with the component of the base

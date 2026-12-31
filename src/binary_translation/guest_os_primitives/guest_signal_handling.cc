@@ -23,11 +23,17 @@
 #include <memory>
 #include <mutex>
 // region digitalis
+#include <algorithm>
+
 #include <android/log.h>
+#include <dlfcn.h>
+#include <link.h>
+#include <sys/auxv.h>
 #include <sys/syscall.h>
 #include <unistd.h>
 
 #include <cstdint>
+#include <cstdlib>
 #if defined(__x86_64__)
 #include <xmmintrin.h>
 #endif
@@ -166,6 +172,8 @@ std::mutex* GetSignalActionsGuardMutex() {
 // region digitalis
 #if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
 void HandleHostSignal(int sig, siginfo_t* info, void* context);
+void HandleHostAbort(int sig, siginfo_t* info, void* context);
+void IgnoreHostAbort(int sig, siginfo_t* info, void* context);
 
 // In an app some signals, SIGSEGV for one, belong to ART's libsigchain, which passes them on to
 // the app's action. Its sigaction() shows the app's action, only the kernel knows who gets the
@@ -179,20 +187,17 @@ bool BelongsToLibsigchain(int signal) {
 // The kernel resets a one-shot action on signal entry, together with choosing it. Only the handler
 // changes, the flags and the mask stay. Call with the lock of the actions.
 bool ResetHandler(GuestSignalAction& entry, int signal) {
+  Guest_sigaction reset = *entry.TryGetGuestAction();
+  reset.guest_sa_sigaction = Guest_SIG_DFL;
+  int error;
   if (signal == SIGABRT) {
-    // The host does not have this handler, see SetGuestSignalHandler.
-    const Guest_sigaction reset{};
-    int error;
-    return entry.ChangeGuestOnly(signal, &reset, nullptr, &error);
+    return entry.ChangeAbort(&reset, HandleHostAbort, IgnoreHostAbort, nullptr, &error);
   }
   // libsigchain ignores SA_RESETHAND. So on a device such a handler stays, and here it has to stay
   // as well: libsigchain would call the null handler.
   if (BelongsToLibsigchain(signal)) {
     return true;
   }
-  Guest_sigaction reset = *entry.TryGetGuestAction();
-  reset.guest_sa_sigaction = Guest_SIG_DFL;
-  int error;
   return entry.Change(signal, &reset, HandleHostSignal, nullptr, &error);
 }
 
@@ -207,7 +212,7 @@ const Guest_sigaction* TakeSignalHandler(GuestSignalActionsTable& signal_actions
   std::lock_guard<std::mutex> lock(*GetSignalActionsGuardMutex());
   GuestSignalAction& entry = signal_actions.at(signal - 1);
   const Guest_sigaction* sa = entry.TryGetGuestAction();
-  if (sa && (sa->sa_flags & SA_RESETHAND)) {
+  if (sa && (sa->sa_flags & SA_RESETHAND) && sa->guest_sa_sigaction != Guest_SIG_IGN) {
     *one_shot = *sa;
     ResetHandler(entry, signal);
     return one_shot;
@@ -538,6 +543,117 @@ void HandleHostSignal(int sig, siginfo_t* info, void* context) {
   // endregion
 }
 
+// region digitalis
+#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
+struct HostCodeRange {
+  uintptr_t begin = 0;
+  uintptr_t end = 0;
+
+  [[nodiscard]] bool Contains(uintptr_t addr) const { return addr > begin && addr < end; }
+};
+
+// Written once at startup, so that signal handlers can read them.
+HostCodeRange g_host_abort;
+HostCodeRange g_host_linker;
+
+void FindHostAbort() {
+  // dladdr only says to which function an address belongs. So look for the last one in abort().
+  const auto begin = reinterpret_cast<uintptr_t>(&abort);
+  uintptr_t last = begin;
+  for (uintptr_t step = 1024; step != 0; step /= 2) {
+    Dl_info info;
+    if (dladdr(reinterpret_cast<void*>(last + step), &info) != 0 &&
+        info.dli_saddr == reinterpret_cast<void*>(&abort)) {
+      last += step;
+    }
+  }
+  if (last == begin) {
+    __android_log_print(ANDROID_LOG_ERROR, "berberis", "Cannot find the end of the host's abort()");
+  }
+  g_host_abort = {begin, last + 1};
+
+  // The dynamic linker of Android has an abort() of its own, which it does not export.
+  const uintptr_t base = getauxval(AT_BASE);
+  if (base == 0) {
+    return;
+  }
+  const auto* ehdr = reinterpret_cast<const ElfW(Ehdr)*>(base);
+  const auto* phdr = reinterpret_cast<const ElfW(Phdr)*>(base + ehdr->e_phoff);
+  for (int i = 0; i < ehdr->e_phnum; i++) {
+    if (phdr[i].p_type == PT_LOAD && (phdr[i].p_flags & PF_X)) {
+      const uintptr_t segment = base + phdr[i].p_vaddr;
+      g_host_linker = {segment, segment + phdr[i].p_memsz};
+    }
+  }
+}
+
+// Whether SIGABRT has interrupted the host's abort(). That function sends the signal to its own
+// thread and does not block it, so the signal comes right behind that system call. Nothing in
+// siginfo tells it from what guest code sends, and without memory for siginfo the kernel drops it.
+bool IsHostAbort(const void* context) {
+#if defined(__x86_64__)
+  const greg_t* regs = static_cast<const ucontext_t*>(context)->uc_mcontext.gregs;
+  const auto pc = static_cast<uintptr_t>(regs[REG_RIP]);
+  if (g_host_abort.Contains(pc)) {
+    return true;
+  }
+  if (g_host_linker.Contains(pc)) {
+    // The arguments of tgkill or rt_tgsigqueueinfo.
+    return regs[REG_RDI] == GetpidSyscall() && regs[REG_RSI] == GettidSyscall() &&
+           regs[REG_RDX] == SIGABRT;
+  }
+  // The system call is in abort() itself, except in Android 11, which calls syscall() there. That
+  // one has no stack frame. glibc only runs tests here. It has some functions in between.
+#if defined(__BIONIC__)
+  constexpr int kStackWords = 1;
+#else
+  constexpr int kStackWords = 64;
+#endif
+  const auto* stack = reinterpret_cast<const uintptr_t*>(regs[REG_RSP]);
+  return std::any_of(
+      stack, stack + kStackWords, [](uintptr_t word) { return g_host_abort.Contains(word); });
+#else
+#error "Unsupported host arch"
+#endif
+}
+
+// A failed check of the translator or of other host code. It is reported by the host, and not by
+// guest code that may need what is broken. The signal comes again as soon as this handler is done,
+// so the host's own handler finds the context of abort(). This takes no lock.
+void PassAbortToHost(siginfo_t* info) {
+  static std::atomic<pid_t> g_last_tid = 0;
+  const pid_t tid = GettidSyscall();
+  // If the host's handler leads back to here, end the process without it.
+  if (g_last_tid.exchange(tid) == tid) {
+    HostStructSigaction default_action{};
+    default_action.sa_handler = SIG_DFL;
+    HostSigaction(SIGABRT, &default_action, nullptr);
+  } else {
+    HostSigaction(SIGABRT, &GuestSignalAction::GetHostAbortAction(), nullptr);
+  }
+  // With SA_NODEFER from the guest it would come right here. The end of this handler unblocks it.
+  HostSigset mask{};
+  HostSigaddset(&mask, SIGABRT);
+  RTSigprocmaskSyscallOrDie(SIG_BLOCK, &mask, nullptr);
+  syscall(SYS_rt_tgsigqueueinfo, GetpidSyscall(), tid, SIGABRT, info);
+}
+
+void HandleHostAbort(int sig, siginfo_t* info, void* context) {
+  if (IsHostAbort(context)) {
+    PassAbortToHost(info);
+    return;
+  }
+  HandleHostSignal(sig, info, context);
+}
+
+void IgnoreHostAbort(int /*sig*/, siginfo_t* info, void* context) {
+  if (IsHostAbort(context)) {
+    PassAbortToHost(info);
+  }
+}
+#endif
+// endregion
+
 bool IsReservedSignal(int signal) {
   switch (signal) {
     // Disallow guest action for SIGABRT to simplify debugging (b/32167022).
@@ -656,6 +772,11 @@ void InitGuestSignalHandling() {
 
   // Let crash reporter memorize the original sigactions before we redefine them.
   InitCrashReporter();
+  // region digitalis
+#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
+  FindHostAbort();
+#endif
+  // endregion
 
   // For some signals we want to call HandleFatalSignal if there is no custom guest signal handler
   // installed. But we also want HandleHostSignal to run first to try and restore consistent guest
@@ -919,7 +1040,10 @@ bool GuestThread::ProcessPendingSignalsImpl([[maybe_unused]] bool from_dispatche
     if (!sent || !sa || sa->guest_sa_sigaction == kFatalGuestHandlerStub) {
       ConvertHostSiginfoToGuest(signal_info, state_);
     }
-    if (sa && sa->guest_sa_sigaction == kFatalGuestHandlerStub) {
+    if (sa && sa->guest_sa_sigaction == Guest_SIG_IGN) {
+      // Only for SIGABRT. The guest ignores it since it got into the queue.
+      pending_signals_.FreeSignal(signal_info);
+    } else if (sa && sa->guest_sa_sigaction == kFatalGuestHandlerStub) {
       // InitGuestSignalHandling claims SIGSEGV/SIGILL/SIGBUS/SIGFPE with this
       // stub so that HandleHostSignal runs first and restores a consistent
       // guest CPU state before the crash is reported. The stub is the address
@@ -987,7 +1111,12 @@ bool GuestThread::ProcessPendingSignalsImpl([[maybe_unused]] bool from_dispatche
             "  SP=%p", (void*)sp_val);
       }
 
-      ::signal(signo, SIG_DFL);
+      if (signo == SIGABRT) {
+        // The host reports it. Some handler of the host that calls ours may still be there.
+        HostSigaction(SIGABRT, &GuestSignalAction::GetHostAbortAction(), nullptr);
+      } else {
+        ::signal(signo, SIG_DFL);
+      }
       raise(signo);
     }
 #else
@@ -1027,13 +1156,11 @@ bool SetGuestSignalHandler(int signal,
   // region digitalis
 #if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
   if (signal == SIGABRT) {
-    // The host keeps its own action, whatever the guest sets. So a failed check of the translator
-    // or of other host code is always reported, and not by guest code that may need what is broken.
-    // The guest's handler gets the signals that the guest sends, see RaiseAbortInGuest.
+    // Whatever the guest sets, a failed check of the translator or of other host code is reported.
     ScopedSignalBlocker signal_blocker;
     std::lock_guard<std::mutex> lock(*GetSignalActionsGuardMutex());
     GuestSignalAction& action = GetCurrentGuestThread()->GetSignalActionsTable()->at(signal - 1);
-    return action.ChangeGuestOnly(signal, act, old_act, error);
+    return action.ChangeAbort(act, HandleHostAbort, IgnoreHostAbort, old_act, error);
   }
 #endif
   // endregion
@@ -1053,21 +1180,6 @@ bool SetGuestSignalHandler(int signal,
 }
 
 // region digitalis
-#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
-bool RaiseAbortInGuest(GuestThread* thread, const siginfo_t& info) {
-  {
-    ScopedSignalBlocker blocked;
-    std::lock_guard<std::mutex> lock(*GetSignalActionsGuardMutex());
-    if (sigismember(blocked.old_mask(), SIGABRT) ||
-        thread->GetSignalActionsTable()->at(SIGABRT - 1).TryGetGuestAction() == nullptr) {
-      return false;
-    }
-  }
-  thread->EnqueueSignalFromHost(info, nullptr);
-  return true;
-}
-#endif
-
 #if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64) && defined(__x86_64__)
 bool GuestFaultsAreRecoverable() {
   // Without it, callers use the kernel. GetCurrentGuestThread could take more system calls than
@@ -1098,14 +1210,20 @@ void ClearGuestSignalHandlers(GuestThread* thread) {
   for (int signal = 1; signal <= Guest__KERNEL__NSIG; signal++) {
     GuestSignalAction& entry = thread->GetSignalActionsTable()->at(signal - 1);
     const Guest_sigaction* sa = entry.TryGetGuestAction();
+    const Guest_sigaction default_action{};
+    int error;
+    if (signal == SIGABRT) {
+      if (sa != nullptr && sa->guest_sa_sigaction != Guest_SIG_IGN) {
+        entry.ChangeAbort(&default_action, HandleHostAbort, IgnoreHostAbort, nullptr, &error);
+      }
+      continue;
+    }
     // The stub stands for the default action already. libsigchain has its own idea of the actions,
     // which a child that shares the memory must not change: there the handler stays.
     if (sa == nullptr || sa->guest_sa_sigaction == kFatalGuestHandlerStub ||
         BelongsToLibsigchain(signal)) {
       continue;
     }
-    const Guest_sigaction default_action{};
-    int error;
     if (!entry.Change(signal, &default_action, HandleHostSignal, nullptr, &error)) {
       TRACE("Clearing the handler of signal %d failed with error=%d", signal, error);
     }
