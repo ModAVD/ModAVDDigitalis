@@ -1445,15 +1445,21 @@ MachineReg HeavyOptimizerFrontend::FpSubnormalMask(FpRegister input, bool is_dou
   return tiny;
 }
 
-void HeavyOptimizerFrontend::RecordFpDenormalMask(MachineReg tiny, bool is_double, int lanes) {
-  Register mask = is_double ? std::get<0>(Gen<x86_64::MovmskpdRegXReg>(tiny))
-                            : std::get<0>(Gen<x86_64::MovmskpsRegXReg>(tiny));
-  if (lanes < (is_double ? 2 : 4)) {
-    mask = std::get<0>(GenInPlace<x86_64::AndlRegImm>(mask, (1 << lanes) - 1));
-  }
-  // Only a nonempty mask carries into IDC.
-  Register carry = std::get<0>(GenInPlace<x86_64::AddlRegImm>(mask, 127));
-  AccumulateFpExceptions(std::get<0>(GenInPlace<x86_64::AndlRegImm>(carry, 1 << 7)));
+// Only reached while IDC is clear. The first flushed input makes later
+// checks take SkipIfIdcSet until the guest writes FPSR again.
+void HeavyOptimizerFrontend::FinishIdcCheck(x86_64::Assembler::Condition cond,
+                                           Register flags,
+                                           MachineBasicBlock* done) {
+  auto* ir = builder_.ir();
+  auto* set = ir->NewBasicBlock();
+  set->MarkAsCold();
+  ir->AddEdge(builder_.bb(), set);
+  ir->AddEdge(builder_.bb(), done);
+  builder_.Gen<CondBranch>(cond, set, done, flags);
+  builder_.StartBasicBlock(set);
+  AccumulateFpExceptions(GetImm(1 << 7));
+  ir->AddEdge(set, done);
+  builder_.Gen<berberis::Branch>(done);
 }
 
 // Keep IDC out of the NZCV computation, which the compare fuser can
@@ -1489,9 +1495,10 @@ void HeavyOptimizerFrontend::RecordFpInputDenormals(uint8_t rn,
     auto other = FpSubnormalMask(GetVRegVector(rm, true), is_double);
     GenRaw<x86_64::PorXRegXReg>(any, other);
   }
-  RecordFpDenormalMask(any, is_double, lanes);
-  ir->AddEdge(builder_.bb(), next);
-  builder_.Gen<berberis::Branch>(next);
+  Register mask = is_double ? std::get<0>(Gen<x86_64::MovmskpdRegXReg>(any))
+                            : std::get<0>(Gen<x86_64::MovmskpsRegXReg>(any));
+  Register active = std::get<0>(Gen<x86_64::TestlRegImm>(mask, (1 << lanes) - 1));
+  FinishIdcCheck(x86_64::Assembler::Condition::kNotZero, active, next);
   builder_.StartBasicBlock(next);
 }
 
@@ -2362,13 +2369,8 @@ void HeavyOptimizerFrontend::EmitFcvtInteger(const Decoder::FpIntConvArgs& args,
   Register subnormal = std::get<0>(
       Gen<x86_64::CmpqRegReg>(adjusted, GetImm((uint64_t{2} << fraction) - 1)));
   if (use_sentinel) {
-    // DAZ already supplies signed zero. Record IDC without branching
-    // on the current lane; ROUND and CVTT both accept DAZ inputs.
-    Register idc = GetImm(0);
-    GenRaw<x86_64::CmovqRegReg>(Cond::kBelow, idc, GetImm(1 << 7), subnormal);
-    AccumulateFpExceptions(idc);
-    ir->AddEdge(builder_.bb(), direct);
-    builder_.Gen<berberis::Branch>(direct);
+    // DAZ already supplies signed zero to ROUND and CVTT.
+    FinishIdcCheck(Cond::kBelow, subnormal, direct);
   } else {
     auto* flush = ir->NewBasicBlock();
     flush->MarkAsCold();
@@ -11178,7 +11180,11 @@ HeavyOptimizerFrontend::FpRegister HeavyOptimizerFrontend::EmitFcvtIntegerLanes(
   builder_.StartBasicBlock(check);
   const auto x = input.machine_reg();
   auto tiny = FpSubnormalMask(input, false);
-  RecordFpDenormalMask(tiny, false, 4);
+  // Raw-bit conversions still need signed subnormals cleared even when
+  // IDC was already set. Only a nonempty mask carries into IDC.
+  Register mask = std::get<0>(Gen<x86_64::MovmskpsRegXReg>(tiny));
+  Register carry = std::get<0>(GenInPlace<x86_64::AddlRegImm>(mask, 127));
+  AccumulateFpExceptions(std::get<0>(GenInPlace<x86_64::AndlRegImm>(carry, 1 << 7)));
   GenRaw<x86_64::PandnXRegXReg>(tiny, x);
   GenRaw<x86_64::MovdqaXRegXReg>(x, tiny);
   ir->AddEdge(builder_.bb(), normal);

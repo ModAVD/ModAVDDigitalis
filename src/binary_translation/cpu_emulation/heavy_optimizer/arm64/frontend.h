@@ -1294,7 +1294,7 @@ class HeavyOptimizerFrontend {
   [[nodiscard]] Register TestFpcr(int32_t bits);
   void SkipIfIdcSet(MachineBasicBlock* done);
   [[nodiscard]] MachineReg FpSubnormalMask(FpRegister input, bool is_double);
-  void RecordFpDenormalMask(MachineReg mask, bool is_double, int lanes);
+  void FinishIdcCheck(x86_64::Assembler::Condition cond, Register flags, MachineBasicBlock* done);
   void AccumulateFpExceptions(Register bits);
   void RecordFpInputDenormals(uint8_t rn, uint8_t rm, bool is_double, int lanes);
   void EmitFpCompare(FpRegister n, FpRegister m, bool is_double, bool signal_nans);
