@@ -55,7 +55,8 @@ namespace berberis {
 // that all threads share slow for good. Pairs, and a loop back to the load-exclusive from between
 // the two (which ends a region of the lite translator), count as somebody who cares. That is always
 // correct, just slower.
-//// It leaves one gap, once in the life of an entry, for store-exclusives that have seen the 0 and
+//
+// It leaves one gap, once in the life of an entry, for store-exclusives that have seen the 0 and
 // are suspended right there while somebody starts to care: two of them can still change the value
 // and change it back unnoticed, and one can write the same value again.
 //
