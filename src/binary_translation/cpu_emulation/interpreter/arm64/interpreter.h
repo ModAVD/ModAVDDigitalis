@@ -4999,23 +4999,23 @@ class Interpreter {
               case Decoder::AdvSimdThreeSameOpcode::kFdivV: r = FpNaNResult(a / b, {a, b}); break;
               // FP compare: result is all-ones (bit pattern) on TRUE, zero on FALSE.
               case Decoder::AdvSimdThreeSameOpcode::kFcmeqV: {
-                uint64_t bits = (a == b) ? ~uint64_t{0} : 0;
+                uint64_t bits = FpCompareMask(a, b, FpPredicate::kEqual);
                 memcpy(&r, &bits, 8); break;
               }
               case Decoder::AdvSimdThreeSameOpcode::kFcmgeV: {
-                uint64_t bits = (a >= b) ? ~uint64_t{0} : 0;
+                uint64_t bits = FpCompareMask(a, b, FpPredicate::kGreaterEqual);
                 memcpy(&r, &bits, 8); break;
               }
               case Decoder::AdvSimdThreeSameOpcode::kFcmgtV: {
-                uint64_t bits = (a > b) ? ~uint64_t{0} : 0;
+                uint64_t bits = FpCompareMask(a, b, FpPredicate::kGreater);
                 memcpy(&r, &bits, 8); break;
               }
               case Decoder::AdvSimdThreeSameOpcode::kFacgeV: {
-                uint64_t bits = (std::fabs(a) >= std::fabs(b)) ? ~uint64_t{0} : 0;
+                uint64_t bits = FpCompareMask(std::fabs(a), std::fabs(b), FpPredicate::kGreaterEqual);
                 memcpy(&r, &bits, 8); break;
               }
               case Decoder::AdvSimdThreeSameOpcode::kFacgtV: {
-                uint64_t bits = (std::fabs(a) > std::fabs(b)) ? ~uint64_t{0} : 0;
+                uint64_t bits = FpCompareMask(std::fabs(a), std::fabs(b), FpPredicate::kGreater);
                 memcpy(&r, &bits, 8); break;
               }
               case Decoder::AdvSimdThreeSameOpcode::kFabdV:
@@ -5052,23 +5052,23 @@ class Interpreter {
                 r = FminnmScalar<float>(a, b); break;
               case Decoder::AdvSimdThreeSameOpcode::kFdivV: r = FpNaNResult(a / b, {a, b}); break;
               case Decoder::AdvSimdThreeSameOpcode::kFcmeqV: {
-                uint32_t bits = (a == b) ? 0xFFFFFFFFu : 0;
+                uint32_t bits = FpCompareMask(a, b, FpPredicate::kEqual);
                 memcpy(&r, &bits, 4); break;
               }
               case Decoder::AdvSimdThreeSameOpcode::kFcmgeV: {
-                uint32_t bits = (a >= b) ? 0xFFFFFFFFu : 0;
+                uint32_t bits = FpCompareMask(a, b, FpPredicate::kGreaterEqual);
                 memcpy(&r, &bits, 4); break;
               }
               case Decoder::AdvSimdThreeSameOpcode::kFcmgtV: {
-                uint32_t bits = (a > b) ? 0xFFFFFFFFu : 0;
+                uint32_t bits = FpCompareMask(a, b, FpPredicate::kGreater);
                 memcpy(&r, &bits, 4); break;
               }
               case Decoder::AdvSimdThreeSameOpcode::kFacgeV: {
-                uint32_t bits = (std::fabs(a) >= std::fabs(b)) ? 0xFFFFFFFFu : 0;
+                uint32_t bits = FpCompareMask(std::fabs(a), std::fabs(b), FpPredicate::kGreaterEqual);
                 memcpy(&r, &bits, 4); break;
               }
               case Decoder::AdvSimdThreeSameOpcode::kFacgtV: {
-                uint32_t bits = (std::fabs(a) > std::fabs(b)) ? 0xFFFFFFFFu : 0;
+                uint32_t bits = FpCompareMask(std::fabs(a), std::fabs(b), FpPredicate::kGreater);
                 memcpy(&r, &bits, 4); break;
               }
               case Decoder::AdvSimdThreeSameOpcode::kFabdV:
@@ -5440,27 +5440,16 @@ class Interpreter {
   //
   void FpCompare(const Decoder::FpCompareArgs& args) {
     CHECK(!exception_raised_);
-    auto compare = [&](auto n, auto m) {
-      if (std::isnan(n) || std::isnan(m)) {
-        if (args.signal_nans) {
-          state_->cpu.emulated_fpsr |= 1u;  // FCMPE: IOC even for a quiet NaN.
-        } else {
-          FpProcessNaNs({n, m});  // FCMP: IOC only for a signaling NaN.
-        }
-        return kFlagsFpUnordered;
-      }
-      if (n == m) return kFlagsFpEqual;
-      return n < m ? kFlagsFpLess : kFlagsFpGreater;
-    };
-
     const auto n = state_->cpu.v[args.rn];
     const auto m = args.with_zero ? 0 : state_->cpu.v[args.rm];
     if (args.ftype == 0b00) {
-      state_->cpu.flags = compare(std::bit_cast<float>(static_cast<uint32_t>(n)),
-                                  std::bit_cast<float>(static_cast<uint32_t>(m)));
+      state_->cpu.flags = FpCompareValues(
+          std::bit_cast<float>(static_cast<uint32_t>(n)),
+          std::bit_cast<float>(static_cast<uint32_t>(m)), args.signal_nans);
     } else if (args.ftype == 0b01) {
-      state_->cpu.flags = compare(std::bit_cast<double>(static_cast<uint64_t>(n)),
-                                  std::bit_cast<double>(static_cast<uint64_t>(m)));
+      state_->cpu.flags = FpCompareValues(
+          std::bit_cast<double>(static_cast<uint64_t>(n)),
+          std::bit_cast<double>(static_cast<uint64_t>(m)), args.signal_nans);
     } else if (args.ftype == 0b11) {
       using Result = half_compare::Result;
       switch (half_compare::Compare(static_cast<uint16_t>(n),
@@ -5614,22 +5603,11 @@ class Interpreter {
       case Decoder::AdvSimdScalarTwoRegMiscOpcode::kFcmeqZero:
       case Decoder::AdvSimdScalarTwoRegMiscOpcode::kFcmleZero:
       case Decoder::AdvSimdScalarTwoRegMiscOpcode::kFcmltZero: {
-        using O = Decoder::AdvSimdScalarTwoRegMiscOpcode;
-        bool is_double = (args.size & 1) != 0;
-        double x;  // FP32 -> FP64 is exact, so the comparison is the same
-        if (is_double) {
-          memcpy(&x, &src, sizeof(x));
+        if (args.size & 1) {
+          result = FpCompareZeroMask(std::bit_cast<double>(static_cast<uint64_t>(src)), args.opcode);
         } else {
-          float f;
-          memcpy(&f, &src, sizeof(f));
-          x = f;
+          result = FpCompareZeroMask(std::bit_cast<float>(static_cast<uint32_t>(src)), args.opcode);
         }
-        bool c = args.opcode == O::kFcmgtZero   ? x > 0.0
-                 : args.opcode == O::kFcmgeZero ? x >= 0.0
-                 : args.opcode == O::kFcmeqZero ? x == 0.0
-                 : args.opcode == O::kFcmleZero ? x <= 0.0
-                                                : x < 0.0;
-        result = c ? (is_double ? ~uint64_t{0} : uint64_t{0xffffffff}) : 0;
         break;
       }
       case Decoder::AdvSimdScalarTwoRegMiscOpcode::kSuqadd:
@@ -5820,15 +5798,15 @@ class Interpreter {
               break;
             }
             case Decoder::AdvSimdScalarThreeSameOpcode::kFcmgt:
-              r64 = (a > b) ? 0xFFFFFFFFFFFFFFFFULL : 0; break;
+              r64 = FpCompareMask(a, b, FpPredicate::kGreater); break;
             case Decoder::AdvSimdScalarThreeSameOpcode::kFcmge:
-              r64 = (a >= b) ? 0xFFFFFFFFFFFFFFFFULL : 0; break;
+              r64 = FpCompareMask(a, b, FpPredicate::kGreaterEqual); break;
             case Decoder::AdvSimdScalarThreeSameOpcode::kFcmeq:
-              r64 = (a == b) ? 0xFFFFFFFFFFFFFFFFULL : 0; break;
+              r64 = FpCompareMask(a, b, FpPredicate::kEqual); break;
             case Decoder::AdvSimdScalarThreeSameOpcode::kFacgt:
-              r64 = (std::fabs(a) > std::fabs(b)) ? 0xFFFFFFFFFFFFFFFFULL : 0; break;
+              r64 = FpCompareMask(std::fabs(a), std::fabs(b), FpPredicate::kGreater); break;
             case Decoder::AdvSimdScalarThreeSameOpcode::kFacge:
-              r64 = (std::fabs(a) >= std::fabs(b)) ? 0xFFFFFFFFFFFFFFFFULL : 0; break;
+              r64 = FpCompareMask(std::fabs(a), std::fabs(b), FpPredicate::kGreaterEqual); break;
             case Decoder::AdvSimdScalarThreeSameOpcode::kFrecps: {
               double d = FrecpsScalar<double>(a, b);
               memcpy(&r64, &d, sizeof(r64));
@@ -5859,15 +5837,15 @@ class Interpreter {
               break;
             }
             case Decoder::AdvSimdScalarThreeSameOpcode::kFcmgt:
-              r32 = (a > b) ? 0xFFFFFFFFu : 0; break;
+              r32 = FpCompareMask(a, b, FpPredicate::kGreater); break;
             case Decoder::AdvSimdScalarThreeSameOpcode::kFcmge:
-              r32 = (a >= b) ? 0xFFFFFFFFu : 0; break;
+              r32 = FpCompareMask(a, b, FpPredicate::kGreaterEqual); break;
             case Decoder::AdvSimdScalarThreeSameOpcode::kFcmeq:
-              r32 = (a == b) ? 0xFFFFFFFFu : 0; break;
+              r32 = FpCompareMask(a, b, FpPredicate::kEqual); break;
             case Decoder::AdvSimdScalarThreeSameOpcode::kFacgt:
-              r32 = (std::fabs(a) > std::fabs(b)) ? 0xFFFFFFFFu : 0; break;
+              r32 = FpCompareMask(std::fabs(a), std::fabs(b), FpPredicate::kGreater); break;
             case Decoder::AdvSimdScalarThreeSameOpcode::kFacge:
-              r32 = (std::fabs(a) >= std::fabs(b)) ? 0xFFFFFFFFu : 0; break;
+              r32 = FpCompareMask(std::fabs(a), std::fabs(b), FpPredicate::kGreaterEqual); break;
             case Decoder::AdvSimdScalarThreeSameOpcode::kFrecps: {
               float f = FrecpsScalar<float>(a, b);
               memcpy(&r32, &f, sizeof(r32));
@@ -6591,32 +6569,14 @@ class Interpreter {
           for (uint8_t i = 0; i < fp_count; i++) {
             float f;
             memcpy(&f, reinterpret_cast<const uint8_t*>(&src) + i * 4, 4);
-            bool cond;
-            switch (args.opcode) {
-              case Decoder::AdvSimdTwoRegMiscOpcode::kFcmgtZero: cond = (f >  0.0f); break;
-              case Decoder::AdvSimdTwoRegMiscOpcode::kFcmgeZero: cond = (f >= 0.0f); break;
-              case Decoder::AdvSimdTwoRegMiscOpcode::kFcmeqZero: cond = (f == 0.0f); break;
-              case Decoder::AdvSimdTwoRegMiscOpcode::kFcmleZero: cond = (f <= 0.0f); break;
-              case Decoder::AdvSimdTwoRegMiscOpcode::kFcmltZero: cond = (f <  0.0f); break;
-              default: cond = false; break;
-            }
-            uint32_t r = cond ? uint32_t{0xFFFFFFFF} : uint32_t{0};
+            uint32_t r = FpCompareZeroMask(f, args.opcode);
             memcpy(reinterpret_cast<uint8_t*>(&result) + i * 4, &r, 4);
           }
         } else {
           for (uint8_t i = 0; i < 2; i++) {
             double d;
             memcpy(&d, reinterpret_cast<const uint8_t*>(&src) + i * 8, 8);
-            bool cond;
-            switch (args.opcode) {
-              case Decoder::AdvSimdTwoRegMiscOpcode::kFcmgtZero: cond = (d >  0.0); break;
-              case Decoder::AdvSimdTwoRegMiscOpcode::kFcmgeZero: cond = (d >= 0.0); break;
-              case Decoder::AdvSimdTwoRegMiscOpcode::kFcmeqZero: cond = (d == 0.0); break;
-              case Decoder::AdvSimdTwoRegMiscOpcode::kFcmleZero: cond = (d <= 0.0); break;
-              case Decoder::AdvSimdTwoRegMiscOpcode::kFcmltZero: cond = (d <  0.0); break;
-              default: cond = false; break;
-            }
-            uint64_t r = cond ? uint64_t{0xFFFFFFFFFFFFFFFFULL} : uint64_t{0};
+            uint64_t r = FpCompareZeroMask(d, args.opcode);
             memcpy(reinterpret_cast<uint8_t*>(&result) + i * 8, &r, 8);
           }
         }
@@ -9473,22 +9433,54 @@ class Interpreter {
     return a * b;
   }
 
-  // FRECPS scalar semantics: (2.0 - a*b), used as a Newton-Raphson refinement
-  // step after FRECPE.  Per ARM ARM C7.2.151 FRECPS:
-  //   - if either operand is NaN, the default NaN is returned
-  //   - if exactly one operand is ±0 and the other is ±inf, result is +2.0
-  //     (unsigned — unlike FMULX which preserves XOR sign)
-  //   - otherwise: FPRecipStepFused = FMA(-a, b, 2.0)  (single rounding)
-  template <typename FpType>
-  static FpType FrecpsScalar(FpType a, FpType b) {
-    if (std::isnan(a) || std::isnan(b)) {
-      return std::numeric_limits<FpType>::quiet_NaN();
+  // FPRecipStepFused negates the first operand before processing NaNs.
+  // Test 0 * infinity after input flushing, before an FMA could set IOC.
+  template <typename F>
+  F FrecpsScalar(F a, F b) {
+    FpCheckFlushedInputs({a, b});
+    a = FpFlushInput(a);
+    b = FpFlushInput(b);
+    if (std::isnan(a) || std::isnan(b)) return FpProcessNaNs({-a, b});
+    if ((a == 0 && std::isinf(b)) || (std::isinf(a) && b == 0)) return F{2};
+    return HostFma(-a, b, F{2});
+  }
+
+  // FCMEQ and FCMP are quiet comparisons. Ordered mask comparisons
+  // and FCMPE report any NaN, even a quiet one. Record flushed inputs
+  // before deciding the relation, including an unordered comparison.
+  template <typename F>
+  uint16_t FpCompareValues(F n, F m, bool signal_nans) {
+    FpCheckFlushedInputs({n, m});
+    if (std::isnan(n) || std::isnan(m)) {
+      if (signal_nans) state_->cpu.emulated_fpsr |= 1u;
+      else FpProcessNaNs({n, m});
+      return kFlagsFpUnordered;
     }
-    if ((a == FpType{0} && std::isinf(b)) ||
-        (std::isinf(a) && b == FpType{0})) {
-      return FpType{2};
-    }
-    return HostFma(-a, b, FpType{2});
+    n = FpFlushInput(n);
+    m = FpFlushInput(m);
+    if (n == m) return kFlagsFpEqual;
+    return n < m ? kFlagsFpLess : kFlagsFpGreater;
+  }
+
+  enum class FpPredicate { kEqual, kGreater, kGreaterEqual };
+
+  template <typename F>
+  FpBitsOf<F> FpCompareMask(F n, F m, FpPredicate op) {
+    const bool eq = op == FpPredicate::kEqual;
+    const auto flags = FpCompareValues(n, m, /*signal_nans=*/!eq);
+    const bool match = eq ? flags == kFlagsFpEqual
+                          : flags == kFlagsFpGreater ||
+                                (op == FpPredicate::kGreaterEqual && flags == kFlagsFpEqual);
+    return match ? ~FpBitsOf<F>{0} : 0;
+  }
+
+  template <typename F, typename Op>
+  FpBitsOf<F> FpCompareZeroMask(F value, Op op) {
+    if (op == Op::kFcmeqZero) return FpCompareMask(value, F{0}, FpPredicate::kEqual);
+    const bool reverse = op == Op::kFcmltZero || op == Op::kFcmleZero;
+    const bool inclusive = op == Op::kFcmleZero || op == Op::kFcmgeZero;
+    const auto test = inclusive ? FpPredicate::kGreaterEqual : FpPredicate::kGreater;
+    return reverse ? FpCompareMask(F{0}, value, test) : FpCompareMask(value, F{0}, test);
   }
 
   // FPRSqrtStepFused negates the first operand before processing NaNs.
