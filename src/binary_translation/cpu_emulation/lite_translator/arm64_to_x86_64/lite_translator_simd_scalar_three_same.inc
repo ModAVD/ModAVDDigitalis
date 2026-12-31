@@ -65,14 +65,20 @@
     auto* done = as_.MakeLabel();
     splat(result, 0x40000000, 0x4000000000000000ULL);
     splat(bits, 0x7f800000, 0x7ff0000000000000ULL);
-    auto nonfinite = [&](SimdRegister mask, SimdRegister x) {
-      as_.Movdqa(mask, x);
-      as_.Pand(mask, bits);
-      as_.Pcmpeqd(mask, bits);  // MOVMSKPD observes the high dword only.
+    auto classify = [&](SimdRegister x) {
+      as_.Pand(x, bits);
+      as_.Pcmpeqd(x, bits);  // MOVMSKPD observes the high dword only.
     };
-    nonfinite(a, n);
-    if (rn != rm) {
-      nonfinite(b, m);
+    as_.Movdqa(a, n);
+    if (rn != rm && bytes < 16) {
+      // The loads zeroed all bytes outside the active lanes.
+      if (bytes == 4) as_.Punpckldq(a, m);
+      else as_.Punpcklqdq(a, m);
+    }
+    classify(a);
+    if (rn != rm && bytes == 16) {
+      as_.Movdqa(b, m);
+      classify(b);
       as_.Por(a, b);
     }
     if (is_double) as_.Movmskpd(tmp, a);

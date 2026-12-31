@@ -13801,7 +13801,13 @@ void HeavyOptimizerFrontend::AdvSimdScalarThreeSame(const Decoder::AdvSimdScalar
     if (args.opcode == ScOp::kFrecps || args.opcode == ScOp::kFrsqrts) {
       FpRegister result = EmitFpStep(
           args.rn, args.rm, is_double, /*is_scalar=*/true, args.opcode == ScOp::kFrsqrts);
-      SetVRegScalar(args.rd, result, is_double);
+      if (args.opcode == ScOp::kFrecps) {
+        // The scalar 2.0 memory load zeros the other lanes. The 231 FMA
+        // preserves them and the NaN selection only changes lane zero.
+        SetVRegFull(args.rd, result, true);
+      } else {
+        SetVRegScalar(args.rd, result, is_double);
+      }
       return;
     }
     // Load Vn/Vm full into private temps; only lane 0 matters.
@@ -17673,6 +17679,8 @@ HeavyOptimizerFrontend::FpRegister HeavyOptimizerFrontend::EmitFpStep(uint8_t rn
                                                                       bool is_scalar,
                                                                       bool is_rsqrt,
                                                                       bool q) {
+  const int active = is_scalar ? 1 : (is_double || !q ? 2 : 4);
+  if (!is_rsqrt) RecordFpInputDenormals(rn, rm, is_double, active);
   const void* table = is_double ? (is_rsqrt ? static_cast<const void*>(&kFrsqrtsTable<double>)
                                             : &kFrecpsTable<double>)
                                 : (is_rsqrt ? static_cast<const void*>(&kFrsqrtsTable<float>)
@@ -17680,10 +17688,10 @@ HeavyOptimizerFrontend::FpRegister HeavyOptimizerFrontend::EmitFpStep(uint8_t rn
   Register base = GetImm(reinterpret_cast<uintptr_t>(table));
   // The tables for both types have the same layout.
   using Table = FpStepTable<float>;
-  auto constant = [&](size_t offset) {
+  auto constant = [&](size_t offset, bool packed = false) {
     MachineReg value = AllocTempSimdReg().machine_reg();
     const x86_64::MemoryOperand lanes{.base = base, .disp = static_cast<int32_t>(offset)};
-    if (!is_scalar) {
+    if (!is_scalar || packed) {
       GenRaw<x86_64::MovdqaXRegOp>(value, lanes);
     } else if (is_double) {
       GenRaw<x86_64::MovsdXRegOp>(value, lanes);
@@ -17705,16 +17713,12 @@ HeavyOptimizerFrontend::FpRegister HeavyOptimizerFrontend::EmitFpStep(uint8_t rn
     GenRaw<x86_64::MovdqaXRegXReg>(dst, mask);
   };
 
-  const int active = is_scalar ? 1 : (is_double || !q ? 2 : 4);
-  if (!is_rsqrt) RecordFpInputDenormals(rn, rm, is_double, active);
-  auto load = [&](uint8_t reg) {
-    return is_scalar && !is_rsqrt ? GetVRegScalar(reg, is_double).machine_reg()
-                                  : GetVRegVector(reg, q).machine_reg();
-  };
-  MachineReg n = load(rn);
-  MachineReg m = load(rm);
-  MachineReg result = constant(offsetof(Table, minuend));
+  // Keep full-width sources available for forwarding. Scalar FMA ignores
+  // the high lanes, and the packed NaN path clears them before use.
+  MachineReg n = GetVRegVector(rn, q).machine_reg();
+  MachineReg m = GetVRegVector(rm, q).machine_reg();
   if (is_rsqrt) {
+    MachineReg result = constant(offsetof(Table, minuend));
     // Handle NaNs, infinities and subnormals in the interpreter before
     // the FMA can raise an exception (notably for 0 * infinity). Adding
     // one exponent unit to |x| makes non-finites negative as signed bits.
@@ -17793,18 +17797,30 @@ HeavyOptimizerFrontend::FpRegister HeavyOptimizerFrontend::EmitFpStep(uint8_t rn
   };
   // A separate multiply to detect 0 * infinity would itself raise IOC
   // or lose precision. Classify the original exponents before the FMA.
-  auto exponent = constant(offsetof(Table, infinity));
-  auto nonfinite = [&](MachineReg x) {
-    auto mask = CopySimd(FpRegister{x}).machine_reg();
-    GenRaw<x86_64::PandXRegXReg>(mask, exponent);
-    GenRaw<x86_64::PcmpeqdXRegXReg>(mask, exponent);
-    return mask;
+  const bool pack = rn != rm && (is_scalar || !q);
+  auto suspect = CopySimd(FpRegister{n}).machine_reg();
+  if (pack) {
+    if (is_scalar && !is_double) GenRaw<x86_64::PunpckldqXRegXReg>(suspect, m);
+    else GenRaw<x86_64::PunpcklqdqXRegXReg>(suspect, m);
+  }
+  auto exponent = constant(offsetof(Table, infinity), /*packed=*/true);
+  auto classify = [&](MachineReg x) {
+    GenRaw<x86_64::PandXRegXReg>(x, exponent);
+    // MOVMSKPD observes only the high dword of each double.
+    GenRaw<x86_64::PcmpeqdXRegXReg>(x, exponent);
   };
-  auto suspect = nonfinite(n);
-  if (rn != rm) GenRaw<x86_64::PorXRegXReg>(suspect, nonfinite(m));
+  classify(suspect);
+  if (rn != rm && !pack) {
+    auto second = CopySimd(FpRegister{m}).machine_reg();
+    classify(second);
+    GenRaw<x86_64::PorXRegXReg>(suspect, second);
+  }
   Register mask = is_double ? std::get<0>(Gen<x86_64::MovmskpdRegXReg>(suspect))
                             : std::get<0>(Gen<x86_64::MovmskpsRegXReg>(suspect));
-  Register flags = std::get<0>(Gen<x86_64::TestlRegImm>(mask, (1 << active) - 1));
+  // Load the minuend after the exponent temporaries die, before either FMA.
+  MachineReg result = constant(offsetof(Table, minuend));
+  int tested = pack ? 2 * active : active;
+  Register flags = std::get<0>(Gen<x86_64::TestlRegImm>(mask, (1 << tested) - 1));
   auto* ir = builder_.ir();
   auto* hot = ir->NewBasicBlock();
   auto* cold = ir->NewBasicBlock();
@@ -17865,11 +17881,11 @@ HeavyOptimizerFrontend::FpRegister HeavyOptimizerFrontend::EmitFpStep(uint8_t rn
   auto payload = CopySimd(FpRegister{m}).machine_reg();
   select(payload, take_n, negated);
   GenRaw<x86_64::PorXRegXReg>(payload, quiet);
-  Register fpcr = std::get<0>(Gen<x86_64::MovlRegOp>(
-      {.base = x86_64::kMachineRegRBP, .disp = offsetof(ThreadState, cpu.cached_fpcr)}));
-  EmitCold(Cond::kNotZero, std::get<0>(Gen<x86_64::TestlRegImm>(fpcr, 1 << 25)), [&] {
+  EmitCold(Cond::kNotZero, TestFpcr(1 << 25), [&] {
     GenRaw<x86_64::MovdqaXRegXReg>(payload, constant(offsetof(Table, nan)));
   });
+  // The continuation after DN still belongs to the non-finite path.
+  builder_.bb()->MarkAsCold();
   GenRaw<x86_64::PorXRegXReg>(nan_n, nan_m);
   select(result, nan_n, payload);
   ir->AddEdge(builder_.bb(), done);
