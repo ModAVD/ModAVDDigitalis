@@ -9809,18 +9809,6 @@ class Interpreter {
     return a * b;
   }
 
-  // FPRecipStepFused negates the first operand before processing NaNs.
-  // Test 0 * infinity after input flushing, before an FMA could set IOC.
-  template <typename F>
-  F FrecpsScalar(F a, F b) {
-    FpCheckFlushedInputs({a, b});
-    a = FpFlushInput(a);
-    b = FpFlushInput(b);
-    if (std::isnan(a) || std::isnan(b)) return FpProcessNaNs({-a, b});
-    if ((a == 0 && std::isinf(b)) || (std::isinf(a) && b == 0)) return F{2};
-    return HostFma(-a, b, F{2});
-  }
-
   // FCMEQ and FCMP are quiet comparisons. Ordered mask comparisons
   // and FCMPE report any NaN, even a quiet one. Record flushed inputs
   // before deciding the relation, including an unordered comparison.
@@ -9857,6 +9845,23 @@ class Interpreter {
     const bool inclusive = op == Op::kFcmleZero || op == Op::kFcmgeZero;
     const auto test = inclusive ? FpPredicate::kGreaterEqual : FpPredicate::kGreater;
     return reverse ? FpCompareMask(F{0}, value, test) : FpCompareMask(value, F{0}, test);
+  }
+
+  // FPRecipStepFused negates the first operand before processing NaNs.
+  // Test 0 * infinity after input flushing, before an FMA could set IOC.
+  template <typename FpType>
+  FpType FrecpsScalar(FpType a, FpType b) {
+    FpCheckFlushedInputs({a, b});
+    a = FpFlushInput(a);
+    b = FpFlushInput(b);
+    if (std::isnan(a) || std::isnan(b)) {
+      return FpProcessNaNs({-a, b});
+    }
+    if ((a == FpType{0} && std::isinf(b)) ||
+        (std::isinf(a) && b == FpType{0})) {
+      return FpType{2};
+    }
+    return FpMulAdd(FpType{2}, -a, b);
   }
 
   // FPRSqrtStepFused negates the first operand before processing NaNs.
