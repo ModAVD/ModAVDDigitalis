@@ -11003,6 +11003,144 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, FmovImmHTwo) {
   EXPECT_HALF_CLEAN(state_, 0, 0x4000);  // 2.0h
 }
 
+// Exercise the same blocks in the interpreter and in both translators.
+// The full Q write ahead of an S or .2S use deliberately leaves dirty lanes.
+static bool RunFpFlagBlock(ThreadState* state, const uint32_t (&code)[3], int tier, uint32_t* fpsr) {
+  const auto pc = ToGuestAddr(code);
+  const auto end = pc + sizeof(code);
+  state->cpu.insn_addr = pc;
+  state->cpu.x[3] = 3;  // A missed CSEL must not reuse the previous result.
+  const auto saved = _mm_getcsr();
+  _mm_setcsr(HostMxcsrWithGuestFpcr(0x1f80, state->cpu.cached_fpcr));
+  bool ok = true;
+  if (tier == 0) {
+    for (int i = 0; i < 3; ++i) InterpretInsn(state);
+  } else if (tier == 1) {
+    MachineCode mc;
+    auto [success, stop] = TryLiteTranslateRegion(pc, &mc, {.end_pc = end, .allow_dispatch = false});
+    ok = success && stop == end;
+    if (ok) {
+      TranslationCache::GetInstance()->InvalidateGuestRange(pc, end + 4);
+      ScopedExecRegion exec(&mc);
+      TestingRunGeneratedCode(state, exec.get(), end);
+    }
+  } else {
+    ok = RunRegion(state, code, end) == end;
+  }
+  *fpsr = state->cpu.emulated_fpsr | GetHostFpsrFlags();
+  _mm_setcsr(saved);
+  return ok && state->cpu.insn_addr == end;
+}
+
+TEST_F(Arm64HeavyOptimizerFrontendTest, FpMasksAndReciprocalStepUseOnlyActiveLanes) {
+  constexpr uint32_t kSticky = (1u << 27) | 2;
+  constexpr uint32_t kFz = 1u << 24, kDn = 1u << 25;
+  constexpr uint64_t kPoison = 0x7f8000017f800001;
+  static constexpr struct {
+    uint32_t insn;
+    uint32_t control;
+    uint64_t n_lo, n_hi, m_lo, m_hi;
+    uint64_t lo, hi;
+    uint32_t flags;
+  } cases[] = {
+      // FRECPS negates its first operand before choosing the NaN.
+      {0x5e22fc20, 0, 0x7fc00000, kPoison, 0x3f800000, kPoison, 0xffc00000, 0, 0},
+      {0x5e22fc20, 0, 0xaaaaaaaa7fc00000, kPoison, 0xbbbbbbbb40000000, kPoison,
+       0xffc00000, 0, 0},
+      {0x5e22fc20, kDn, 0x7f800001, 0, 0, 0, 0x7fc00000, 0, 1},
+      {0x5e22fc20, kFz, 0x00800000, 0, 0x3f000000, 0, 0x40000000, 0, 0x10},
+      {0x5e62fc20, 0, 0x7ff8000000000000, kPoison, 0x4000000000000000, kPoison,
+       0xfff8000000000000, 0, 0},
+      {0x5e62fc20, kFz, 1, kPoison, 0x7ff0000000000000, kPoison,
+       0x4000000000000000, 0, 0x80},
+      {0x0e22fc20, kFz, 0x3f80000000000001, kPoison, 0x400000007f800000, kPoison,
+       0x40000000, 0, 0x80},
+      // A signaling second NaN wins over a quiet first NaN. The other
+      // lanes have 0 * Inf, an exact cancellation and a signaling first NaN.
+      {0x4e22fc20, 0, 0x7fc00123, 0xff8007893f800000, 0x7f8000007f800456,
+       0x3f80000040000000, 0x400000007fc00456, 0x7fc0078900000000, 1},
+      {0x4e62fc20, 0, 0x8000000000000000, 0x7ff8000000000123, 0xfff0000000000000,
+       0xfff0000000000456, 0x4000000000000000, 0xfff8000000000456, 1},
+      // FCMEQ is quiet, FCMGE and FACGT signal even for quiet NaNs.
+      {0x0e22e420, 0, 0x3f800000, kPoison, 0x800000003f800000, kPoison, UINT64_MAX, 0, 0},
+      {0x0e22e420, 0, 0x7fc00001, kPoison, 0, kPoison, 0xffffffff00000000, 0, 0},
+      {0x0e22e420, kFz, 0x000000017f800001, kPoison, 0x7fc01234, kPoison,
+       0xffffffff00000000, 0, 0x81},
+      {0x2ea0c820, kFz, 0x7fc0999980000001, kPoison, 0, 0, 0xffffffff, 0, 0x81},
+      {0x6ee2ec20, kFz, 1, 0xbff0000000000000, 0, 0, 0, UINT64_MAX, 0x80},
+  };
+  for (const auto& c : cases) {
+    const bool step = (c.insn & 0xfc00) == 0xfc00;
+    for (int tier = 0; tier < (step && !host_platform::kHasFMA ? 1 : 3); ++tier) {
+      for (bool overwrite : {false, true}) {
+        SCOPED_TRACE(::testing::Message() << std::hex << c.insn << " tier=" << tier
+                                          << " overwrite=" << overwrite);
+        static uint32_t code[3];
+        code[0] = 0x4ea41c81;  // MOV V1.16B, V4.16B
+        code[1] = c.insn;
+        code[2] = overwrite ? EorVec(true, 0, 4, 4) : CselX(3, 4, 5, kCondEq);
+        state_.cpu.flags = CPUState::kFlagZero;
+        state_.cpu.cached_fpcr = c.control;
+        state_.cpu.emulated_fpsr = kSticky;
+        state_.cpu.x[4] = 4;
+        state_.cpu.x[5] = 5;
+        SetV128(&state_, 4, c.n_lo, c.n_hi);
+        SetV128(&state_, 2, c.m_lo, c.m_hi);
+        SetV128(&state_, 0, UINT64_MAX, UINT64_MAX);
+        uint32_t fpsr;
+        ASSERT_TRUE(RunFpFlagBlock(&state_, code, tier, &fpsr));
+        EXPECT_EQ(VLo64(&state_, 0), overwrite ? 0 : c.lo);
+        EXPECT_EQ(VUpperHi64(&state_, 0), overwrite ? 0 : c.hi);
+        EXPECT_EQ(fpsr, kSticky | c.flags);
+        EXPECT_EQ(state_.cpu.flags, CPUState::kFlagZero);
+        EXPECT_EQ(state_.cpu.x[3], overwrite ? 3u : 4u);
+      }
+    }
+  }
+}
+
+TEST_F(Arm64HeavyOptimizerFrontendTest, ConditionalFpCompareRecordsOnlyExecutedInputs) {
+  constexpr uint32_t kFz = 1u << 24, kSticky = (1u << 27) | 2;
+  constexpr uint16_t kImm = CPUState::kFlagNegative | CPUState::kFlagCarry;
+  static constexpr struct {
+    uint32_t insn;
+    bool equal;
+    uint64_t n, m;
+    uint16_t nzcv;
+    uint32_t flags;
+  } cases[] = {
+      {0x1e622020, false, 1, 0, kFlagsFpEqual, 0x80},  // FCMP D1, D2
+      {0x1e202028, false, 0x7f8000013f800000, 1, kFlagsFpGreater, 0},  // FCMP S1, #0
+      {0x1e222030, false, 0x7fc00001, 1, kFlagsFpUnordered, 0x81},  // FCMPE S1, S2
+      {0x1e62042a, true, 1, 0, kFlagsFpEqual, 0x80},  // FCCMP D1, D2, #10, EQ
+      {0x1e62042a, false, 1, 0, kImm, 0},
+      {0x1e22043a, true, 1, 0x7fc00001, kFlagsFpUnordered, 0x81},  // FCCMPE S1, S2, #10, EQ
+      {0x1e22043a, false, 1, 0x7fc00001, kImm, 0},
+  };
+  for (const auto& c : cases) {
+    static uint32_t code[3];
+    code[0] = 0x4ea41c81;  // MOV V1.16B, V4.16B
+    code[1] = c.insn;
+    code[2] = CselX(3, 4, 5, kCondEq);
+    for (int tier = 0; tier < 3; ++tier) {
+      SCOPED_TRACE(::testing::Message() << std::hex << c.insn << " tier=" << tier
+                                        << " equal=" << c.equal);
+      state_.cpu.flags = c.equal ? CPUState::kFlagZero : 0;
+      state_.cpu.cached_fpcr = kFz;
+      state_.cpu.emulated_fpsr = kSticky;
+      state_.cpu.x[4] = 4;
+      state_.cpu.x[5] = 5;
+      SetV128(&state_, 4, c.n, UINT64_MAX);
+      SetV128(&state_, 2, c.m, UINT64_MAX);
+      uint32_t fpsr;
+      ASSERT_TRUE(RunFpFlagBlock(&state_, code, tier, &fpsr));
+      EXPECT_EQ(state_.cpu.flags, c.nzcv);
+      EXPECT_EQ(state_.cpu.x[3], (c.nzcv & CPUState::kFlagZero) ? 4u : 5u);
+      EXPECT_EQ(fpsr, kSticky | c.flags);
+    }
+  }
+}
+
 // --- FCMP / FCCMP FP16 ---
 TEST_F(Arm64HeavyOptimizerFrontendTest, HalfCompareFlushAndConsumeNzcv) {
   constexpr uint32_t kFz16 = 1u << 19;
@@ -14607,6 +14745,7 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, FrecpsScalarSZeroInf) {
 }
 TEST_F(Arm64HeavyOptimizerFrontendTest, FrecpsScalarSNaN) {
   if (!host_platform::kHasFMA) GTEST_SKIP() << "no FMA";
+  state_.cpu.cached_fpcr = 1u << 25;  // DN selects the positive default NaN.
   static const uint32_t code[] = {FrecpsScalar(false, 0, 1, 2)};
   SetV128(&state_, 1, 0xAAAAAAAA7FC00000ULL, 0xCCCCCCCCCCCCCCCCULL);
   SetV128(&state_, 2, 0xBBBBBBBB40000000ULL, 0xDDDDDDDDDDDDDDDDULL);

@@ -12099,8 +12099,9 @@ TEST_F(Arm64LiteTranslateRegionTest, FrecpsScalarDNegInfTimesZero) {
   EXPECT_FALSE(std::signbit(result));
 }
 
-// FRECPS NaN input (S): default qNaN, not the input NaN payload.
+// With FPCR.DN, FRECPS returns the positive default NaN.
 TEST_F(Arm64LiteTranslateRegionTest, FrecpsScalarSNaNInput) {
+  state_.cpu.cached_fpcr = 1u << 25;
   StoreScalarToV<float>(state_.cpu, 1, std::nanf(""));
   StoreScalarToV<float>(state_.cpu, 2, 1.0f);
   static const uint32_t code[] = {FrecpsScalarS(0, 1, 2)};
@@ -16226,9 +16227,9 @@ TEST_F(Arm64LiteTranslateRegionTest, FrecpsVec4SZeroTimesInfSaturation) {
   EXPECT_FLOAT_EQ(r[3], 2.0f);
 }
 
-// FRECPS .4S — NaN input must yield the default qNaN, not the saturation
-// constant.  Lanes mix NaN, saturation, and finite inputs.
+// FRECPS .4S with DN. Lanes mix NaN, saturation, and finite inputs.
 TEST_F(Arm64LiteTranslateRegionTest, FrecpsVec4SNaNInputDefaultsToQnan) {
+  state_.cpu.cached_fpcr = 1u << 25;
   const float inf = std::numeric_limits<float>::infinity();
   const float qnan_in = std::nanf("");
   StoreVec4S(state_.cpu, 1, qnan_in, 0.0f, 1.0f, 1.0f);
@@ -16241,6 +16242,8 @@ TEST_F(Arm64LiteTranslateRegionTest, FrecpsVec4SNaNInputDefaultsToQnan) {
   // Lane 0 / 3: NaN input -> default qNaN.
   EXPECT_TRUE(std::isnan(r[0]));
   EXPECT_TRUE(std::isnan(r[3]));
+  EXPECT_EQ(std::bit_cast<uint32_t>(r[0]), 0x7fc00000u);
+  EXPECT_EQ(std::bit_cast<uint32_t>(r[3]), 0x7fc00000u);
   // Lane 1: (0, inf) cross -> +2.0.
   EXPECT_FLOAT_EQ(r[1], 2.0f);
   // Lane 2: 2 - 1*1 = 1.
