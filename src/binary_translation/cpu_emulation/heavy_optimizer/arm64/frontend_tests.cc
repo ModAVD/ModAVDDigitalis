@@ -14735,6 +14735,29 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, SqrdmlahScalarS) {
 // S a=0x80000000 b=0x80000000 -> corner 0x7FFFFFFF; S SQRDMULH a=0x7FFFFFFF b=2
 // -> 2.
 
+TEST_F(Arm64HeavyOptimizerFrontendTest, ScalarSaturationQcOnlyFromLaneZero) {
+  // Both instructions produce the same endpoints for exact and saturated
+  // inputs. Poison the unused lanes with values that would saturate.
+  static const uint32_t code[] = {SqdmulhScalar(1, 1, 1, 2),
+                                  SqxtnScalar(false, 0, 0b10100, 3, 3)};
+  constexpr uint32_t kQc = 1u << 27;
+  for (uint32_t initial : {1u, 1u | kQc}) {
+    for (int sat = 0; sat < 3; ++sat) {
+      state_.cpu.emulated_fpsr = initial;
+      SetV128(&state_, 1, 0x8000800080008000ULL, 0x8000800080008000ULL);
+      SetV128(&state_, 2, 0x8000800080008000ULL + (sat != 1), 0x8000800080008000ULL);
+      SetV128(&state_, 3, 0x7fff7fff7fff007fULL + (sat == 2), 0x7fff7fff7fff7fffULL);
+      bool ok = false;
+      RunRegion(&state_, code, ToGuestAddr(code) + sizeof(code), &ok);
+      ASSERT_TRUE(ok);
+      EXPECT_EQ(state_.cpu.emulated_fpsr, initial | (sat ? kQc : 0u));
+      EXPECT_EQ(VLo64(&state_, 1), 0x7fffu);
+      EXPECT_EQ(VLo64(&state_, 3), 0x7fu);
+      EXPECT_EQ(VUpperHi64(&state_, 1) | VUpperHi64(&state_, 3), 0u);
+    }
+  }
+}
+
 // SQDMULH scalar H, INT16_MIN*INT16_MIN corner -> INT16_MAX (0x7FFF).
 TEST_F(Arm64HeavyOptimizerFrontendTest, SqdmulhScalarHCorner) {
   static const uint32_t code[] = {SqdmulhScalar(0b01, 0, 1, 2)};

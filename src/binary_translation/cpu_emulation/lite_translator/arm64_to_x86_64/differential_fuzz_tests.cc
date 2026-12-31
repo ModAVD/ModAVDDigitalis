@@ -1284,7 +1284,6 @@ TEST_F(Arm64DifferentialFuzz, ShiftByRegister) {
   EXPECT_EQ(compared, kIters);
 }
 
-// Translated code sets FPSR.QC for 64-bit lanes only.
 TEST_F(Arm64DifferentialFuzz, SaturatingAddSub) {
   Seed(0x5ADD5BULL);
   const int kIters = 3000 * FuzzScale();
@@ -1298,7 +1297,7 @@ TEST_F(Arm64DifferentialFuzz, SaturatingAddSub) {
     InitState in = RandomInit();
     FillShiftOperands([this] { return Rnd(); }, in.v);
     std::string desc;
-    Result r = RunDifferential(code, 1 + Rnd() % 3, in, /*compare_fpsr=*/only_64bit, &desc);
+    Result r = RunDifferential(code, 1 + Rnd() % 3, in, /*compare_fpsr=*/true, &desc);
     ASSERT_NE(r, kDiverge) << "iter " << iter << " " << desc;
     if (r == kMatch) compared++;
   }

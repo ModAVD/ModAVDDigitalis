@@ -377,6 +377,9 @@
           as_.Pcmpeqw(xm_corner, x_min);
           as_.Pand(xn_corner, xm_corner);
           as_.Pxor(xn, xn_corner);
+          // Only the low word of the corner mask can be set.
+          as_.Pslld(xn_corner, int8_t{16});
+          SetFpsrQcFromDwordMask(xn_corner, false);
           xmm_result = xn;
         } else {
           // SQDMULH .H via 32-bit reconstruction + arithmetic shift +
@@ -397,6 +400,12 @@
           // so word lanes 1..7 are 0 (PACKSSDW src2's 4 dwords map to dst
           // words 4..7).
           as_.Pxor(x_zero, x_zero);
+          // MIN * MIN is the only shifted product outside int16.
+          as_.Movdqa(x_high, x_low);
+          as_.Pslld(x_high, int8_t{16});
+          as_.Psrad(x_high, int8_t{16});
+          as_.Pcmpeqd(x_high, x_low);
+          SetFpsrQcFromDwordMask(x_high, false, /*mask_is_exact=*/true);
           as_.Packssdw(x_low, x_zero);
           xmm_result = x_low;
         }
@@ -441,49 +450,12 @@
       // Apply corner mask: INT32_MIN ^ 0xFFFFFFFF = INT32_MAX at lane 0;
       // corner is 0 at lanes 1..3 so no perturbation.
       as_.Pxor(xp, corner);
+      SetFpsrQcFromDwordMask(corner, false);
       as_.Movdqu({.base = Assembler::rbp, .disp = vd_off}, xp);
       return;
     }
-    // SQADD / UQADD / SQSUB / UQSUB scalar (B/H/S sizes).
-    //
-    // ARM ARM C7.2.282 / .284 / .317 / .319: the scalar single-lane forms
-    // saturate at width 8/16/32/64 selected by args.size.  Here we cover
-    // B (size=00), H (size=01), and S (size=10); D (size=11) bails to the
-    // interpreter (no direct SSE primitive for 64-bit saturating add/sub).
-    //
-    // Recipe per (op, size):
-    //   B/H — Pxor + Pinsrb/Pinsrw load Vn / Vm with lane 0 = source byte/
-    //         halfword and lanes 1.. = 0, then apply the matching
-    //         one-instruction saturating SSE op:
-    //
-    //       SQADD B  → PADDSB     (SSE2)
-    //       SQADD H  → PADDSW     (SSE2)
-    //       UQADD B  → PADDUSB    (SSE2)
-    //       UQADD H  → PADDUSW    (SSE2)
-    //       SQSUB B  → PSUBSB     (SSE2)
-    //       SQSUB H  → PSUBSW     (SSE2)
-    //       UQSUB B  → PSUBUSB    (SSE2)
-    //       UQSUB H  → PSUBUSW    (SSE2)
-    //
-    //         Saturating-arith on (0,0) yields 0, so lanes 1.. stay 0.
-    //
-    //   S — Movd loads Vn.s[0] / Vm.s[0] with dwords 1..3 zero-extended,
-    //       then runs the 32-bit signed/unsigned saturating recipe used by
-    //       the vector lowerings at lite_translator.h:4820-4845 (SQADD via
-    //       wrap-add + sign-bit XOR-blend), :4868-4879 (UQADD via PMAXUD +
-    //       PCMPEQD + POR), :4896-4918 (SQSUB via wrap-sub + sign-bit
-    //       XOR-blend), and :4940-4947 (UQSUB via PMINUD + PCMPEQD + PAND).
-    //       Lanes 1..3 are 0 throughout: 0±0=0 (no overflow), the recipes'
-    //       sign/cmp/and steps all produce 0 for zero inputs, so the
-    //       result has dwords 1..3 = 0 automatically.  A full-width Movdqu
-    //       then writes Vd with Vd[127:bits_local] = 0.
-    //
-    // Host features:
-    //   * B form: SSE4.1 (Pinsrb).
-    //   * H form: SSE2 baseline.
-    //   * S signed (SQADD/SQSUB): SSE2 baseline (Movd / Paddd / Psubd /
-    //     Pxor / Pand / Pcmpeqd / Psrad / Psrld).
-    //   * S unsigned (UQADD/UQSUB): SSE4.1 (Pmaxud / Pminud).
+    // Load lane zero only. Zero in both inputs leaves all unused lanes
+    // exact, including for unsigned subtraction.
     if (is_satarith_scalar_bhsd) {
       if (args.size == 0b00 && !host_platform::kHasSSE4_1) {
         success_ = false; return;
@@ -502,24 +474,19 @@
       SimdRegister xn = AllocTempSimdReg();
       SimdRegister xm = AllocTempSimdReg();
       if (!success()) { return; }
-      if (args.size == 0b00) {
+      if (args.size < 0b10) {
         as_.Pxor(xn, xn);
         as_.Pxor(xm, xm);
-        as_.Pinsrb(xn, {.base = Assembler::rbp, .disp = vn_off}, int8_t{0});
-        as_.Pinsrb(xm, {.base = Assembler::rbp, .disp = vm_off}, int8_t{0});
-        if (is_sqadd_scalar)      as_.Paddsb(xn, xm);
-        else if (is_uqadd_scalar) as_.Paddusb(xn, xm);
-        else if (is_sqsub_scalar) as_.Psubsb(xn, xm);
-        else                      as_.Psubusb(xn, xm);
-      } else if (args.size == 0b01) {
-        as_.Pxor(xn, xn);
-        as_.Pxor(xm, xm);
-        as_.Pinsrw(xn, {.base = Assembler::rbp, .disp = vn_off}, int8_t{0});
-        as_.Pinsrw(xm, {.base = Assembler::rbp, .disp = vm_off}, int8_t{0});
-        if (is_sqadd_scalar)      as_.Paddsw(xn, xm);
-        else if (is_uqadd_scalar) as_.Paddusw(xn, xm);
-        else if (is_sqsub_scalar) as_.Psubsw(xn, xm);
-        else                      as_.Psubusw(xn, xm);
+        if (args.size == 0) {
+          as_.Pinsrb(xn, {.base = Assembler::rbp, .disp = vn_off}, int8_t{0});
+          as_.Pinsrb(xm, {.base = Assembler::rbp, .disp = vm_off}, int8_t{0});
+        } else {
+          as_.Pinsrw(xn, {.base = Assembler::rbp, .disp = vn_off}, int8_t{0});
+          as_.Pinsrw(xm, {.base = Assembler::rbp, .disp = vm_off}, int8_t{0});
+        }
+        EmitSaturatingAddSub8Or16(xn, xm, args.size, /*q=*/false,
+                                  is_sqadd_scalar || is_uqadd_scalar,
+                                  is_sqadd_scalar || is_sqsub_scalar);
       } else if (args.size == 0b10) {  // S form (32-bit scalar)
         // Movd loads Vn.s[0] / Vm.s[0] into dword 0 and zero-extends dwords
         // 1..3 — this is the equivalent of the Pxor + Pinsr scrub used for
@@ -545,6 +512,7 @@
           as_.Pxor(t_ovf, xm);                         // t_ovf = ~(a ^ b).
           as_.Pand(t_ovf, t_sat);                      // t_ovf = ~(a^b)&(a^sum).
           as_.Psrad(t_ovf, int8_t{31});                // t_ovf = overflow mask.
+          SetFpsrQcFromDwordMask(t_ovf, false);
           as_.Psrad(xn, int8_t{31});                   // xn = -1 if a<0, 0 else.
           as_.Psrld(xm, int8_t{1});                    // xm = 0x7FFFFFFF.
           as_.Pxor(xn, xm);                            // xn = sat.
@@ -563,6 +531,7 @@
           as_.Pcmpeqd(t_save_a, xn);                   // -1 where no overflow.
           as_.Pcmpeqd(t_ones, t_ones);                 // t_ones = -1.
           as_.Pxor(t_save_a, t_ones);                  // invert: -1 where overflow.
+          SetFpsrQcFromDwordMask(t_save_a, false);
           as_.Por(xn, t_save_a);                       // saturate to UINT32_MAX.
         } else if (is_sqsub_scalar) {
           // 32-bit signed SQSUB: wrap-sub + sign-bit XOR-blend.
@@ -579,6 +548,7 @@
           as_.Pxor(t_sat, t_diff);                     // t_sat = a ^ diff.
           as_.Pand(t_ovf, t_sat);                      // t_ovf = (a^b)&(a^diff).
           as_.Psrad(t_ovf, int8_t{31});                // overflow mask.
+          SetFpsrQcFromDwordMask(t_ovf, false);
           as_.Psrad(xn, int8_t{31});                   // xn = -1 if a<0, 0 else.
           as_.Pcmpeqd(xm, xm);                         // xm = -1.
           as_.Psrld(xm, int8_t{1});                    // xm = 0x7FFFFFFF.
@@ -594,6 +564,7 @@
           as_.Movdqa(t_mask, xn);
           as_.Pminud(t_mask, xm);                      // t_mask = min(a,b).
           as_.Pcmpeqd(t_mask, xm);                     // -1 where a >= b.
+          SetFpsrQcFromDwordMask(t_mask, false, /*mask_is_exact=*/true);
           as_.Psubd(xn, xm);                           // xn = a - b (wrap).
           as_.Pand(xn, t_mask);                        // zero underflow lanes.
         }

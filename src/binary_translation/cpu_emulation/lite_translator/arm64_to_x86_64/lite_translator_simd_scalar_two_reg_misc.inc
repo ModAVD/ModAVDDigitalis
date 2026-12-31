@@ -22,6 +22,61 @@
 // Methods:
 //   AdvSimdScalarTwoRegMisc
 
+  // Narrow only the low lane. Compare at source width before truncating:
+  // an exact endpoint and a saturated result can have identical low bits.
+  void EmitScalarSaturatingNarrow(uint8_t rd,
+                                  uint8_t rn,
+                                  int src_bits,
+                                  bool signed_src,
+                                  bool signed_dst,
+                                  int8_t shift,
+                                  bool round) {
+    Register value = AllocTempReg();
+    Register bound = AllocTempReg();
+    Register result = AllocTempReg();
+    SimdRegister dst = AllocTempSimdReg();
+    if (!success()) return;
+    const int32_t off = VRegOffset(rn);
+    if (src_bits == 64) {
+      as_.Movq(value, {.base = Assembler::rbp, .disp = off});
+    } else if (src_bits == 32) {
+      if (signed_src) as_.Movsxlq(value, {.base = Assembler::rbp, .disp = off});
+      else as_.Movl(value, {.base = Assembler::rbp, .disp = off});
+    } else {
+      if (signed_src) as_.Movsxwq(value, {.base = Assembler::rbp, .disp = off});
+      else as_.Movzxwq(value, {.base = Assembler::rbp, .disp = off});
+    }
+    if (shift) {
+      // Shift first, then add the last bit shifted out. This also preserves
+      // the carry from rounding INT64_MAX or UINT64_MAX at shift 32.
+      if (round) as_.Xorl(bound, bound);
+      if (signed_src) as_.Sarq(value, shift);
+      else as_.Shrq(value, shift);
+      if (round) as_.Adcq(value, bound);
+    }
+
+    const int dst_bits = src_bits / 2;
+    const int64_t limit = int64_t{1} << (signed_dst ? dst_bits - 1 : dst_bits);
+    as_.Movq(result, value);
+    as_.Movq(bound, limit - 1);
+    as_.Cmpq(value, bound);
+    as_.Cmovq(signed_src ? Condition::kGreater : Condition::kAbove, result, bound);
+    if (signed_src) {
+      as_.Movq(bound, signed_dst ? -limit : int64_t{0});
+      as_.Cmpq(value, bound);
+      as_.Cmovq(Condition::kLess, result, bound);
+    }
+    auto* exact = as_.MakeLabel();
+    as_.Cmpq(value, result);
+    as_.Jcc(Condition::kEqual, *exact);
+    SetFpsrQc();
+    as_.Bind(exact);
+
+    if (dst_bits < 32) as_.Andl(result, (int32_t{1} << dst_bits) - 1);
+    as_.Movd(dst, result);
+    StoreVReg(rd, dst);
+  }
+
   //
   // AdvSimd scalar two-register-misc JIT dispatch.
   //
@@ -48,14 +103,8 @@
   // SQNEG share a GP-register lowering: sign-extend the source, NEG into
   // a paired temp; SQABS picks abs(x) via CMOVS, SQNEG unconditionally
   // uses the negated value; then CMP+CMOVZ saturates INT_MIN → INT_MAX
-  // (the single saturating input case for both ops).  SQXTN sign-extends
-  // the 2× lane src to int64 and clamps with two CMOV arms (CMOVG to
-  // INT_MAX_dst, CMOVL to INT_MIN_dst) before storing the dst-width
-  // result at lane 0.
-  //
-  // Other constituents of this dispatch class (SQXTUN/UQXTN
-  // scalar) bail to the interpreter via success_=false — they are
-  // JIT follow-ups; the interpreter handles them correctly today.
+  // (the single saturating input case for both ops). SQXTN, SQXTUN and
+  // UQXTN use the same clamp as the scalar narrowing shifts.
   void AdvSimdScalarTwoRegMisc(const Decoder::AdvSimdScalarTwoRegMiscArgs& args) {
     using Opcode = Decoder::AdvSimdScalarTwoRegMiscOpcode;
 
@@ -412,233 +461,16 @@
         return;
       }
 
-      case Opcode::kUqxtn: {
-        // UQXTN scalar: unsigned saturating extract narrow, single-lane.
-        // size: 00 → 8-bit dst from 16-bit src, 01 → 16-bit dst from 32-bit
-        // src, 10 → 32-bit dst from 64-bit src; size=11 is rejected by the
-        // decoder.  Per-lane semantics: clamp unsigned src to [0, UMAX_dst]
-        // and truncate to dst width.  Result is written to lane 0 of Vd with
-        // the upper bytes zeroed.  See
-        // Interpreter::AdvSimdScalarTwoRegMisc::kUqxtn for the reference
-        // semantics (matched by the host exec tests below).
-        //
-        // Strategy: load src zero-extended to uint64 at the 2× lane (src)
-        // width, then clamp with a single CMOV arm — CMOVA (unsigned above)
-        // against UMAX_dst.  Lower bound is implicit (zero-extended load
-        // produces a non-negative value).
-        const uint8_t sz = static_cast<uint8_t>(args.size & 0x3);
-        if (sz == 3) { success_ = false; return; }
-        int64_t uint_max;
-        switch (sz) {
-          case 0: uint_max = 0xFF;       break;  // UINT8_MAX
-          case 1: uint_max = 0xFFFF;     break;  // UINT16_MAX
-          default:
-            // sz == 2: dst is S (32-bit), src is D (64-bit).
-            uint_max = 0xFFFFFFFFLL; break;     // UINT32_MAX
-        }
-        Register src = AllocTempReg();
-        Register result = AllocTempReg();
-        Register bound = AllocTempReg();
-        SimdRegister xzero = AllocTempSimdReg();
-        if (src == no_register || result == no_register ||
-            bound == no_register || xzero == no_simd_register) {
-          success_ = false; return;
-        }
-        // Load src zero-extended to 64-bit, at the 2× lane src width.
-        switch (sz) {
-          case 0:
-            // src is H (16-bit).
-            as_.Movzxwq(src, {.base = Assembler::rbp, .disp = vn_off});
-            break;
-          case 1:
-            // src is S (32-bit).  Movl on a 64-bit dst zero-extends.
-            as_.Movl(src, {.base = Assembler::rbp, .disp = vn_off});
-            break;
-          default:
-            // src is D (64-bit); already zero-extended (full width).
-            as_.Movq(src, {.base = Assembler::rbp, .disp = vn_off});
-            break;
-        }
-        // result = src (CMOV may override below).
-        as_.Movq(result, src);
-        // Upper-bound clamp: if (unsigned) src > UMAX_dst, result = UMAX_dst.
-        as_.Movq(bound, uint_max);
-        as_.Cmpq(src, bound);
-        as_.Cmovq(Assembler::Condition::kAbove, result, bound);
-        // Zero Vd, then store result at lane 0 at the dst width.
-        as_.Pxor(xzero, xzero);
-        as_.Movdqu({.base = Assembler::rbp, .disp = vd_off}, xzero);
-        switch (sz) {
-          case 0:
-            as_.Movb({.base = Assembler::rbp, .disp = vd_off}, result);
-            break;
-          case 1:
-            as_.Movw({.base = Assembler::rbp, .disp = vd_off}, result);
-            break;
-          default:
-            as_.Movl({.base = Assembler::rbp, .disp = vd_off}, result);
-            break;
-        }
+      case Opcode::kUqxtn:
+      case Opcode::kSqxtn:
+      case Opcode::kSqxtun:
+        if (args.size == 3) { success_ = false; return; }
+        EmitScalarSaturatingNarrow(args.rd, args.rn, 16 << args.size,
+                                   args.opcode != Opcode::kUqxtn,
+                                   args.opcode == Opcode::kSqxtn,
+                                   /*shift=*/0, /*round=*/false);
         return;
-      }
 
-      case Opcode::kSqxtn: {
-        // SQXTN scalar: signed saturating extract narrow, single-lane.
-        // size: 00 → 8-bit dst from 16-bit src, 01 → 16-bit dst from 32-bit
-        // src, 10 → 32-bit dst from 64-bit src; size=11 is rejected by the
-        // decoder.  Per-lane semantics: clamp signed src to
-        // [INT_MIN_dst, INT_MAX_dst] and truncate to dst width.  Result is
-        // written to lane 0 of Vd with the upper bytes zeroed.  See
-        // Interpreter::AdvSimdScalarTwoRegMisc::kSqxtn for the reference
-        // semantics (matched by the host exec tests below).
-        //
-        // Strategy: load src sign-extended to int64 at the 2× lane (src)
-        // width, then clamp with two CMOV arms — CMOVG against INT_MAX_dst
-        // and CMOVL against INT_MIN_dst.  Movq imm64 between the CMP/CMOV
-        // pairs does not touch EFLAGS, so the second comparison sees the
-        // original src vs INT_MIN_dst correctly.  If src exceeds the
-        // positive bound, the CMOVG sets result=INT_MAX_dst and the
-        // subsequent CMOVL is harmless (src > INT_MAX_dst > INT_MIN_dst).
-        const uint8_t sz = static_cast<uint8_t>(args.size & 0x3);
-        if (sz == 3) { success_ = false; return; }
-        int64_t int_min;
-        int64_t int_max;
-        switch (sz) {
-          case 0: int_min = INT8_MIN;  int_max = INT8_MAX;  break;
-          case 1: int_min = INT16_MIN; int_max = INT16_MAX; break;
-          default:
-            // sz == 2: dst is S (32-bit), src is D (64-bit).
-            int_min = INT32_MIN; int_max = INT32_MAX; break;
-        }
-        Register src = AllocTempReg();
-        Register result = AllocTempReg();
-        Register bound = AllocTempReg();
-        SimdRegister xzero = AllocTempSimdReg();
-        if (src == no_register || result == no_register ||
-            bound == no_register || xzero == no_simd_register) {
-          success_ = false; return;
-        }
-        // Load src sign-extended to 64-bit, at the 2× lane src width.
-        switch (sz) {
-          case 0:
-            // src is H (16-bit).
-            as_.Movsxwq(src, {.base = Assembler::rbp, .disp = vn_off});
-            break;
-          case 1:
-            // src is S (32-bit).
-            as_.Movsxlq(src, {.base = Assembler::rbp, .disp = vn_off});
-            break;
-          default:
-            // src is D (64-bit); already signed at int64 width.
-            as_.Movq(src, {.base = Assembler::rbp, .disp = vn_off});
-            break;
-        }
-        // result = src (clamping arms may override below).
-        as_.Movq(result, src);
-        // Upper-bound clamp: if src > INT_MAX_dst, result = INT_MAX_dst.
-        as_.Movq(bound, int_max);
-        as_.Cmpq(src, bound);
-        as_.Cmovq(Assembler::Condition::kGreater, result, bound);
-        // Lower-bound clamp: if src < INT_MIN_dst, result = INT_MIN_dst.
-        // Movq imm64 does not affect EFLAGS, so we still have a valid
-        // src-vs-INT_MAX_dst comparison until the next Cmpq sets new flags.
-        as_.Movq(bound, int_min);
-        as_.Cmpq(src, bound);
-        as_.Cmovq(Assembler::Condition::kLess, result, bound);
-        // Zero Vd, then store result at lane 0 at the dst width.
-        as_.Pxor(xzero, xzero);
-        as_.Movdqu({.base = Assembler::rbp, .disp = vd_off}, xzero);
-        switch (sz) {
-          case 0:
-            as_.Movb({.base = Assembler::rbp, .disp = vd_off}, result);
-            break;
-          case 1:
-            as_.Movw({.base = Assembler::rbp, .disp = vd_off}, result);
-            break;
-          default:
-            as_.Movl({.base = Assembler::rbp, .disp = vd_off}, result);
-            break;
-        }
-        return;
-      }
-
-      case Opcode::kSqxtun: {
-        // SQXTUN scalar: signed-source, unsigned-dst saturating extract
-        // narrow, single-lane.  size: 00 → 8-bit dst from 16-bit src,
-        // 01 → 16-bit dst from 32-bit src, 10 → 32-bit dst from 64-bit src;
-        // size=11 is rejected by the decoder.  Per-lane semantics: treat src
-        // as signed; clamp to [0, UMAX_dst] and truncate to dst width.
-        // Result is written to lane 0 of Vd with the upper bytes zeroed.
-        // See Interpreter::AdvSimdScalarTwoRegMisc::kSqxtun for the
-        // reference semantics (matched by the host exec tests below).
-        //
-        // Strategy: load src sign-extended to int64 at the 2× lane (src)
-        // width, then clamp with two CMOV arms — CMOVL against 0 (signed
-        // less; negative src → 0) and CMOVG against UMAX_dst (signed
-        // greater; src > UMAX_dst → UMAX_dst).  Movq imm64 between the
-        // Cmpq/Cmovq pairs does not touch EFLAGS, so each Cmpq sets fresh
-        // flags for its own arm.
-        const uint8_t sz = static_cast<uint8_t>(args.size & 0x3);
-        if (sz == 3) { success_ = false; return; }
-        int64_t uint_max;
-        switch (sz) {
-          case 0: uint_max = 0xFF;       break;  // UINT8_MAX
-          case 1: uint_max = 0xFFFF;     break;  // UINT16_MAX
-          default:
-            // sz == 2: dst is S (32-bit), src is D (64-bit).
-            uint_max = 0xFFFFFFFFLL; break;     // UINT32_MAX
-        }
-        Register src = AllocTempReg();
-        Register result = AllocTempReg();
-        Register bound = AllocTempReg();
-        SimdRegister xzero = AllocTempSimdReg();
-        if (src == no_register || result == no_register ||
-            bound == no_register || xzero == no_simd_register) {
-          success_ = false; return;
-        }
-        // Load src sign-extended to 64-bit, at the 2× lane src width.
-        switch (sz) {
-          case 0:
-            // src is H (16-bit).
-            as_.Movsxwq(src, {.base = Assembler::rbp, .disp = vn_off});
-            break;
-          case 1:
-            // src is S (32-bit).
-            as_.Movsxlq(src, {.base = Assembler::rbp, .disp = vn_off});
-            break;
-          default:
-            // src is D (64-bit); already signed at int64 width.
-            as_.Movq(src, {.base = Assembler::rbp, .disp = vn_off});
-            break;
-        }
-        // result = src (clamping arms may override below).
-        as_.Movq(result, src);
-        // Lower-bound clamp: if src < 0, result = 0.
-        as_.Movq(bound, int64_t{0});
-        as_.Cmpq(src, bound);
-        as_.Cmovq(Assembler::Condition::kLess, result, bound);
-        // Upper-bound clamp: if src > UMAX_dst, result = UMAX_dst.
-        as_.Movq(bound, uint_max);
-        as_.Cmpq(src, bound);
-        as_.Cmovq(Assembler::Condition::kGreater, result, bound);
-        // Zero Vd, then store result at lane 0 at the dst width.
-        as_.Pxor(xzero, xzero);
-        as_.Movdqu({.base = Assembler::rbp, .disp = vd_off}, xzero);
-        switch (sz) {
-          case 0:
-            as_.Movb({.base = Assembler::rbp, .disp = vd_off}, result);
-            break;
-          case 1:
-            as_.Movw({.base = Assembler::rbp, .disp = vd_off}, result);
-            break;
-          default:
-            as_.Movl({.base = Assembler::rbp, .disp = vd_off}, result);
-            break;
-        }
-        return;
-      }
-
-      // FRECPE/FRSQRTE: x86's estimates are not Arm's; call the interpreter's implementation.
       case Opcode::kFrecpe:
       case Opcode::kFrsqrte:
         EmitFpEstimate(PackFpEstimateArgs(

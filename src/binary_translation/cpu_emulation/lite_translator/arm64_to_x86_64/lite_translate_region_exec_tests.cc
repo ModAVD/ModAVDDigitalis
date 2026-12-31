@@ -46994,20 +46994,8 @@ TEST_F(Arm64LiteTranslateRegionTest, SqshrunScalarSDVdEqVnJit) {
   EXPECT_EQ(static_cast<uint64_t>(state_.cpu.v[0] >> 64), 0ULL);
 }
 
-// SQRSHRN scalar D-source GPR fallback.
-// AdvSimdShiftByImm — SQRSHRN scalar D-source: signed-saturating-
-// rounding narrow shift, src lane is 64 bits, dst is signed 32-bit S.
-// ARM ARM C7.2.226.  Encoding: `01 U=0 011111 immh immb 100011 Rn Rd`
-// with immh = 01xx (src=D, dst=S), narrow_rshift = 64 - immh:immb,
-// range [1, 32].  Sibling-promote of SQSHRN scalar D-source: same
-// single-lane GPR fallback with a pre-Sarq saturating-signed add of
-// `(1 << (shift-1))`.  The round constant is always positive, so only
-// positive overflow is possible (a near INT64_MAX); negative-direction
-// underflow can never happen with a positive addend.  Cmovq.o vs
-// INT64_MAX after the Addq drives saturated lanes to INT64_MAX, and
-// the post-Sarq clamp to [INT32_MIN, INT32_MAX] settles them at
-// exactly INT32_MAX (at cnt==32: INT64_MAX >> 32 = INT32_MAX directly;
-// at smaller cnts: > INT32_MAX, then clamps to INT32_MAX).
+// SQRSHRN scalar D-source. Rounding can carry beyond the signed
+// destination maximum even when shifting by the entire destination width.
 constexpr uint32_t kSqrshrnScalarSD_1   = 0x5F3F9C20;  // sqrshrn s0, d1, #1
 constexpr uint32_t kSqrshrnScalarSD_11  = 0x5F359C20;  // sqrshrn s0, d1, #11
 constexpr uint32_t kSqrshrnScalarSD_16  = 0x5F309C20;  // sqrshrn s0, d1, #16
@@ -47054,12 +47042,24 @@ TEST_F(Arm64LiteTranslateRegionTest, SqrshrnScalarSDShift1RoundsHalfUpJit) {
   EXPECT_EQ(static_cast<uint64_t>(state_.cpu.v[0] >> 64), 0ULL);
 }
 
+TEST_F(Arm64LiteTranslateRegionTest, ScalarRoundedNarrowQcAtLastCarry) {
+  static const uint32_t code[] = {kSqrshrnScalarSD_32};
+  constexpr uint32_t kQc = 1u << 27;
+  for (uint32_t initial : {1u, 1u | kQc}) {
+    for (bool saturates : {false, true}) {
+      state_.cpu.emulated_fpsr = initial;
+      state_.cpu.v[1] = (static_cast<__uint128_t>(INT64_MAX) << 64) |
+                        (0x7fffffff7fffffffULL + saturates);
+      ASSERT_TRUE(Run(code, ToGuestAddr(code) + sizeof(code)));
+      EXPECT_EQ(static_cast<uint64_t>(state_.cpu.v[0]), 0x7fffffffu);
+      EXPECT_EQ(static_cast<uint64_t>(state_.cpu.v[0] >> 64), 0u);
+      EXPECT_EQ(state_.cpu.emulated_fpsr, initial | (saturates ? kQc : 0u));
+    }
+  }
+}
+
 TEST_F(Arm64LiteTranslateRegionTest, SqrshrnScalarSDShift32MaxInt64OFSaturatesJit) {
-  // Vn[63:0] = INT64_MAX = 0x7FFFFFFFFFFFFFFF.  round = 1<<31 =
-  // 0x80000000.  sum = a + round overflows int64 positively (OF set).
-  // Cmovq.o clamps the sum to INT64_MAX.  Sarq INT64_MAX, 32 =
-  // 0x000000007FFFFFFF = INT32_MAX — exactly at the upper clamp,
-  // upper Cmovq.g a no-op.  This pins the OF-saturation path.
+  // INT64_MAX rounded right by 32 is 2^31 before saturation.
   uint64_t in[2] = {uint64_t{0x7FFFFFFFFFFFFFFFULL}, uint64_t{0xDEADBEEFCAFEBABEULL}};
   std::memcpy(&state_.cpu.v[1], in, 16);
   state_.cpu.v[0] = 0;
@@ -47067,8 +47067,7 @@ TEST_F(Arm64LiteTranslateRegionTest, SqrshrnScalarSDShift32MaxInt64OFSaturatesJi
   EXPECT_TRUE(Run(code, ToGuestAddr(code) + sizeof(code)));
   EXPECT_EQ(static_cast<uint64_t>(state_.cpu.v[0]),
             uint64_t{0x000000007FFFFFFFULL})
-      << "Vd[31:0] = INT32_MAX (OF-saturated then Sarq 32 lands on the "
-         "upper boundary); Vd[63:32] = 0";
+      << "Vd[31:0] = INT32_MAX after rounding and saturation; Vd[63:32] = 0";
   EXPECT_EQ(static_cast<uint64_t>(state_.cpu.v[0] >> 64), 0ULL);
 }
 

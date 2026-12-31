@@ -1045,6 +1045,11 @@ class HeavyOptimizerFrontend {
   // Consumes an exactness mask or the reverse difference of an unsigned subtract.
   void EmitExactQc(FpRegister exact, bool full, bool underflow = false);
   void CombineExactQc();
+  [[nodiscard]] FpRegister GetScalarLane(uint8_t reg, uint8_t size);
+  [[nodiscard]] FpRegister EmitSaturatingAddSub(
+      FpRegister xn, FpRegister xm, uint8_t size, bool q, bool is_add, bool is_signed);
+  [[nodiscard]] FpRegister EmitSaturatingNarrow(
+      FpRegister x, uint8_t size, bool signed_src, bool signed_dst);
   [[nodiscard]] FpRegister EmitSaturatingAddSub64(FpRegister xn,
                                                   FpRegister xm,
                                                   bool is_add,
