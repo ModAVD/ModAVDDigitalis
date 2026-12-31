@@ -964,6 +964,38 @@ TEST_F(Arm64HeavyScalarFpLoopFuzz, FrintFlagsSurviveOverwrittenResult) {
   }
 }
 
+TEST_F(Arm64HeavyScalarFpLoopFuzz, FusedStepFlagsSurviveOverwrittenResult) {
+  if (!host_platform::kHasFMA) GTEST_SKIP() << "host lacks FMA";
+  init_ = {};
+  init_.memory.assign(kPage, 0);
+  init_.cpu.v[2] = 0x3f800000;
+  // FNMSUB S and D, FMLS .4S and by element, FRSQRTS S, D, .2S, .4S and .2D. V0 from V1, twice,
+  // and V3 or V0.
+  for (uint32_t op : {0x1f218c20,
+                      0x1f618c20,
+                      0x4ea1cc20,
+                      0x4f815020,
+                      0x5ea1fc20,
+                      0x5ee1fc20,
+                      0x0ea1fc20,
+                      0x4ea1fc20,
+                      0x4ee1fc20}) {
+    const bool is_double = op == 0x1f618c20 || op == 0x5ee1fc20 || op == 0x4ee1fc20;
+    for (bool overflow : {false, true}) {
+      SCOPED_TRACE(::testing::Message() << std::hex << op << " overflow=" << overflow);
+      Program p;
+      p.Add(0x4e23d463);  // fadd v3.4s, v3.4s, v3.4s: 0, for all the tier knows with an upper part
+      p.Add(op);
+      p.Add(0x1e204040);  // fmov s0, s2
+      ASSERT_TRUE(Translate(p));
+      const uint64_t factor = is_double ? (overflow ? 0x7fefffffffffffff : 0x3ff199999999999a)
+                                        : (overflow ? 0x7f7fffff7f7fffff : 0x3f8ccccd3f8ccccd);
+      init_.cpu.v[1] = __uint128_t{factor} << 64 | factor;
+      CheckFpResult(p, 0x3f800000, overflow ? 0x14 : 0x10, _MM_ROUND_NEAREST);
+    }
+  }
+}
+
 TEST_F(Arm64HeavyScalarFpLoopFuzz, FrintaExactTiesAndSpecialValues) {
   constexpr struct {
     uint32_t op;
@@ -1466,7 +1498,9 @@ TEST_F(Arm64HeavyScalarFpLoopFuzz, MultiplySubtractLeavesTheLoopInAnyIteration) 
         _mm_setcsr(HostMxcsrWithGuestFpcr(_MM_MASK_MASK, kFz));
         // The region ends right behind the instruction, in this iteration.
         Start(start);
+        ASSERT_TRUE(TranslationCache::GetInstance()->SetStop(start + behind_insn));
         TestingRunGeneratedCode(&state_, exec_->get(), start + p.code.size() * 4);
+        TranslationCache::GetInstance()->TestingClearStop(start + behind_insn);
         const GuestAddr exit_pc = state_.cpu.insn_addr;
         const uint64_t iterations_left = state_.cpu.x[9];
         const bool compared = RunCase(p, Exit::kEnd, Corpus::kSpecialValues);

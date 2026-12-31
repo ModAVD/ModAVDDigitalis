@@ -57,6 +57,9 @@ using FmaVector = float __attribute__((vector_size(16)));
 enum FmaFlushKind : uint32_t { kFnmsubS, kFnmsubD, kFmls4S };
 FmaVector FmaFlush(ThreadState*, uint32_t, FmaVector, FmaVector, FmaVector);
 void RunFnmsubDoubleFlush(ThreadState*, uint32_t);
+// Runs the FNMSUB or FMLS .4S at insn_addr with FmaFlush and moves on to the next
+// instruction. Returns false, and does nothing, if there is another instruction by now.
+[[nodiscard]] bool RunFmaFlushInsn(ThreadState* state);
 
 // A decoded FRECPE/FRSQRTE for JITs: x86's estimates are not Arm's. Size 0, 1, and 2 mean
 // scalar, 64-bit vector, and 128-bit vector. The half-precision forms are not covered.

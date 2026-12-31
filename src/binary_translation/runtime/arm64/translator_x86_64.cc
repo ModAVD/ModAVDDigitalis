@@ -483,10 +483,14 @@ extern "C" __attribute__((used, __visibility__("hidden"))) void berberis_HandleI
     }
   }
   const bool is_failed_tag_check = state->cpu.insn_addr & kTagCheckFailed;
+  const bool needs_fma_flush = state->cpu.insn_addr & kNeedsFmaFlush;
   state->cpu.insn_addr = GetInsnPc(state->cpu.insn_addr);
   if (is_failed_tag_check) {
     ScopedErrno scoped_errno;
     HandleFailedTagCheck(*state);
+    return;
+  }
+  if (needs_fma_flush && RunFmaFlushInsn(state)) {
     return;
   }
   uint64_t pre_x0 = 0;
