@@ -8187,6 +8187,7 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, FcvtIntegerDeadResultsStillRaiseFlags) {
 }
 
 TEST_F(Arm64HeavyOptimizerFrontendTest, FcvtFromHalfUsesAlternativeFormatBeforeDefaultNaN) {
+  if (!host_platform::kHasF16C) GTEST_SKIP() << "no F16C";
   constexpr uint32_t kSticky = (1u << 27) | 2;
   constexpr uint32_t kFz16 = 1u << 19, kDn = 1u << 25, kAhp = 1u << 26;
   static constexpr struct {
@@ -8203,6 +8204,8 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, FcvtFromHalfUsesAlternativeFormatBeforeD
       {0x1ee24021, kDn, 0xfc01, 0, 0x7fc00000, 0, 1},
       {0x1ee2c021, kDn, 0x7c01fe01, 0, 0x7ff8000000000000, 0, 0},
       {0x0e217821, kAhp | kDn, 0x7fff00017c00fc01, 0, 0x47800000c7802000,
+       0x47ffe00033800000, 0},
+      {0x4e217821, kAhp | kDn, 0xfc017c01, 0x7fff00017c00fc01, 0x47800000c7802000,
        0x47ffe00033800000, 0},
       {0x4e217821, kDn | kFz16, 0x7c017c017c017c01, 0x3c00fe0100018001,
        0x33800000b3800000, 0x3f8000007fc00000, 0},
@@ -8222,6 +8225,32 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, FcvtFromHalfUsesAlternativeFormatBeforeD
       EXPECT_EQ(VUpperHi64(&state_, 1), c.high_result);
       EXPECT_EQ(state_.cpu.emulated_fpsr | host_flags, kSticky | c.flags);
     }
+  }
+}
+
+TEST_F(Arm64HeavyOptimizerFrontendTest, DiscardedHalfWideningStillSignalsOnlyInIeeeFormat) {
+  if (!host_platform::kHasF16C) GTEST_SKIP() << "no F16C";
+  static constexpr uint32_t code[] = {
+      0x4e217821,  // FCVTL2 V1.4S, V1.8H
+      EorVec(true, 1, 3, 3),
+  };
+  const GuestAddr end = ToGuestAddr(code) + sizeof(code);
+  constexpr uint32_t kDn = 1u << 25, kAhp = 1u << 26;
+  for (uint32_t control : {kDn, kDn | kAhp}) {
+    SetV128(&state_, 1, 0, 0x7c01);
+    state_.cpu.cached_fpcr = control;
+    state_.cpu.emulated_fpsr = 2;
+    const auto saved = _mm_getcsr();
+    _mm_setcsr(HostMxcsrWithGuestFpcr(0x1f80, control));
+    bool ok = false;
+    const auto stop = RunRegion(&state_, code, end, &ok);
+    const auto flags = GetHostFpsrFlags() | state_.cpu.emulated_fpsr;
+    _mm_setcsr(saved);
+    ASSERT_TRUE(ok);
+    EXPECT_EQ(stop, end);
+    EXPECT_EQ(flags, control & kAhp ? 2u : 3u);
+    EXPECT_EQ(VLo64(&state_, 1), 0u);
+    EXPECT_EQ(VUpperHi64(&state_, 1), 0u);
   }
 }
 
