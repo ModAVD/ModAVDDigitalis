@@ -8072,6 +8072,119 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, FcvtAwayToZeroRegisterRaisesInexact) {
   }
 }
 
+TEST_F(Arm64HeavyOptimizerFrontendTest, FcvtIntegerRoundsBeforeRaisingInvalid) {
+  constexpr uint32_t kSticky = (1u << 27) | 2, kFz = 1u << 24;
+  constexpr uint32_t kIoc = 1, kIxc = 16, kIdc = 128;
+  static constexpr struct {
+    uint32_t op;
+    uint64_t bits;
+    uint32_t control;
+    uint64_t result;
+    uint32_t flags;
+  } cases[] = {
+      // FCVTNS W0, D1. The negative tie rounds in range, the positive one out.
+      {0x1e600020, 0xc1e0000000100000, 0, 0x80000000, kIxc},
+      {0x1e600020, 0xc1e0000000100001, 0, 0x80000000, kIoc},
+      {0x1e600020, 0x41dfffffffe00000, 0, INT32_MAX, kIoc},
+      {0x1e600020, 0x41dfffffffdfffff, 0, INT32_MAX, kIxc},
+      {0x1e680020, 0x41dfffffffd00000, 0, INT32_MAX, kIoc},  // FCVTPS, 2^31 - 0.75
+      {0x1e700020, 0xc1e0000000080000, 0, 0x80000000, kIoc},  // FCVTMS, -2^31 - 0.25
+      {0x1e780020, 0xc1e0000000080000, 0, 0x80000000, kIxc},  // FCVTZS
+      {0x1e310020, 0x7f80000180000001, 0, 0, kIoc},  // FCVTMU, dirty upper S
+      {0x1e310020, 0x7f80000180000001, kFz, 0, kIdc},
+      {0x1e300020, 0x7f8000013fc00000, 0, 1, kIxc},
+      {0x1e390020, 0xbfc00000, 0, 0, kIoc},  // FCVTZU -1.5
+      {0x1e390020, 0xbf000000, 0, 0, kIxc},
+      {0x9e610020, 0x43efffffffffffff, 0, 0xfffffffffffff800, 0},
+      {0x9e610020, 0x43f0000000000000, 0, UINT64_MAX, kIoc},
+      {0x9e190020, 0x3f000000, 0, uint64_t{1} << 63, 0},  // FCVTZU X0, S1, #64
+      {0x9e590020, 0x3fe8000000000000, 0, 0xc000000000000000, 0},
+      {0x9e180020, 0x7f7fffff, 0, INT64_MAX, kIoc},
+      {0x9e590020, 0xfff8000000000001, 0, 0, kIoc},
+      {0x1e28003f, 0x7f8000013fc00000, 0, 42, kIxc},  // FCVTPS WZR, S1
+      {0x9e38003f, 0x7fc00000, 0, 42, kIoc},          // FCVTZS XZR, S1
+  };
+  for (const auto& c : cases) {
+    for (bool heavy : {false, true}) {
+      SCOPED_TRACE(::testing::Message() << std::hex << c.op << " bits=" << c.bits
+                                        << " heavy=" << heavy);
+      TranslatedInsn insn(c.op, heavy);
+      ASSERT_TRUE(insn.success());
+      for (uint32_t mode = 0; mode < 4; ++mode) {
+        state_.cpu.x[0] = 42;
+        state_.cpu.sp = 0x1230;
+        state_.cpu.cached_fpcr = c.control | (mode << 22);
+        state_.cpu.emulated_fpsr = kSticky;
+        SetV128(&state_, 1, c.bits, UINT64_MAX);
+        const auto host_flags = insn.Run(&state_);
+        EXPECT_EQ(state_.cpu.x[0], c.result);
+        EXPECT_EQ(state_.cpu.sp, 0x1230u);
+        EXPECT_EQ(state_.cpu.emulated_fpsr | host_flags, kSticky | c.flags);
+      }
+    }
+  }
+}
+
+TEST_F(Arm64HeavyOptimizerFrontendTest, FcvtIntegerCombinesOnlyActiveLaneFlags) {
+  constexpr uint32_t kSticky = (1u << 27) | 2, kFz = 1u << 24;
+  constexpr uint64_t kPoison = 0x7f8000017f800001;
+  static constexpr struct {
+    uint32_t op;
+    uint64_t low, high;
+    uint32_t control;
+    uint64_t low_result, high_result;
+    uint32_t flags;
+  } cases[] = {
+      {0x2e21a821, 0x3fc00000bf000000, kPoison, 0, 2ULL << 32, 0, 0x10},  // FCVTNU .2S
+      {0x2e21b821, 0x3fc00000bf000000, kPoison, 0, 1ULL << 32, 0, 0x11},  // FCVTMU .2S
+      {0x6e21b821, 0x3fc0000080000001, 0x7f7fffff4f000000, kFz,
+       1ULL << 32, 0xffffffff80000000, 0x91},  // IDC, IXC, IOC in three different lanes
+      {0x2f20fc21, 0x7f7fffff3f000000, kPoison, 0, 0xffffffff80000000, 0, 1},  // FCVTZU #32
+      {0x0f20fc21, 0x7f7fffffbf000000, kPoison, 0, 0x7fffffff80000000, 0, 1},  // FCVTZS #32
+      {0x0ea1a821, 0x800000013f400000, kPoison, kFz, 1, 0, 0x90},  // FCVTPS .2S
+      {0x7f20fc21, 0x7f8000013f400000, kPoison, 0, 0xc0000000, 0, 0},  // FCVTZU S1, S1, #32
+      {0x7ee1b821, 0x43e0000000000000, kPoison, 0, uint64_t{1} << 63, 0, 0},
+  };
+  for (const auto& c : cases) {
+    for (bool heavy : {false, true}) {
+      SCOPED_TRACE(::testing::Message() << std::hex << c.op << " heavy=" << heavy);
+      TranslatedInsn insn(c.op, heavy);
+      ASSERT_TRUE(insn.success());
+      state_.cpu.cached_fpcr = c.control;
+      state_.cpu.emulated_fpsr = kSticky;
+      SetV128(&state_, 1, c.low, c.high);
+      const auto host_flags = insn.Run(&state_);
+      EXPECT_EQ(VLo64(&state_, 1), c.low_result);
+      EXPECT_EQ(VUpperHi64(&state_, 1), c.high_result);
+      EXPECT_EQ(state_.cpu.emulated_fpsr | host_flags, kSticky | c.flags);
+    }
+  }
+}
+
+TEST_F(Arm64HeavyOptimizerFrontendTest, FcvtIntegerDeadResultsStillRaiseFlags) {
+  static constexpr uint32_t code[] = {
+      0x1e28003f,  // FCVTPS WZR, S1: 1.5, IXC
+      0x2f20fc42,  // FCVTZU V2.2S, V2.2S, #32: overflow, IOC only
+      EorVec(true, 2, 2, 2),
+  };
+  SetV128(&state_, 1, 0x3fc00000, 0);
+  SetV128(&state_, 2, 0x7f7fffff, UINT64_MAX);
+  state_.cpu.cached_fpcr = 0;
+  state_.cpu.emulated_fpsr = 0;
+  const GuestAddr end = ToGuestAddr(code) + sizeof(code);
+  const auto saved = _mm_getcsr();
+  _mm_setcsr(0x1f80);
+  bool ok = false;
+  const auto stop = RunRegion(&state_, code, end, &ok);
+  const auto flags = GetHostFpsrFlags() | state_.cpu.emulated_fpsr;
+  _mm_setcsr(saved);
+  ASSERT_TRUE(ok);
+  EXPECT_EQ(stop, end);
+  EXPECT_EQ(flags, 0x11u);
+  EXPECT_EQ(VLo64(&state_, 2), 0u);
+  EXPECT_EQ(VUpperHi64(&state_, 2), 0u);
+}
+
 TEST_F(Arm64HeavyOptimizerFrontendTest, FcvtasWFromSTieAway) {
   static const uint32_t code[] = {0x1e240020u};  // fcvtas w0, s1
   SetVf32(&state_, 1, 2.5f);                      // ties away -> 3 (fcvtns would give 2)
@@ -14912,7 +15025,7 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, FcvtzuScalarSSatMax) {
 }
 
 // FCVTZS scalar D (FP64 -> signed int64, round toward zero).  Vn.d[0] = 2.75
-// -> 2.  Routes through the GP-register EmitFcvtz (dest_to_simd), mirroring
+// -> 2.  Routes through the GP-register EmitFcvtInteger (dest_to_simd), mirroring
 // the lite `.d` lowering.
 TEST_F(Arm64HeavyOptimizerFrontendTest, FcvtzsScalarDInRange) {
   static const uint32_t code[] = {FcvtzScalar(false, true, 0, 1)};  // fcvtzs d0, d1
