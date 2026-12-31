@@ -27,6 +27,7 @@
 #include "berberis/base/config_globals.h"
 #include "berberis/guest_os_primitives/guest_thread.h"
 #include "berberis/guest_os_primitives/guest_thread_manager.h"
+#include "berberis/guest_os_primitives/store_to_guest.h"
 #include "berberis/guest_state/guest_state.h"
 #include "berberis/kernel_api/run_guest_syscall.h"
 #include "berberis/runtime/berberis.h"
@@ -135,6 +136,7 @@ TEST_F(Arm64FileLookupTest, GuestBuffersAtPageBoundary) {
   // As in Arm64BadPointerTest, for the stat buffers.
   InitBerberis();
   ASSERT_NE(GetCurrentGuestThread(), nullptr);
+  ASSERT_TRUE(GuestFaultsAreRecoverable());
   const size_t page = getpagesize();
   void* mapping = mmap(nullptr, page * 2, PROT_READ | PROT_WRITE,
                        MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
@@ -305,6 +307,7 @@ TEST_F(Arm64BadPointerTest, Sigaction) {
     EXPECT_EQ(Call(kGuestSigaction, SIGUSR2, nullptr, &now, 8), 0);
     return now[0];
   };
+  ASSERT_TRUE(GuestFaultsAreRecoverable());
   ASSERT_EQ(Call(kGuestSigaction, SIGUSR2, &reset, &saved, 8), 0);
 
   memcpy(last, ignore, sizeof(ignore));
@@ -335,6 +338,7 @@ TEST_F(Arm64BadPointerTest, Fstat) {
   constexpr uint64_t kGuestFstat = 80;
   const int fd = open("/dev/null", O_RDONLY | O_CLOEXEC);
   ASSERT_GE(fd, 0);
+  ASSERT_TRUE(GuestFaultsAreRecoverable());
   char* const last = end() - sizeof(Guest_stat);
   ASSERT_EQ(Call(kGuestFstat, fd, last), 0);
   EXPECT_TRUE(S_ISCHR(reinterpret_cast<Guest_stat*>(last)->st_mode));
@@ -362,11 +366,14 @@ TEST_F(Arm64BadPointerTest, FaultSignalsNotForTheTranslator) {
     for (uint64_t handler : {0, 1}) {
       const Action action = {handler, 0, 0, 0};
       Action saved;
+      ASSERT_TRUE(GuestFaultsAreRecoverable());
       ASSERT_EQ(Call(kGuestSigaction, fault_signal, &action, &saved, 8), 0);
+      EXPECT_FALSE(GuestFaultsAreRecoverable());
       EXPECT_EQ(Call(kGuestFstat, STDERR_FILENO, end()), -EFAULT);
       EXPECT_EQ(Call(kGuestSigaction, SIGUSR2, end(), nullptr, 8), -EFAULT);
       EXPECT_EQ(Call(kGuestSigaction, SIGUSR2, nullptr, end(), 8), -EFAULT);
       ASSERT_EQ(Call(kGuestSigaction, fault_signal, &saved, nullptr, 8), 0);
+      EXPECT_TRUE(GuestFaultsAreRecoverable());
     }
   }
 }
