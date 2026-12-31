@@ -1480,8 +1480,17 @@
           SimdRegister xn = AllocTempSimdReg();
           SimdRegister xm = AllocTempSimdReg();
           if (!success()) { return; }
-          as_.Movdqu(xn, {.base = Assembler::rbp, .disp = vn_off});
-          as_.Movdqu(xm, {.base = Assembler::rbp, .disp = vm_off});
+          if (args.q) {
+            LoadVReg(xn, args.rn);
+            LoadVReg(xm, args.rm);
+          } else {
+            // Masking only the result would still compare inactive NaNs.
+            as_.Movq(xn, {.base = Assembler::rbp, .disp = vn_off});
+            as_.Movq(xm, {.base = Assembler::rbp, .disp = vm_off});
+          }
+          RecordFpInputDenormals(xn, args.rn == args.rm ? xn : xm,
+                                 is_double, is_double || !args.q ? 2 : 4);
+          if (!success()) return;
           if (is_abs) {
             // Sign-clear mask: 0x7FFFFFFF per dword (FP32) or
             // 0x7FFFFFFFFFFFFFFF per qword (FP64).

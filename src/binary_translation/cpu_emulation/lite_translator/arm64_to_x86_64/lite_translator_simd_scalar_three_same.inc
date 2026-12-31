@@ -1726,6 +1726,10 @@
         as_.Movss(xmm_b, {.base = Assembler::rbp, .disp = src_m_off});
       }
       // FACGE / FACGT: clear sign bits of both operands (== std::fabs).
+      if (!args.is_fp16) {
+        RecordFpInputDenormals(xmm_a, args.rn == args.rm ? xmm_a : xmm_b, is_double, 1);
+        if (!success()) return;
+      }
       if (is_facge || is_facgt) {
         SimdRegister xmm_mask = AllocTempSimdReg();
         if (!success()) { return; }

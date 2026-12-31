@@ -866,6 +866,59 @@
     else load(m, m_off);
   }
 
+  // DAZ flushes the inputs but leaves no IDC in MXCSR. In the FZ
+  // path, test 0 < |x| < min_normal on the original bits, using only
+  // the active lanes. The same operand twice only needs one test.
+  void RecordFpInputDenormals(SimdRegister n, SimdRegister m, bool is_double, int lanes) {
+    Register mask = AllocTempReg();
+    Register other = AllocTempReg();
+    SimdRegister magnitude = AllocTempSimdReg();
+    SimdRegister zero = AllocTempSimdReg();
+    SimdRegister unit = AllocTempSimdReg();
+    SimdRegister test = AllocTempSimdReg();
+    if (!success()) return;
+    auto* done = as_.MakeLabel();
+    as_.Movl(mask, {.base = as_.rbp, .disp = offsetof(ThreadState, cpu.cached_fpcr)});
+    as_.Testl(mask, int32_t{1 << 24});
+    as_.Jcc(Condition::kZero, *done);
+    as_.Movl(mask, is_double ? int32_t{0x00100000} : int32_t{0x00800000});
+    as_.Movd(unit, mask);
+    as_.Pshufd(unit, unit, int8_t{0});
+    auto inspect = [&](SimdRegister x, Register result) {
+      as_.Movdqa(magnitude, x);
+      if (is_double) {
+        as_.Psllq(magnitude, int8_t{1});
+        as_.Psrlq(magnitude, int8_t{1});
+      } else {
+        as_.Pslld(magnitude, int8_t{1});
+        as_.Psrld(magnitude, int8_t{1});
+      }
+      as_.Pxor(zero, zero);
+      as_.Pcmpeqd(zero, magnitude);
+      if (is_double) {
+        // MOVMSKPD reads the high dword. Both halves must be zero.
+        as_.Movdqa(test, zero);
+        as_.Psllq(test, int8_t{32});
+        as_.Pand(zero, test);
+      }
+      as_.Movdqa(test, unit);
+      as_.Pcmpgtd(test, magnitude);
+      as_.Pandn(zero, test);
+      if (is_double) as_.Movmskpd(result, zero);
+      else as_.Movmskps(result, zero);
+    };
+    inspect(n, mask);
+    if (n != m) {
+      inspect(m, other);
+      as_.Orl(mask, other);
+    }
+    if (lanes < (is_double ? 2 : 4)) as_.Andl(mask, (1 << lanes) - 1);
+    as_.Addl(mask, int32_t{127});  // A nonzero mask carries into IDC.
+    as_.Andl(mask, int32_t{1 << 7});
+    as_.Orl({.base = as_.rbp, .disp = offsetof(ThreadState, cpu.emulated_fpsr)}, mask);
+    as_.Bind(done);
+  }
+
   void FpCompare(const Decoder::FpCompareArgs& args) {
     // FCMP Sn, Sm / FCMP Dn, Dm / FCMP Hn, Hm: compare and set NZCV flags.
     if (args.ftype == 0b10) { Undefined(); return; }
@@ -903,6 +956,10 @@
       } else {
         LoadFpBinary(xmm_n, xmm_m, args.rn, args.rm, bytes);
       }
+    }
+    if (!is_half) {
+      RecordFpInputDenormals(xmm_n, args.with_zero ? xmm_n : xmm_m, is_double, 1);
+      if (!success()) return;
     }
     if (swapped) std::swap(xmm_n, xmm_m);
     EmitFpCompare(xmm_n, xmm_m, is_double, args.signal_nans);
@@ -960,6 +1017,10 @@
     } else {
       as_.Movss(xmm_n, {.base = Assembler::rbp, .disp = src_n_off});
       as_.Movss(xmm_m, {.base = Assembler::rbp, .disp = src_m_off});
+    }
+    if (!is_half) {
+      RecordFpInputDenormals(xmm_n, xmm_m, is_double, 1);
+      if (!success()) return;
     }
     EmitFpCompare(xmm_n, xmm_m, is_double, args.signal_nans);
     SetHostNzcv(NzcvKind::kFp);
