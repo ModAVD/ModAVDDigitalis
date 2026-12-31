@@ -360,6 +360,16 @@ def prior_seeds(entry, seed, stack, weekly, symbols, layout):
         if form.category==CONVERT and r.width==64 and not r.integral:
             for value in (0x47f0000000000000,0xc7f0000000000000):
                 exact(value,0)  # +/-2^128: FCVT S,D overflows in round-to-nearest
+    if n in (0x1ee24020, 0x1ee2c020):  # FCVT S0,H1 and D0,H1
+        # With AHP, exponent 31 encodes finite numbers even with DN set.
+        # Vary FZ16 separately to check the smallest subnormal as well.
+        for value in (1, 0x7bff, 0x7c00, 0x7c01, 0x7fff, 0xfc00, 0xfc01, 0xffff):
+            for dn in (0, 1 << 25):
+                for fz16 in (0, 1 << 19):
+                    block = bytearray(cases[0])
+                    put(block, "FPCR", (1 << 26) | dn | fz16)
+                    block[layout["V1"]:layout["V1"]+2] = value.to_bytes(2, "little")
+                    cases.append(bytes(block))
     # Append non-exact *narrowing* inputs after all formerly fixed cases
     # (including the #41 additions). Widening has no rounding error.
     # Preserve the #41 transition boundary independently of this new one.
