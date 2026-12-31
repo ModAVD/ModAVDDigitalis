@@ -196,6 +196,33 @@ void RunFnmsubDoubleFlush(ThreadState* state, uint32_t args) {
   auto result = FmaFlush(state, kFnmsubD, load(args >> 15), load(args >> 5), load(args >> 10));
   state->cpu.v[args & 31] = std::bit_cast<__uint128_t>(result);
 }
+
+bool RunFmaFlushInsn(ThreadState* state) {
+  const uint32_t insn = *ToHostAddr<const uint32_t>(state->cpu.insn_addr);
+  const unsigned rd = insn & 31;
+  const unsigned rn = (insn >> 5) & 31;
+  const unsigned rm = (insn >> 16) & 31;
+  unsigned ra = rd;
+  uint32_t kind = kFmls4S;
+  FmaVector m = std::bit_cast<FmaVector>(state->cpu.v[rm]);
+  if ((insn & 0xffa08000u) == 0x1f208000u) {  // FNMSUB
+    ra = (insn >> 10) & 31;
+    kind = insn & (1u << 22) ? kFnmsubD : kFnmsubS;
+  } else if ((insn & 0xffc0f400u) == 0x4f805000u) {  // FMLS .4S, by element
+    const float lane = m[((insn >> 10) & 2) | ((insn >> 21) & 1)];
+    m = FmaVector{lane, lane, lane, lane};
+  } else if ((insn & 0xffe0fc00u) != 0x4ea0cc00u) {  // FMLS .4S
+    return false;
+  }
+  const auto result = FmaFlush(state,
+                               kind,
+                               std::bit_cast<FmaVector>(state->cpu.v[ra]),
+                               std::bit_cast<FmaVector>(state->cpu.v[rn]),
+                               m);
+  state->cpu.v[rd] = std::bit_cast<__uint128_t>(result);
+  state->cpu.insn_addr += 4;
+  return true;
+}
 #endif
 
 void RunFmaSingle(ThreadState* state, uint32_t args) {

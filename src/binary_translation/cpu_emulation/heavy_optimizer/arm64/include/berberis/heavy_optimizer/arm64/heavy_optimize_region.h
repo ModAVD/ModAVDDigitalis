@@ -64,6 +64,9 @@ struct HeavyOptimizeParams {
 // interpreter, with this bit set in pc. No instruction has such an address.
 inline constexpr GuestAddr kTagCheckFailed = 1;
 
+// The same for an FNMSUB or FMLS .4S that needs RunFmaFlushInsn.
+inline constexpr GuestAddr kNeedsFmaFlush = 2;
+
 // Values below 2^48 pass the check, as all addresses of a process do.
 inline constexpr int8_t kTagCheckShift = 48;
 

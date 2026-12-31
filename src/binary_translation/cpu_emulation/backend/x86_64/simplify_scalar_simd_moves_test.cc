@@ -187,6 +187,20 @@ TEST_P(SimplifyFmaTest, StartsWithACleanOperand) {
   }
 }
 
+TEST_P(SimplifyFmaTest, KeepsSideEffects) {
+  const bool has_side_effects = GetParam();
+  auto* bb = ir_.NewBasicBlock();
+  Start(bb);
+  auto a = LoadVector(), n = LoadSingle(), m = LoadSingle(), sum = NewReg();
+  builder_.Gen<Copy>(sum, a, kMeta<&kXmmReg>);
+  auto* fma = builder_.Gen<Vfnmadd231ssXRegXRegXReg, kNoSSA>(sum, n, m);
+  if (has_side_effects) fma->set_has_side_effects();
+  builder_.Gen<Jump>(kNullGuestAddr);
+  Simplify();
+  EXPECT_EQ(LastBeforeJump(bb, 1)->opcode(), kMachineOpVfnmadd132ssXRegXRegXReg);
+  EXPECT_EQ(LastBeforeJump(bb, 1)->has_side_effects(), has_side_effects);
+}
+
 INSTANTIATE_TEST_SUITE_P(, SimplifyFmaTest, ::testing::Bool());
 
 // Only the low 4 bytes of the slot are read, and the load leaves the rest clean.

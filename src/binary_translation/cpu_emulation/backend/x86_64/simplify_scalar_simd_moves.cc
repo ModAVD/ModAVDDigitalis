@@ -561,9 +561,11 @@ class ScalarSimdMoves {
     if (rewrite) {
       MachineReg a = copy->RegAt(1);
       SetInsn(simd_copy, machine_ir_->NewInsn<Copy>(dst, start_with_n ? n : m, kMeta<&kXmmReg>));
-      SetInsn(fma,
-              start_with_n ? NewFma132(insn->opcode(), dst, a, m)
-                           : NewFma213(insn->opcode(), dst, n, a));
+      auto* new_fma = start_with_n ? NewFma132(insn->opcode(), dst, a, m)
+                                   : NewFma213(insn->opcode(), dst, n, a);
+      // The exceptions may matter without the result.
+      if (insn->has_side_effects()) new_fma->set_has_side_effects();
+      SetInsn(fma, new_fma);
     }
     return size;
   }
