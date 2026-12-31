@@ -294,6 +294,85 @@ TEST_F(Arm64InterpreterOnlyTest, DirectedHalfToInteger) {
   EXPECT_EQ(state_.cpu.emulated_fpsr, kSticky | kIoc);
 }
 
+TEST_F(Arm64InterpreterOnlyTest, IntegerConversionFlagsAfterRounding) {
+  constexpr uint32_t kSticky = (1u << 27) | 2;
+  constexpr uint32_t kIoc = 1, kIxc = 16, kIdc = 128, kFz = 1u << 24;
+  static constexpr struct {
+    uint32_t word;
+    uint64_t bits;
+    uint32_t fpcr;
+    uint64_t result;
+    uint32_t flags;
+  } cases[] = {
+      {0x1e300020, 0xbfc00000, 1u << 22, 0xfffffffe, kIxc},  // FCVTMS W0, S1
+      {0x1e310020, 0x80000001, 0, 0, kIoc},                  // FCVTMU rounds down to -1
+      {0x1e310020, 0x80000001, kFz, 0, kIdc},
+      {0x9e690020, 0xbfe8000000000000, 0, 0, kIxc},  // FCVTPU rounds up to 0
+      {0x1e390020, 0xbf000000, 0, 0, kIxc},          // FCVTZU truncates to 0
+      {0x1e390020, 0xbfc00000, 0, 0, kIoc},          // -1.5 is invalid, not inexact
+      {0x1e610020, 0x41effffffff00000, 0, UINT32_MAX, kIoc},  // FCVTNU, tie at 2^32 - 0.5
+      {0x9e180020, 0x5f800000, 0, INT64_MAX, kIoc},  // FCVTZS X0, S1, #64
+      {0x9e590020, 0x7fefffffffffffff, 0, UINT64_MAX, kIoc},
+  };
+  for (auto c : cases) {
+    state_.cpu.cached_fpcr = c.fpcr;
+    state_.cpu.emulated_fpsr = kSticky;
+    SetVReg(1, c.bits, UINT64_MAX);
+    Interpret(c.word);
+    EXPECT_EQ(state_.cpu.x[0], c.result);
+    EXPECT_EQ(state_.cpu.emulated_fpsr, kSticky | c.flags);
+  }
+  state_.cpu.emulated_fpsr = kSticky;
+  SetVReg(1, 0x7fc00000, 0);
+  Interpret(0x1e28003f);  // FCVTPS WZR, S1
+  EXPECT_EQ(state_.cpu.emulated_fpsr, kSticky | kIoc);
+  state_.cpu.emulated_fpsr = kSticky;
+  SetVReg(1, 0x7ff0000000000000, 0);
+  Interpret(0x9e58003f);  // FCVTZS XZR, D1, #64
+  EXPECT_EQ(state_.cpu.emulated_fpsr, kSticky | kIoc);
+}
+
+TEST_F(Arm64InterpreterOnlyTest, VectorIntegerFlagsCombineOnlyActiveLanes) {
+  SetVReg(1, 0x3fc00000bf000000, 0x7f8000017f800001);
+  Interpret(0x2e21a821);  // FCVTNU V1.2S, V1.2S
+  EXPECT_VREG(1, 0x0000000200000000ULL, 0ULL);
+  EXPECT_EQ(state_.cpu.emulated_fpsr, 0x10u);
+  state_.cpu.emulated_fpsr = 0;
+  SetVReg(1, 0x3fc00000bf000000, 0);
+  Interpret(0x2e21b821);  // FCVTMU: inexact for 1.5, invalid for -0.5
+  EXPECT_VREG(1, 0x0000000100000000ULL, 0ULL);
+  EXPECT_EQ(state_.cpu.emulated_fpsr, 0x11u);
+  state_.cpu.emulated_fpsr = 0;
+  SetVReg(1, 0x7f7fffff3f000000, UINT64_MAX);
+  Interpret(0x2f20fc21);  // FCVTZU V1.2S, V1.2S, #32
+  EXPECT_VREG(1, 0xffffffff80000000ULL, 0ULL);
+  EXPECT_EQ(state_.cpu.emulated_fpsr, 1u);
+}
+
+TEST_F(Arm64InterpreterOnlyTest, WidenHalfQuietsSignalingNaNs) {
+  state_.cpu.emulated_fpsr = 1u << 27;
+  SetVReg(1, 0xfc01, UINT64_MAX);
+  Interpret(0x1ee24021);  // FCVT S1, H1
+  EXPECT_VREG(1, 0xffc02000ULL, 0ULL);
+  EXPECT_EQ(state_.cpu.emulated_fpsr, (1u << 27) | 1);
+  state_.cpu.cached_fpcr = 1u << 25;
+  state_.cpu.emulated_fpsr = 0;
+  SetVReg(1, 0xfe01, UINT64_MAX);
+  Interpret(0x1ee2c021);  // FCVT D1, H1
+  EXPECT_VREG(1, 0x7ff8000000000000ULL, 0ULL);
+  EXPECT_EQ(state_.cpu.emulated_fpsr, 0u);
+  state_.cpu.cached_fpcr = 1u << 19;
+  SetVReg(1, 0x7c017c017c017c01, 0x3c00fe0100018001);
+  Interpret(0x4e217821);  // FCVTL2, signaling NaNs are outside the selected half
+  EXPECT_VREG(1, 0x33800000b3800000ULL, 0x3f800000ffc02000ULL);
+  EXPECT_EQ(state_.cpu.emulated_fpsr, 0u);
+  state_.cpu.cached_fpcr = 1u << 26;
+  SetVReg(1, 0x7fff00017c00fc01, 0);
+  Interpret(0x0e217821);  // FCVTL with the alternative half format
+  EXPECT_VREG(1, 0x47800000c7802000ULL, 0x47ffe00033800000ULL);
+  EXPECT_EQ(state_.cpu.emulated_fpsr, 0u);
+}
+
 TEST_F(Arm64InterpreterOnlyTest, DirectedHalfToIntegerVector) {
   constexpr uint32_t kSticky = 1u << 27;
   state_.cpu.cached_fpcr = 1u << 19;
