@@ -78,6 +78,14 @@ constexpr FcvtRound FcvtVectorRound(Op op) {
 struct FcvtLimits {
   uint64_t positive;
   uint64_t negative;
+
+  // Use the high word of a D conservatively. A smaller positive
+  // magnitude also fits on the signed negative side. For unsigned X
+  // tighten the upper exponent by one so a signed CVTT works directly.
+  constexpr int32_t DirectEnd(bool is_double, bool unsigned_x) const {
+    const int32_t end = static_cast<int32_t>(is_double ? positive >> 32 : positive);
+    return end - (unsigned_x ? (is_double ? 0x00100000 : 0x00800000) : 0);
+  }
 };
 
 constexpr FcvtLimits GetFcvtLimits(bool is_double,

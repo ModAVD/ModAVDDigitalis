@@ -233,51 +233,19 @@
       auto* normal = as_.MakeLabel();
       auto* invalid = as_.MakeLabel();
       auto* done = as_.MakeLabel();
-      // Doubling the encoding drops the sign into CF. Compare magnitudes
-      // (also doubled) as unsigned integers, including for either NaN sign.
-      load(limit, limits.positive * 2);
-      load(result, limits.negative * 2);
-      if (is_double) {
-        as_.Movsd(x, src);
-        as_.Movq(raw, x);
-        as_.Movq(magnitude, raw);
-        as_.Addq(magnitude, magnitude);
-      } else {
-        as_.Movss(x, src);
-        as_.Movd(raw, x);
-        as_.Movl(magnitude, raw);
-        as_.Addl(magnitude, magnitude);
-      }
-      as_.Cmovq(Condition::kBelow, limit, result);
-      load(result, uint64_t{2} << fraction);
-      as_.Cmpq(magnitude, result);
-      as_.Jcc(Condition::kAboveEqual, *normal);
-      as_.Xorl(result, result);
-      as_.Testq(magnitude, magnitude);
-      as_.Jcc(Condition::kZero, *done);  // Both signed zeros.
-      as_.Movl(result, {.base = as_.rbp, .disp = offsetof(ThreadState, cpu.cached_fpcr)});
-      as_.Testl(result, int32_t{1 << 24});
-      as_.Jcc(Condition::kZero, *normal);
-      as_.Orl(fpsr, int32_t{1 << 7});  // IDC, even when DAZ consumes the input.
-      as_.Xorl(result, result);
-      as_.Jmp(*done);
-
-      as_.Bind(normal);
-      as_.Cmpq(magnitude, limit);
-      as_.Jcc(Condition::kAboveEqual, *invalid);
-      if (is_unsigned && wide) {
-        auto* direct = as_.MakeLabel();
-        load(limit, uint64_t{bias + 63 - fbits} << (fraction + 1));
-        as_.Cmpq(magnitude, limit);
-        as_.Jcc(Condition::kBelow, *direct);
-        // A valid high unsigned X has scaled exponent 63, no fraction
-        // below the units bit, and the implicit leading one at bit 63.
-        as_.Movq(result, raw);
-        as_.Shlq(result, static_cast<int8_t>(63 - fraction));
-        as_.Btsq(result, int8_t{63});
-        as_.Jmp(*done);
-        as_.Bind(direct);
-      }
+      auto* special = as_.MakeLabel();
+      auto* direct = as_.MakeLabel();
+      // One unsigned comparison covers normal inputs in the direct
+      // range. Keep the raw high-word load independent of the FP load.
+      const int32_t first = is_double ? 0x00100000 : 0x00800000;
+      as_.Movl(result, {.base = as_.rbp, .disp = VRegOffset(rn) + lane * 8 + (is_double ? 4 : 0)});
+      if (is_double) as_.Movsd(x, src);
+      else as_.Movss(x, src);
+      if (!is_unsigned) as_.Andl(result, int32_t{0x7fffffff});
+      as_.Subl(result, first);
+      as_.Cmpl(result, limits.DirectEnd(is_double, is_unsigned && wide) - first);
+      as_.Jcc(Condition::kAboveEqual, *special);
+      as_.Bind(direct);
       if (fbits) {
         load(limit, uint64_t{bias + fbits} << fraction);
         if (is_double) {
@@ -301,6 +269,50 @@
       }
       as_.Jmp(*done);
 
+      as_.Bind(special);
+      // Doubling the encoding drops the sign into CF. Compare magnitudes
+      // (also doubled) as unsigned integers, including for either NaN sign.
+      load(limit, limits.positive * 2);
+      load(result, limits.negative * 2);
+      if (is_double) {
+        as_.Movq(raw, x);
+        as_.Movq(magnitude, raw);
+        as_.Addq(magnitude, magnitude);
+      } else {
+        as_.Movd(raw, x);
+        as_.Movl(magnitude, raw);
+        as_.Addl(magnitude, magnitude);
+      }
+      as_.Cmovq(Condition::kBelow, limit, result);
+      load(result, uint64_t{2} << fraction);
+      as_.Cmpq(magnitude, result);
+      as_.Jcc(Condition::kAboveEqual, *normal);
+      as_.Xorl(result, result);
+      as_.Testq(magnitude, magnitude);
+      as_.Jcc(Condition::kZero, *done);  // Both signed zeros.
+      as_.Movl(result, {.base = as_.rbp, .disp = offsetof(ThreadState, cpu.cached_fpcr)});
+      as_.Testl(result, int32_t{1 << 24});
+      as_.Jcc(Condition::kZero, *normal);
+      as_.Orl(fpsr, int32_t{1 << 7});  // IDC, even when DAZ consumes the input.
+      as_.Xorl(result, result);
+      as_.Jmp(*done);
+
+      as_.Bind(normal);
+      as_.Cmpq(magnitude, limit);
+      as_.Jcc(Condition::kAboveEqual, *invalid);
+      if (is_unsigned && wide) {
+        load(limit, uint64_t{bias + 63 - fbits} << (fraction + 1));
+        as_.Cmpq(magnitude, limit);
+        as_.Jcc(Condition::kBelow, *direct);
+        // A valid high unsigned X has scaled exponent 63, no fraction
+        // below the units bit, and the implicit leading one at bit 63.
+        as_.Movq(result, raw);
+        as_.Shlq(result, static_cast<int8_t>(63 - fraction));
+        as_.Btsq(result, int8_t{63});
+        as_.Jmp(*done);
+      } else {
+        as_.Jmp(*direct);
+      }
       as_.Bind(invalid);
       as_.Orl(fpsr, int32_t{1});  // IOC only, even for fractional overflow.
       as_.Movq(result, static_cast<int64_t>(max));
