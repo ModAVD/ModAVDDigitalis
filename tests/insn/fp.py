@@ -387,6 +387,21 @@ def prior_seeds(entry, seed, stack, weekly, symbols, layout):
             for rounding in range(4):
                 for sign in (0, 1 << (source_width-1)):
                     exact(magnitude | sign, rounding)
+    # Keep the original NaN sign cases in the native and QEMU corpus.
+    # FRECPS negates its first input, even when its quiet bit is the
+    # only set fraction bit. Change DN independently of the operands.
+    if n in (0x5e22fc20, 0x5e62fc20):  # frecps s0,s1,s2 or d0,d1,d2
+        width = 8 if n == 0x5e62fc20 else 4
+        qnan = 0x7ff8000000000000 if width == 8 else 0x7fc00000
+        for factor in (1, 2):
+            rhs = (1022 + factor) << 52 if width == 8 else (126 + factor) << 23
+            for dn in (0, 1 << 25):
+                block = bytearray(cases[0])
+                put(block, "FPCR", dn)
+                for reg, value in (("V1", qnan), ("V2", rhs)):
+                    start = layout[reg]
+                    block[start:start+width] = value.to_bytes(width, "little")
+                cases.append(bytes(block))
     rng=random.Random((seed<<32)^n)
     for _ in range(tail_inputs(seed,weekly)):
         add(rng.randrange(32),rng.randrange(16),rng.getrandbits(32)&all_sticky,(),rng)
