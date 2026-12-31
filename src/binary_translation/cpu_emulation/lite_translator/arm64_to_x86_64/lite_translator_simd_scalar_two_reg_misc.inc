@@ -77,18 +77,12 @@
       } else {
         as_.Movl(limit, high);
       }
-      // Bias a signed destination to [0, 2^bits). For H/S sources
-      // compare in a dword. A D source needs all 64 bits.
-      if (bits < 32) {
-        if (signed_dst) as_.Leal(bound, {.base = value, .disp = 1 << (bits - 1)});
-        as_.Cmpl(signed_dst ? bound : value, (1 << bits) - 1);
-        saturated = Condition::kAbove;
-      } else {
-        as_.Movq(bound, value);
-        if (signed_dst) as_.Subq(bound, INT32_MIN);
-        as_.Shrq(bound, bits);
-        saturated = Condition::kNotZero;
-      }
+      // Translate [MIN, MAX] to [0, 2^bits) for a signed destination.
+      // Testing all the upper bits also catches negative SQXTUN inputs.
+      as_.Movq(bound, value);
+      if (signed_dst) as_.Subq(bound, static_cast<int32_t>(-(int64_t{1} << (bits - 1))));
+      as_.Shrq(bound, bits);
+      saturated = Condition::kNotZero;
     }
     as_.Cmovl(saturated, value, limit);
     if (bits == 8) as_.Movzxbl(value, value);

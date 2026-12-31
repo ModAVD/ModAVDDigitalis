@@ -7935,7 +7935,7 @@ HeavyOptimizerFrontend::FpRegister HeavyOptimizerFrontend::EmitSaturatingAddSub(
 // wide value, before the discarded high bits are lost.
 HeavyOptimizerFrontend::FpRegister HeavyOptimizerFrontend::EmitSaturatingNarrow(
     FpRegister x, uint8_t size, bool signed_src, bool signed_dst, bool scalar) {
-  FpRegister original = CopySimd(x);
+  FpRegister original = scalar && size < 2 ? x : CopySimd(x);
   if (size == 2) {
     auto set_const = [&](FpRegister r, int64_t v) {
       Register gp = std::get<0>(Gen<x86_64::MovqRegImm>(v));
@@ -7992,7 +7992,10 @@ HeavyOptimizerFrontend::FpRegister HeavyOptimizerFrontend::EmitSaturatingNarrow(
     GenRaw<x86_64::PshufdXRegXRegImm>(x.machine_reg(), x.machine_reg(), int8_t{0b00001000});
     return x;
   }
-  FpRegister xz = AllocZeroedSimdReg();
+  // Read the scalar before the unsigned pre-clamp. PACK may duplicate
+  // the input since KeepScalarLane discards everything but lane zero.
+  if (scalar) EmitScalarNarrowQc(x, size, signed_dst);
+  FpRegister xz = scalar ? x : AllocZeroedSimdReg();
   if (!signed_src) {
     // PACKUS interprets the input as signed. Clamp unsigned values first.
     FpRegister xm = AllocTempSimdReg();
@@ -8018,7 +8021,6 @@ HeavyOptimizerFrontend::FpRegister HeavyOptimizerFrontend::EmitSaturatingNarrow(
     GenRaw<x86_64::PackusdwXRegXReg>(x.machine_reg(), xz.machine_reg());
   }
   if (scalar) {
-    EmitScalarNarrowQc(original, size, signed_dst);
     KeepScalarLane(x, size);
     return x;
   }
