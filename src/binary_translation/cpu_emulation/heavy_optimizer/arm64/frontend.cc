@@ -208,17 +208,16 @@ struct alignas(16) FpStepTable {
   }
 
   Lanes minuend;
-  // The result for the product of a zero and an infinity.
-  Lanes special;
+  Lanes infinity = Splat(std::numeric_limits<T>::infinity());
   Lanes half = Splat(T{0.5});
   Lanes exponent_unit = Splat(std::numeric_limits<T>::min());
   Lanes nan = Splat(std::numeric_limits<T>::quiet_NaN());
 };
 
 template <typename T>
-constexpr FpStepTable<T> kFrecpsTable{FpStepTable<T>::Splat(2), FpStepTable<T>::Splat(2)};
+constexpr FpStepTable<T> kFrecpsTable{FpStepTable<T>::Splat(2)};
 template <typename T>
-constexpr FpStepTable<T> kFrsqrtsTable{FpStepTable<T>::Splat(3), FpStepTable<T>::Splat(1.5)};
+constexpr FpStepTable<T> kFrsqrtsTable{FpStepTable<T>::Splat(3)};
 
 // PSHUFB masks for the interleaved LD2/LD3/LD4 and ST2/ST3/ST4. The guest
 // memory of one instruction, num_regs * (Q ? 16 : 8) bytes, is moved as
@@ -17642,7 +17641,7 @@ void HeavyOptimizerFrontend::EmitFpEstimate(uint8_t rd, uint8_t rn, int lanes, b
 }
 
 // FRECPS: 2 - n * m, FRSQRTS: (3 - n * m) / 2. Round only the final result.
-// A NaN operand gives the default NaN, zero times infinity gives 2 or 1.5.
+// Zero times infinity gives 2 or 1.5 without raising invalid.
 HeavyOptimizerFrontend::FpRegister HeavyOptimizerFrontend::EmitFpStep(uint8_t rn,
                                                                       uint8_t rm,
                                                                       bool is_double,
@@ -17681,11 +17680,15 @@ HeavyOptimizerFrontend::FpRegister HeavyOptimizerFrontend::EmitFpStep(uint8_t rn
     GenRaw<x86_64::MovdqaXRegXReg>(dst, mask);
   };
 
-  // Inactive .2S lanes must not contribute to FPSR.
-  MachineReg n = GetVRegVector(rn, q || !is_rsqrt).machine_reg();
-  MachineReg m = GetVRegVector(rm, q || !is_rsqrt).machine_reg();
+  const int active = is_scalar ? 1 : (is_double || !q ? 2 : 4);
+  if (!is_rsqrt) RecordFpInputDenormals(rn, rm, is_double, active);
+  auto load = [&](uint8_t reg) {
+    return is_scalar && !is_rsqrt ? GetVRegScalar(reg, is_double).machine_reg()
+                                  : GetVRegVector(reg, q).machine_reg();
+  };
+  MachineReg n = load(rn);
+  MachineReg m = load(rm);
   MachineReg result = constant(offsetof(Table, minuend));
-  MachineReg half;
   if (is_rsqrt) {
     // Handle NaNs, infinities and subnormals in the interpreter before
     // the FMA can raise an exception (notably for 0 * infinity). Adding
@@ -17734,17 +17737,15 @@ HeavyOptimizerFrontend::FpRegister HeavyOptimizerFrontend::EmitFpStep(uint8_t rn
     GenRaw<x86_64::PandXRegXReg>(shift, unit);
     GenRaw<x86_64::PsubdXRegXReg>(n, shift);
     GenRaw<x86_64::PsubdXRegXReg>(result, shift);
-    half = constant(offsetof(Table, half));
+    MachineReg half = constant(offsetof(Table, half));
     GenRaw<x86_64::PadddXRegXReg>(half, shift);
-  }
-  if (is_scalar) {
-    is_double ? (void)GenRaw<x86_64::Vfnmadd231sdXRegXRegXReg>(result, n, m)
-              : (void)GenRaw<x86_64::Vfnmadd231ssXRegXRegXReg>(result, n, m);
-  } else {
-    is_double ? (void)GenRaw<x86_64::Vfnmadd231pdXRegXRegXReg>(result, n, m)
-              : (void)GenRaw<x86_64::Vfnmadd231psXRegXRegXReg>(result, n, m);
-  }
-  if (is_rsqrt) {
+    if (is_scalar) {
+      is_double ? (void)GenRaw<x86_64::Vfnmadd231sdXRegXRegXReg>(result, n, m)
+                : (void)GenRaw<x86_64::Vfnmadd231ssXRegXRegXReg>(result, n, m);
+    } else {
+      is_double ? (void)GenRaw<x86_64::Vfnmadd231pdXRegXRegXReg>(result, n, m)
+                : (void)GenRaw<x86_64::Vfnmadd231psXRegXRegXReg>(result, n, m);
+    }
     // Cancellation near 3 cannot produce a nonzero subnormal difference.
     if (is_scalar) {
       is_double ? (void)GenRaw<x86_64::MulsdXRegXReg>(result, half)
@@ -17756,29 +17757,99 @@ HeavyOptimizerFrontend::FpRegister HeavyOptimizerFrontend::EmitFpStep(uint8_t rn
     return FpRegister{result};
   }
 
-  auto nan = x86_64::Assembler::Condition::kNotZero;
-  Register flags;
+  auto subtract_product = [&](MachineReg result, MachineReg n, MachineReg m) {
+    if (is_scalar) {
+      if (is_double) GenRaw<x86_64::Vfnmadd231sdXRegXRegXReg>(result, n, m)->set_has_side_effects();
+      else GenRaw<x86_64::Vfnmadd231ssXRegXRegXReg>(result, n, m)->set_has_side_effects();
+    } else {
+      if (is_double) GenRaw<x86_64::Vfnmadd231pdXRegXRegXReg>(result, n, m)->set_has_side_effects();
+      else GenRaw<x86_64::Vfnmadd231psXRegXRegXReg>(result, n, m)->set_has_side_effects();
+    }
+  };
+  // A separate multiply to detect 0 * infinity would itself raise IOC
+  // or lose precision. Classify the original exponents before the FMA.
+  auto exponent = constant(offsetof(Table, infinity));
+  auto nonfinite = [&](MachineReg x) {
+    auto mask = CopySimd(FpRegister{x}).machine_reg();
+    GenRaw<x86_64::PandXRegXReg>(mask, exponent);
+    GenRaw<x86_64::PcmpeqdXRegXReg>(mask, exponent);
+    return mask;
+  };
+  auto suspect = nonfinite(n);
+  if (rn != rm) GenRaw<x86_64::PorXRegXReg>(suspect, nonfinite(m));
+  Register mask = is_double ? std::get<0>(Gen<x86_64::MovmskpdRegXReg>(suspect))
+                            : std::get<0>(Gen<x86_64::MovmskpsRegXReg>(suspect));
+  Register flags = std::get<0>(Gen<x86_64::TestlRegImm>(mask, (1 << active) - 1));
+  auto* ir = builder_.ir();
+  auto* hot = ir->NewBasicBlock();
+  auto* cold = ir->NewBasicBlock();
+  auto* done = ir->NewBasicBlock();
+  cold->MarkAsCold();
+  ir->AddEdge(builder_.bb(), cold);
+  ir->AddEdge(builder_.bb(), hot);
+  using Cond = x86_64::Assembler::Condition;
+  builder_.Gen<CondBranch>(Cond::kNotZero, cold, hot, flags);
+
+  builder_.StartBasicBlock(hot);
+  subtract_product(result, n, m);
+  ir->AddEdge(hot, done);
+  builder_.Gen<berberis::Branch>(done);
+
+  builder_.StartBasicBlock(cold);
   if (is_scalar) {
-    flags = is_double ? std::get<0>(Gen<x86_64::UcomisdXRegXReg>(result, result))
-                      : std::get<0>(Gen<x86_64::UcomissXRegXReg>(result, result));
-    nan = x86_64::Assembler::Condition::kParityEven;
-  } else {
-    FpRegister mask = AllocTempSimdReg();
-    GenRaw<x86_64::MovdqaXRegXReg>(mask.machine_reg(), result);
-    compare_unordered(mask.machine_reg(), result);
-    flags = TestNaNMask(mask, 16);
+    // The following comparisons are packed. Forwarding may have left
+    // signaling NaNs in the unused lanes of the scalar sources.
+    FpRegister a = AllocTempSimdReg();
+    FpRegister b = AllocTempSimdReg();
+    EmitScalarToSimd(a, FpRegister{n}, is_double);
+    EmitScalarToSimd(b, FpRegister{m}, is_double);
+    n = a.machine_reg();
+    m = b.machine_reg();
   }
-  EmitCold(nan, flags, [&] {
-    MachineReg is_nan = AllocTempSimdReg().machine_reg();
-    GenRaw<x86_64::MovdqaXRegXReg>(is_nan, result);
-    compare_unordered(is_nan, result);
-    MachineReg from_operand = AllocTempSimdReg().machine_reg();
-    GenRaw<x86_64::MovdqaXRegXReg>(from_operand, n);
-    compare_unordered(from_operand, m);
-    MachineReg fixed = constant(offsetof(Table, special));
-    select(fixed, from_operand, constant(offsetof(Table, nan)));
-    select(result, is_nan, fixed);
+  auto clear_if_zero = [&](MachineReg x, MachineReg other) {
+    auto z = AllocZeroedSimdReg().machine_reg();
+    if (is_double) GenRaw<x86_64::CmpeqpdXRegXReg>(z, other);
+    else GenRaw<x86_64::CmpeqpsXRegXReg>(z, other);
+    GenRaw<x86_64::PandnXRegXReg>(z, x);
+    return z;
+  };
+  // A zero input makes the product zero even with an infinity. A NaN
+  // operand still takes precedence and will replace that lane below.
+  subtract_product(result, clear_if_zero(n, m), clear_if_zero(m, n));
+  MachineReg nan_n = CopySimd(FpRegister{n}).machine_reg();
+  MachineReg nan_m = CopySimd(FpRegister{m}).machine_reg();
+  compare_unordered(nan_n, n);
+  compare_unordered(nan_m, m);
+
+  // FRECPS processes {-n, m}. Prefer the first NaN unless it is
+  // quiet and the second is signaling.
+  auto quiet = constant(offsetof(Table, exponent_unit));
+  GenRaw<x86_64::PsrldXRegImm>(quiet, int8_t{1});
+  auto take_n = CopySimd(FpRegister{m}).machine_reg();
+  GenRaw<x86_64::PandnXRegXReg>(take_n, n);
+  GenRaw<x86_64::PandXRegXReg>(take_n, quiet);
+  GenRaw<x86_64::PandXRegXReg>(take_n, nan_m);
+  auto zero = AllocZeroedSimdReg().machine_reg();
+  if (is_double) GenRaw<x86_64::PcmpeqqXRegXReg>(take_n, zero);
+  else GenRaw<x86_64::PcmpeqdXRegXReg>(take_n, zero);
+  GenRaw<x86_64::PandXRegXReg>(take_n, nan_n);
+  auto negated = AllocOnesSimdReg().machine_reg();
+  if (is_double) GenRaw<x86_64::PsllqXRegImm>(negated, int8_t{63});
+  else GenRaw<x86_64::PslldXRegImm>(negated, int8_t{31});
+  GenRaw<x86_64::PxorXRegXReg>(negated, n);
+  auto payload = CopySimd(FpRegister{m}).machine_reg();
+  select(payload, take_n, negated);
+  GenRaw<x86_64::PorXRegXReg>(payload, quiet);
+  Register fpcr = std::get<0>(Gen<x86_64::MovlRegOp>(
+      {.base = x86_64::kMachineRegRBP, .disp = offsetof(ThreadState, cpu.cached_fpcr)}));
+  EmitCold(Cond::kNotZero, std::get<0>(Gen<x86_64::TestlRegImm>(fpcr, 1 << 25)), [&] {
+    GenRaw<x86_64::MovdqaXRegXReg>(payload, constant(offsetof(Table, nan)));
   });
+  GenRaw<x86_64::PorXRegXReg>(nan_n, nan_m);
+  select(result, nan_n, payload);
+  ir->AddEdge(builder_.bb(), done);
+  builder_.Gen<berberis::Branch>(done);
+  builder_.StartBasicBlock(done);
   return FpRegister{result};
 }
 
