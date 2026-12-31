@@ -61,6 +61,30 @@ def in_scope(n, mnemonic):
             (n >> 24 in SCALAR_BYTES and mnemonic in SCALAR_INT))
 
 
+def scalar_saturation_words():
+    # The decoder corpus has indexed SQDMULH but no ordinary three-register
+    # scalar form. Check both a distinct destination and in-place narrowing.
+    for size in range(4):
+        for op, base in (("sqadd", 0x5e220c20), ("uqadd", 0x7e220c20),
+                         ("sqsub", 0x5e222c20), ("uqsub", 0x7e222c20)):
+            yield op, base | size << 22
+        if size in (1, 2):
+            yield "sqdmulh", 0x5e22b420 | size << 22
+            yield "sqrdmulh", 0x7e22b420 | size << 22
+        if size == 3:
+            continue
+        for op, base in (("sqxtn", 0x5e214820), ("uqxtn", 0x7e214820), ("sqxtun", 0x7e212820)):
+            yield op, base | size << 22
+        # Shift by one and by the full destination width. At the latter
+        # boundary rounding alone can turn a fitting value into saturation.
+        width = 8 << size
+        for shift in (1, width):
+            for op, base in (("sqshrn", 0x5f009420), ("uqshrn", 0x7f009420),
+                             ("sqshrun", 0x7f008420), ("sqrshrn", 0x5f009c20),
+                             ("uqrshrn", 0x7f009c20), ("sqrshrun", 0x7f008c20)):
+                yield op, base | (2*width-shift) << 16
+
+
 def inventory(rows):
     selected = {word: Form(mnemonic, shard(int(word, 16)))
                 for word, mnemonic in rows.items() if in_scope(int(word, 16), mnemonic)}
@@ -110,6 +134,12 @@ def inventory(rows):
         selected = {w: Form(f.name, f.category, w in heads)
                     for w, f in selected.items() if w not in deferred}
         originals -= deferred
+    # Do not let the new words replace existing consumer-chain heads.
+    for op, base in scalar_saturation_words():
+        for n in (base, base | 1):
+            word = f"{n:08x}"
+            if word not in rows:
+                selected.setdefault(word, Form(op, shard(n), chain=False))
     return selected, originals
 
 
@@ -468,6 +498,37 @@ def prior_seeds(entry, seed, stack, weekly, symbols, layout):
     return legacy[:end] + extra + legacy[end:]
 
 
+def scalar_qc_cases(entry, first, layout):
+    # Equal clamped results on either side of the saturation threshold.
+    # Keep the ignored upper lanes nonzero and vary the incoming sticky bit.
+    word, op = int(entry["word"], 16), entry["form"]
+    if word >> 24 in (0x5e, 0x7e) and op in ("sqdmulh", "sqrdmulh"):
+        width = 8 << (word >> 22 & 3)
+        minimum = 1 << (width-1)
+        pairs = ((minimum, minimum), (minimum, minimum+1))
+    elif word >> 24 in (0x5f, 0x7f) and op in ("sqrshrn", "uqrshrn"):
+        imm = word >> 16 & 127
+        width = 1 << imm.bit_length()
+        shift = width - imm
+        limit = 1 << (width//2 - int(op == "sqrshrn"))
+        threshold = (2*limit-1) << (shift-1)
+        pairs = ((threshold-1, None), (threshold, None))
+    else:
+        return []
+    out = []
+    for a, b in pairs:
+        for qc in (0, 1 << 27):
+            block = bytearray(first)
+            put(block, layout, "FPSR", qc | 0x91)
+            put(block, layout, "FPCR", 0)
+            for reg, value in ((word >> 5 & 31, a), (word >> 16 & 31, b)):
+                if value is not None:
+                    poison = ((1 << 128) - 1) ^ ((1 << width) - 1)
+                    put(block, layout, f"V{reg}", poison | value)
+            out.append(bytes(block))
+    return out
+
+
 def seeds(entry, seed, stack, weekly, symbols, layout):
     prior = prior_seeds(entry, seed, stack, weekly, symbols, layout)
     tail = tail_inputs(seed, weekly)
@@ -475,6 +536,7 @@ def seeds(entry, seed, stack, weekly, symbols, layout):
     added = rounding_cases(entry, prior[0], layout)
     if added:
         entry["rounding_fixed_start"] = end
+    added += scalar_qc_cases(entry, prior[0], layout)
     suffix = prior[end:]
     if weekly and "added_fixed_start" in entry:
         # Only the dedicated weekly tail changes. Preserve all operand bytes,

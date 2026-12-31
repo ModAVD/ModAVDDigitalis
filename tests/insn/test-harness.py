@@ -3,6 +3,7 @@
 import argparse
 import re
 import subprocess
+import struct
 from pathlib import Path
 import tempfile
 import sys
@@ -571,7 +572,6 @@ with tempfile.TemporaryDirectory() as tmp:
     # Check the value at the *exact* extreme signed location in the ELF image.
     words=("58800000","587fffe0")
     literal=path/"pattern.bin"
-    import struct
     literal.write_bytes(b"".join(struct.pack("<I",(i*65537+0x9e3779b9)&0xffffffff)
                                   for i in range((2*1048576+16)//4)))
     (path/"p.S").write_text(oracle.source([(w,w,False) for w in words],literal_pattern=literal,memory_layout=True))
@@ -799,6 +799,19 @@ print("Vector severity follows actual output lanes and exact consumer propagatio
 # CI-only checks: severity metadata never changes the raw comparison. Prove a
 # real high-half error, an integer NaN-looking mask, QC loss and FZ-only grouping.
 import vector, severity, guest_caps
+# A saturated product and its exact neighbour give identical result bits.
+# Both must reach each mode with QC initially clear as well as set.
+for word, op, inputs in (("5e62b420", "sqdmulh", ((0x8000, 0x8000), (0x8000, 0x8001))),
+                         ("5f089c20", "sqrshrn", ((0x7f7f,), (0x7f80,))),
+                         ("7f089c20", "uqrshrn", ((0xff7f,), (0xff80,)))):
+    assert (op, int(word, 16)) in set(vector.scalar_saturation_words())
+    cases=vector.scalar_qc_cases({"word":word, "form":op}, bytes(oracle.RECORD), oracle.LAYOUT)
+    for i, pair in enumerate(inputs):
+        for qc in (0, 1):
+            case=cases[2*i+qc]
+            for j, value in enumerate(pair, 1):
+                assert struct.unpack_from("<H", case, oracle.LAYOUT[f"V{j}"])[0]==value
+            assert struct.unpack_from("<I", case, oracle.LAYOUT["FPSR"])[0]==(qc << 27 | 0x91)
 seed=bytearray(oracle.RECORD)
 reference=bytearray(seed); result=bytearray(seed)
 probe={"key":"0e20f400","word":"0e20f400","form":"fmax","asm":"fmax v0.2s, v1.2s, v2.2s"}
