@@ -30,6 +30,16 @@ constexpr uint32_t kUnderflow = 1u << 3;
 constexpr uint32_t kInexact = 1u << 4;
 constexpr uint16_t kSign = 0x8000;
 
+// Vector constants shared by the two x86 widening paths. Each dword
+// contains two half encodings before conversion and one single after it.
+struct alignas(16) WidenMasks {
+  uint32_t exponent[4] = {0x7c007c00, 0x7c007c00, 0x7c007c00, 0x7c007c00};
+  uint32_t step[4] = {0x04000400, 0x04000400, 0x04000400, 0x04000400};
+  uint32_t nan[4] = {0x7fc00000, 0x7fc00000, 0x7fc00000, 0x7fc00000};
+};
+
+inline constexpr WidenMasks kWidenMasks{};
+
 // Round magnitude * 2^scale once. Arm detects tininess before rounding,
 // even when the rounded result is the smallest normal half.
 inline uint16_t Round(ThreadState* state,
@@ -127,41 +137,6 @@ inline void Run(ThreadState* state, uint32_t args) {
   const auto kind = static_cast<Kind>(args >> 10);
   const uint64_t result = Narrow(state, kind, state->cpu.v[(args >> 5) & 31]);
   dst = kind == kVectorHigh ? (__uint128_t{result} << 64) | static_cast<uint64_t>(dst) : result;
-}
-
-enum class Direction { kDown, kUp, kZero };
-
-// Round a half directly to a signed or unsigned 16-, 32- or 64-bit integer.
-// FZ16 applies before the optional fixed-point scale, independently of FZ.
-inline uint64_t ToInteger(ThreadState* state,
-                          uint16_t bits,
-                          unsigned width,
-                          bool is_unsigned,
-                          Direction direction,
-                          int fbits = 0) {
-  const bool negative = bits & kSign;
-  const unsigned exponent = (bits >> 10) & 31;
-  const unsigned fraction = bits & 1023;
-  if (!exponent && (state->cpu.cached_fpcr & (1u << 19))) return 0;
-  const uint64_t mask = UINT64_MAX >> (64 - width);
-  const uint64_t limit = is_unsigned ? (negative ? 0 : mask) : (mask >> 1) + negative;
-  const uint64_t significand = exponent ? 1024 + fraction : fraction;
-  const int shift = static_cast<int>(exponent ? exponent : 1) - 25 + fbits;
-  auto& flags = state->cpu.emulated_fpsr;
-  // A normal significand has 11 bits. A larger shift overflows even Xd.
-  if (exponent != 31 && shift <= 53) {
-    uint64_t value = shift < 0 ? significand >> -shift : significand << shift;
-    const bool inexact = shift < 0 && (value << -shift) != significand;
-    if (inexact && direction == (negative ? Direction::kDown : Direction::kUp)) ++value;
-    if (value <= limit) {
-      if (inexact) flags |= kInexact;
-      return (negative ? -value : value) & mask;
-    }
-  }
-  // Invalid replaces inexact for this lane, preserving all earlier flags.
-  flags |= kInvalid;
-  if (exponent == 31 && fraction) return 0;
-  return (negative ? -limit : limit) & mask;
 }
 
 // Keep the entire integer and apply the fixed-point scale to its exponent.

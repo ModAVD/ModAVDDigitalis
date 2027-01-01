@@ -1480,8 +1480,17 @@
           SimdRegister xn = AllocTempSimdReg();
           SimdRegister xm = AllocTempSimdReg();
           if (!success()) { return; }
-          as_.Movdqu(xn, {.base = Assembler::rbp, .disp = vn_off});
-          as_.Movdqu(xm, {.base = Assembler::rbp, .disp = vm_off});
+          if (args.q) {
+            LoadVReg(xn, args.rn);
+            LoadVReg(xm, args.rm);
+          } else {
+            // Masking only the result would still compare inactive NaNs.
+            as_.Movq(xn, {.base = Assembler::rbp, .disp = vn_off});
+            as_.Movq(xm, {.base = Assembler::rbp, .disp = vm_off});
+          }
+          RecordFpInputDenormals(xn, args.rn == args.rm ? xn : xm,
+                                 is_double, is_double || !args.q ? 2 : 4);
+          if (!success()) return;
           if (is_abs) {
             // Sign-clear mask: 0x7FFFFFFF per dword (FP32) or
             // 0x7FFFFFFFFFFFFFFF per qword (FP64).
@@ -2102,26 +2111,7 @@
         StoreVReg(args.rd, xmm_d);
         return;
       }
-      // FRECPS / FRSQRTS vector three-same (FP32 .2S/.4S, FP64 .2D).
-      //
-      // Lane-parallel lift of the scalar FRECPS/FRSQRTS JIT path
-      // (AdvSimdScalarThreeSame).  Same single-rounded structure:
-      //
-      //   FRECPS  result = 2 - a*b                    (special-case overrides)
-      //   FRSQRTS result = (3 - a*b) / 2              (see EmitFrsqrts)
-      //
-      // Implemented as VFNMADD231PD/PS of (K_fma - a*b) into a destination
-      // pre-loaded with broadcast K_fma.  The special-case override fires
-      // when a*b is NaN but neither input is NaN — i.e. the (±0, ±inf)
-      // cross — and replaces the lane with the saturation constant K_sat
-      // (positive +2.0 for FRECPS, +1.5 for FRSQRTS; sign is *not* fixed
-      // up from sign(a) XOR sign(b), unlike FMULX).  NaN inputs override
-      // the lane with the default qNaN.
-      //
-      // FP16 .4H/.8H lowers via F16C round-trip into the FP32 algorithm
-      // below; see the dedicated FP16 branch.  Hosts without FMA3 bail
-      // (no MUL+SUB fallback — that would double-round, violating ARM's
-      // fused semantics).  Reserved .1D shape (size=01 && q=0) bails.
+      // FRECPS and FRSQRTS share their scalar and packed lowerings.
       case Decoder::AdvSimdThreeSameOpcode::kFrecpsV:
       case Decoder::AdvSimdThreeSameOpcode::kFrsqrtsV: {
         // HalfStep handles the half-precision forms.
@@ -2132,93 +2122,7 @@
           EmitFrsqrts(args.rd, args.rn, args.rm, is_double, args.q ? 16 : 8);
           return;
         }
-        const int64_t k_fma_bits_d = 0x4000000000000000LL;
-        const int32_t k_fma_bits_s = 0x40000000;
-        const int64_t k_sat_bits_d = k_fma_bits_d;
-        const int32_t k_sat_bits_s = k_fma_bits_s;
-        const int64_t qnan_bits_d  = int64_t{0x7FF8000000000000LL};
-        const int32_t qnan_bits_s  = int32_t{0x7FC00000};
-
-        SimdRegister xmm_n = AllocTempSimdReg();
-        SimdRegister xmm_m = AllocTempSimdReg();
-        SimdRegister xmm_mul = AllocTempSimdReg();
-        SimdRegister xmm_iu = AllocTempSimdReg();
-        SimdRegister xmm_special = AllocTempSimdReg();
-        if (!success()) { return; }
-
-        LoadVReg(xmm_n, args.rn);
-        LoadVReg(xmm_m, args.rm);
-
-        // mul = a * b (only its NaN bit is observed via cmpunord below).
-        as_.Movdqa(xmm_mul, xmm_n);
-        if (is_double) as_.Mulpd(xmm_mul, xmm_m);
-        else            as_.Mulps(xmm_mul, xmm_m);
-
-        // input_unord = cmpunord(a, b): per-lane all-ones iff a or b NaN.
-        as_.Movdqa(xmm_iu, xmm_n);
-        if (is_double) as_.Cmpunordpd(xmm_iu, xmm_m);
-        else            as_.Cmpunordps(xmm_iu, xmm_m);
-
-        // mul_unord = cmpunord(mul, mul) reused in xmm_mul (product value
-        // no longer needed past this point — only its NaN bit matters).
-        if (is_double) as_.Cmpunordpd(xmm_mul, xmm_mul);
-        else            as_.Cmpunordps(xmm_mul, xmm_mul);
-
-        // special_mask = (NOT input_unord) AND mul_unord.  Pandn writes
-        // (NOT dst) AND src.  Keep input_unord alive in xmm_iu.
-        as_.Movdqa(xmm_special, xmm_iu);
-        as_.Pandn(xmm_special, xmm_mul);
-        // xmm_mul now free as scratch.
-
-        // Normal-path result = K_fma - a*b via VFNMADD231(dst, n, m):
-        // load broadcast K_fma into xmm_mul, then dst -= n*m in-place.
-        Register tmp_gpr = AllocTempReg();
-        if (is_double) {
-          as_.Movq(tmp_gpr, k_fma_bits_d);
-          as_.Movq(xmm_mul, tmp_gpr);
-          as_.Punpcklqdq(xmm_mul, xmm_mul);
-          as_.Vfnmadd231pd(xmm_mul, xmm_n, xmm_m);
-        } else {
-          as_.Movl(tmp_gpr, k_fma_bits_s);
-          as_.Movd(xmm_mul, tmp_gpr);
-          as_.Pshufd(xmm_mul, xmm_mul, int8_t{0});
-          as_.Vfnmadd231ps(xmm_mul, xmm_n, xmm_m);
-        }
-
-        // xmm_mul now holds fma_result.  xmm_n, xmm_m are free as scratch.
-
-        // First select: result_first = special_mask ? K_sat : fma_result.
-        // Broadcast K_sat into xmm_n.
-        if (is_double) {
-          as_.Movq(tmp_gpr, k_sat_bits_d);
-          as_.Movq(xmm_n, tmp_gpr);
-          as_.Punpcklqdq(xmm_n, xmm_n);
-        } else {
-          as_.Movl(tmp_gpr, k_sat_bits_s);
-          as_.Movd(xmm_n, tmp_gpr);
-          as_.Pshufd(xmm_n, xmm_n, int8_t{0});
-        }
-        as_.Pand(xmm_n, xmm_special);       // xmm_n = K_sat AND special
-        as_.Pandn(xmm_special, xmm_mul);    // xmm_special = (NOT special) AND fma
-        as_.Por(xmm_n, xmm_special);        // xmm_n = result_first
-
-        // Second select: result_final = input_unord ? qnan : result_first.
-        // Broadcast qNaN into xmm_m (b is no longer needed).
-        if (is_double) {
-          as_.Movq(tmp_gpr, qnan_bits_d);
-          as_.Movq(xmm_m, tmp_gpr);
-          as_.Punpcklqdq(xmm_m, xmm_m);
-        } else {
-          as_.Movl(tmp_gpr, qnan_bits_s);
-          as_.Movd(xmm_m, tmp_gpr);
-          as_.Pshufd(xmm_m, xmm_m, int8_t{0});
-        }
-        as_.Pand(xmm_m, xmm_iu);            // xmm_m = qnan AND iu
-        as_.Pandn(xmm_iu, xmm_n);           // xmm_iu = (NOT iu) AND result_first
-        as_.Por(xmm_m, xmm_iu);             // xmm_m = result_final
-
-        if (!args.q) MaskLow64(xmm_m);
-        StoreVReg(args.rd, xmm_m);
+        EmitFrecps(args.rd, args.rn, args.rm, is_double, args.q ? 16 : 8);
         return;
       }
       // SQDMULH / SQRDMULH three-same vector: saturating

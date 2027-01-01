@@ -22,6 +22,133 @@
 // Methods:
 //   AdvSimdScalarThreeSame
 
+  // Single and double precision FRECPS. Keep the ordinary FMA independent
+  // of the integer test for non-finite inputs. Never multiply first just to
+  // find 0 * infinity: that raises IOC and can also introduce UFC or IXC.
+  void EmitFrecps(uint8_t rd, uint8_t rn, uint8_t rm, bool is_double, int bytes) {
+    SimdRegister n = AllocTempSimdReg();
+    SimdRegister m = AllocTempSimdReg();
+    SimdRegister result = AllocTempSimdReg();
+    SimdRegister a = AllocTempSimdReg();
+    SimdRegister b = AllocTempSimdReg();
+    SimdRegister bits = AllocTempSimdReg();
+    SimdRegister nan_n = AllocTempSimdReg();
+    SimdRegister nan_m = AllocTempSimdReg();
+    Register tmp = AllocTempReg();
+    if (!success()) return;
+    auto load = [&](SimdRegister dst, uint8_t reg) {
+      if (bytes == 4) as_.Movss(dst, {.base = as_.rbp, .disp = VRegOffset(reg)});
+      else if (bytes == 8) as_.Movq(dst, {.base = as_.rbp, .disp = VRegOffset(reg)});
+      else LoadVReg(dst, reg);
+    };
+    auto splat = [&](SimdRegister dst, uint32_t single, uint64_t dbl) {
+      if (is_double) {
+        as_.Movq(tmp, static_cast<int64_t>(dbl));
+        as_.Movq(dst, tmp);
+        as_.Punpcklqdq(dst, dst);
+      } else {
+        as_.Movl(tmp, static_cast<int32_t>(single));
+        as_.Movd(dst, tmp);
+        as_.Pshufd(dst, dst, int8_t{0});
+      }
+    };
+    auto subtract_product = [&](SimdRegister lhs, SimdRegister rhs) {
+      if (is_double) as_.Vfnmadd231pd(result, lhs, rhs);
+      else as_.Vfnmadd231ps(result, lhs, rhs);
+    };
+    load(n, rn);
+    load(m, rm);
+    RecordFpInputDenormals(n, rn == rm ? n : m, is_double, bytes / (is_double ? 8 : 4));
+    if (!success()) return;
+
+    auto* special = as_.MakeLabel();
+    auto* done = as_.MakeLabel();
+    splat(result, 0x40000000, 0x4000000000000000ULL);
+    splat(bits, 0x7f800000, 0x7ff0000000000000ULL);
+    as_.Movdqa(a, n);
+    if (rn != rm && bytes < 16) {
+      // The loads zeroed all bytes outside the active lanes.
+      if (bytes == 4) as_.Punpckldq(a, m);
+      else as_.Punpcklqdq(a, m);
+    }
+    as_.Pand(a, bits);
+    if (rn != rm && bytes == 16) {
+      // Each masked exponent fits in one nonnegative 16-bit word.
+      // The larger exponent is all ones if either input is non-finite.
+      as_.Movdqa(b, m);
+      as_.Pand(b, bits);
+      as_.Pmaxsw(a, b);
+    }
+    as_.Pcmpeqd(a, bits);  // MOVMSKPD observes the high dword only.
+    if (is_double) as_.Movmskpd(tmp, a);
+    else as_.Movmskps(tmp, a);
+    as_.Testl(tmp, tmp);
+    as_.Jcc(Condition::kNotZero, *special);
+    subtract_product(n, m);
+    as_.Jmp(*done);
+
+    as_.Bind(special);
+    // If an operand is zero (including DAZ), zero the other one too.
+    // This produces +2 without IOC. Override NaN lanes separately.
+    as_.Pxor(a, a);
+    as_.Pxor(b, b);
+    as_.Movdqa(nan_n, n);
+    as_.Movdqa(nan_m, m);
+    if (is_double) {
+      as_.Cmpeqpd(a, m);
+      as_.Cmpeqpd(b, n);
+      as_.Cmpunordpd(nan_n, n);
+      as_.Cmpunordpd(nan_m, m);
+    } else {
+      as_.Cmpeqps(a, m);
+      as_.Cmpeqps(b, n);
+      as_.Cmpunordps(nan_n, n);
+      as_.Cmpunordps(nan_m, m);
+    }
+    as_.Pandn(a, n);
+    as_.Pandn(b, m);
+    subtract_product(a, b);
+
+    auto* use_default = as_.MakeLabel();
+    auto* merge = as_.MakeLabel();
+    as_.Testb({.base = as_.rbp, .disp = offsetof(ThreadState, cpu.cached_fpcr) + 3}, int8_t{2});
+    as_.Jcc(Condition::kNotZero, *use_default);
+    // In {-n, m}, prefer n unless it is quiet and m is signaling.
+    splat(bits, 0x00400000, 0x0008000000000000ULL);
+    as_.Movdqa(a, m);
+    as_.Pandn(a, n);
+    as_.Pand(a, bits);
+    as_.Pand(a, nan_m);
+    as_.Pxor(b, b);
+    if (is_double) as_.Pcmpeqq(a, b);
+    else as_.Pcmpeqd(a, b);
+    as_.Pand(a, nan_n);
+    splat(b, 0x80000000u, 0x8000000000000000ULL);
+    as_.Pxor(b, n);
+    as_.Pand(b, a);
+    as_.Pandn(a, m);
+    as_.Por(b, a);
+    as_.Por(b, bits);
+    as_.Jmp(*merge);
+    as_.Bind(use_default);
+    splat(b, 0x7fc00000, 0x7ff8000000000000ULL);
+    as_.Bind(merge);
+    as_.Por(nan_n, nan_m);
+    as_.Pand(b, nan_n);
+    as_.Pandn(nan_n, result);
+    as_.Por(b, nan_n);
+    as_.Movdqa(result, b);
+
+    as_.Bind(done);
+    if (bytes == 4) {
+      as_.Pslldq(result, int8_t{12});
+      as_.Psrldq(result, int8_t{12});
+    } else if (bytes == 8) {
+      MaskLow64(result);
+    }
+    StoreVReg(rd, result);
+  }
+
   // Single and double precision, both scalar and packed. A preliminary
   // multiply just to detect 0 * infinity would itself raise spurious flags.
   void EmitFrsqrts(uint8_t rd, uint8_t rn, uint8_t rm, bool is_double, int bytes) {
@@ -141,11 +268,8 @@
   // sign(b) (XOR of the source sign bits), matching std::signbit(a) ^
   // std::signbit(b) in the interpreter.
   //
-  // FRECPS  semantics (ARM ARM C7.2.151): FPRecipStepFused = FMA(-a,b,2.0).
-  //   - either input NaN  -> default qNaN
-  //   - (±0, ±inf) cross  -> +2.0 (unsigned — note: not ±2.0 like FMULX)
-  //   - otherwise         -> single-rounded (2.0 - a*b) via VFNMADD231.
-  // FRSQRTS S/D uses EmitFrsqrts above. HalfStep handles both H forms.
+  // FRECPS and FRSQRTS use the scalar and packed helpers above.
+  // HalfStep handles both H forms.
   //
   // FABD scalar (FP32/FP64) lowers to SUBSS/SUBSD followed by an AND with
   // the non-sign-bit mask (clear bit 31 / bit 63 of the result lane).  This
@@ -1527,6 +1651,10 @@
         as_.Movss(xmm_b, {.base = Assembler::rbp, .disp = src_m_off});
       }
       // FACGE / FACGT: clear sign bits of both operands (== std::fabs).
+      if (!args.is_fp16) {
+        RecordFpInputDenormals(xmm_a, args.rn == args.rm ? xmm_a : xmm_b, is_double, 1);
+        if (!success()) return;
+      }
       if (is_facge || is_facgt) {
         SimdRegister xmm_mask = AllocTempSimdReg();
         if (!success()) { return; }
@@ -1587,101 +1715,9 @@
       return;
     }
     if (is_frecps) {
-      const int64_t k_fma_bits_d = 0x4000000000000000LL;
-      const int32_t k_fma_bits_s = 0x40000000;
-      const int64_t k_sat_bits_d = k_fma_bits_d;
-      const int32_t k_sat_bits_s = k_fma_bits_s;
-      const int64_t qnan_bits_d   = int64_t{0x7FF8000000000000LL};
-      const int32_t qnan_bits_s   = int32_t{0x7FC00000};
-
-      SimdRegister xmm_n = AllocTempSimdReg();
-      SimdRegister xmm_m = AllocTempSimdReg();
-      SimdRegister xmm_mul = AllocTempSimdReg();
-      SimdRegister xmm_iu = AllocTempSimdReg();
-      SimdRegister xmm_special = AllocTempSimdReg();
-      if (!success()) { return; }
-
-      const bool use_single = !is_double;
-      if (is_double) {
-        as_.Movsd(xmm_n, {.base = Assembler::rbp, .disp = src_n_off});
-        as_.Movsd(xmm_m, {.base = Assembler::rbp, .disp = src_m_off});
-      } else {
-        as_.Movss(xmm_n, {.base = Assembler::rbp, .disp = src_n_off});
-        as_.Movss(xmm_m, {.base = Assembler::rbp, .disp = src_m_off});
-      }
-
-      // mul = a * b (only its NaN bit is observed via cmpunord below).
-      as_.Movdqa(xmm_mul, xmm_n);
-      if (use_single) as_.Mulss(xmm_mul, xmm_m);
-      else            as_.Mulsd(xmm_mul, xmm_m);
-
-      // input_unord = cmpunord(a, b): all-ones iff a or b is NaN.
-      as_.Movdqa(xmm_iu, xmm_n);
-      if (use_single) as_.Cmpunordps(xmm_iu, xmm_m);
-      else            as_.Cmpunordpd(xmm_iu, xmm_m);
-
-      // mul_unord = cmpunord(mul, mul): all-ones iff mul is NaN.  Store
-      // in-place over xmm_mul (the actual product is no longer needed).
-      if (use_single) as_.Cmpunordps(xmm_mul, xmm_mul);
-      else            as_.Cmpunordpd(xmm_mul, xmm_mul);
-
-      // special_mask = (NOT input_unord) AND mul_unord.  Preserve input_unord.
-      as_.Movdqa(xmm_special, xmm_iu);
-      as_.Pandn(xmm_special, xmm_mul);
-      // xmm_mul is now free as scratch.
-
-      // Normal-path result = K_fma - a*b via VFNMADD231.  Load K_fma into
-      // xmm_mul (the destination), then VFNMADD231(dest, n, m) -> dest -= n*m.
-      Register tmp_gpr = AllocTempReg();
-      if (use_single) {
-        as_.Movl(tmp_gpr, k_fma_bits_s);
-        as_.Movd(xmm_mul, tmp_gpr);
-        as_.Vfnmadd231ss(xmm_mul, xmm_n, xmm_m);
-      } else {
-        as_.Movq(tmp_gpr, k_fma_bits_d);
-        as_.Movq(xmm_mul, tmp_gpr);
-        as_.Vfnmadd231sd(xmm_mul, xmm_n, xmm_m);
-      }
-
-      // xmm_mul now holds fma_result.  xmm_n, xmm_m are free as scratch
-      // (we reuse them as constant-load targets below).
-
-      // First select: result_first = special_mask ? K_sat : fma_result.
-      // Build K_sat in xmm_n.
-      if (use_single) {
-        as_.Movl(tmp_gpr, k_sat_bits_s);
-        as_.Movd(xmm_n, tmp_gpr);
-      } else {
-        as_.Movq(tmp_gpr, k_sat_bits_d);
-        as_.Movq(xmm_n, tmp_gpr);
-      }
-      as_.Pand(xmm_n, xmm_special);       // xmm_n = K_sat AND special
-      as_.Pandn(xmm_special, xmm_mul);    // xmm_special = (NOT special) AND fma
-      as_.Por(xmm_n, xmm_special);        // xmm_n = result_first
-
-      // Second select: result_final = input_unord ? qnan : result_first.
-      // Build qnan in xmm_m (b is no longer needed).
-      if (use_single) {
-        as_.Movl(tmp_gpr, qnan_bits_s);
-        as_.Movd(xmm_m, tmp_gpr);
-      } else {
-        as_.Movq(tmp_gpr, qnan_bits_d);
-        as_.Movq(xmm_m, tmp_gpr);
-      }
-      as_.Pand(xmm_m, xmm_iu);            // xmm_m = qnan AND iu
-      as_.Pandn(xmm_iu, xmm_n);           // xmm_iu = (NOT iu) AND result_first
-      as_.Por(xmm_m, xmm_iu);             // xmm_m = result_final
-
-      as_.Pxor(xmm_n, xmm_n);
-      as_.Movdqu({.base = Assembler::rbp, .disp = dst_off}, xmm_n);
-      if (is_double) {
-        as_.Movsd({.base = Assembler::rbp, .disp = dst_off}, xmm_m);
-      } else {
-        as_.Movss({.base = Assembler::rbp, .disp = dst_off}, xmm_m);
-      }
+      EmitFrecps(args.rd, args.rn, args.rm, is_double, is_double ? 8 : 4);
       return;
     }
-
     SimdRegister xmm_n = AllocTempSimdReg();
     SimdRegister xmm_m = AllocTempSimdReg();
     SimdRegister xmm_mul = AllocTempSimdReg();

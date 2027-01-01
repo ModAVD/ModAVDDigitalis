@@ -188,6 +188,56 @@
     return done;
   }
 
+  // FCVT and FCVTL widen half subnormals exactly even with FZ16.
+  // The caller selects the four active halves, clearing unused lanes.
+  void EmitFcvtFromHalf(SimdRegister x) {
+    Register scratch = AllocTempReg();
+    SimdRegister mask = AllocTempSimdReg();
+    SimdRegister constant = AllocTempSimdReg();
+    if (!success()) return;
+    using Masks = half_convert::WidenMasks;
+    auto* standard = as_.MakeLabel();
+    auto* alternative = as_.MakeLabel();
+    auto* done = as_.MakeLabel();
+    const Assembler::Operand control{.base = as_.rbp,
+                                     .disp = offsetof(ThreadState, cpu.cached_fpcr) + 3};
+    as_.Testb(control, int8_t{(half_convert::kAhp | half_convert::kDn) >> 24});
+    as_.Jcc(Condition::kZero, *standard);
+
+    as_.Movq(scratch, reinterpret_cast<intptr_t>(&half_convert::kWidenMasks));
+    as_.Testb(control, int8_t{half_convert::kAhp >> 24});
+    as_.Jcc(Condition::kNotZero, *alternative);
+    // Keep the invalid exception from converting a signaling NaN.
+    as_.Vcvtph2ps(x, x);
+    as_.Movdqa(mask, x);
+    as_.Cmpunordps(mask, x);
+    as_.Movdqa(constant, {.base = scratch, .disp = offsetof(Masks, nan)});
+    as_.Pxor(x, constant);
+    as_.Pandn(mask, x);
+    as_.Pxor(mask, constant);
+    as_.Movdqa(x, mask);
+    as_.Jmp(*done);
+
+    as_.Bind(alternative);
+    // Exponent 31 is finite in AHP. Widen it as exponent 30 to
+    // avoid an invalid exception, then restore one exponent unit.
+    as_.Movdqa(mask, x);
+    as_.Movdqa(constant, {.base = scratch, .disp = offsetof(Masks, exponent)});
+    as_.Pand(mask, constant);
+    as_.Pcmpeqw(mask, constant);
+    as_.Pand(mask, {.base = scratch, .disp = offsetof(Masks, step)});
+    as_.Pxor(x, mask);
+    as_.Vcvtph2ps(x, x);
+    as_.Punpcklwd(mask, mask);  // The high copy of bit 10 shifts out.
+    as_.Pslld(mask, int8_t{13});
+    as_.Paddd(x, mask);
+    as_.Jmp(*done);
+
+    as_.Bind(standard);
+    as_.Vcvtph2ps(x, x);
+    as_.Bind(done);
+  }
+
   void FpDataProc1Lowering(const Decoder::FpDataProc1Args& args) {
     // JIT path for FP one-source ops across FP16/FP32/FP64.
     //
@@ -266,7 +316,8 @@
         as_.Pxor(xmm_src, xmm_src);
         as_.Pinsrw(xmm_src, {.base = Assembler::rbp, .disp = src_offset},
                    int8_t{0});
-        as_.Vcvtph2ps(xmm_src, xmm_src);   // half->single in lane 0
+        EmitFcvtFromHalf(xmm_src);
+        if (!success()) return;
         if (to_double) {
           as_.Pxor(xmm_dst, xmm_dst);
           as_.Cvtss2sd(xmm_dst, xmm_src);  // single->double in lane 0; dst
@@ -815,6 +866,87 @@
     else load(m, m_off);
   }
 
+  void LoadFpSubnormalBias(SimdRegister bias, Register tmp, bool is_double) {
+    if (is_double && !host_platform::kHasSSE4_2) return;
+    as_.Movq(tmp, reinterpret_cast<intptr_t>(FpSubnormalBias(is_double)));
+    as_.Movdqa(bias, {.base = tmp});
+  }
+
+  // Replace x with the subnormal mask. Only MOVMSKPD consumes the double
+  // mask, so SSE2 can compare high dwords and use the bias register as scratch.
+  void FpSubnormalMask(SimdRegister x, SimdRegister bias, Register tmp, bool is_double) {
+    if (is_double && !host_platform::kHasSSE4_2) {
+      SimdRegister test = AllocTempSimdReg();
+      if (!success()) return;
+      as_.Psllq(x, int8_t{1});
+      as_.Psrlq(x, int8_t{1});
+      as_.Pxor(bias, bias);
+      as_.Pcmpeqd(bias, x);
+      as_.Movdqa(test, bias);
+      as_.Psllq(test, int8_t{32});
+      as_.Pand(bias, test);
+      as_.Movl(tmp, int32_t{0x00100000});
+      as_.Movd(test, tmp);
+      as_.Pshufd(test, test, int8_t{0});
+      as_.Pcmpgtd(test, x);
+      as_.Pandn(bias, test);
+      as_.Movdqa(x, bias);
+    } else if (is_double) {
+      as_.Psllq(x, int8_t{1});
+      as_.Paddq(x, bias);
+      as_.Pcmpgtq(x, bias);
+    } else {
+      as_.Pslld(x, int8_t{1});
+      as_.Paddd(x, bias);
+      as_.Pcmpgtd(x, bias);
+    }
+  }
+
+  void RecordFpDenormalMask(Register mask) {
+    as_.Addl(mask, int32_t{127});  // A nonempty mask carries into IDC.
+    as_.Andl(mask, int32_t{1 << 7});
+    as_.Orl({.base = as_.rbp, .disp = offsetof(ThreadState, cpu.emulated_fpsr)}, mask);
+  }
+
+  // DAZ flushes the inputs but leaves no IDC in MXCSR. Only the FZ
+  // path needs this check. Skip it while IDC is already set.
+  void RecordFpInputDenormals(SimdRegister n, SimdRegister m, bool is_double, int lanes) {
+    Register mask = AllocTempReg();
+    Register other = AllocTempReg();
+    SimdRegister x = AllocTempSimdReg();
+    SimdRegister bias = AllocTempSimdReg();
+    if (!success()) return;
+    auto* done = as_.MakeLabel();
+    as_.Testb({.base = as_.rbp, .disp = offsetof(ThreadState, cpu.cached_fpcr) + 3}, int8_t{1});
+    as_.Jcc(Condition::kZero, *done);
+    as_.Testb({.base = as_.rbp, .disp = offsetof(ThreadState, cpu.emulated_fpsr)}, int8_t{-128});
+    as_.Jcc(Condition::kNotZero, *done);
+    as_.Movdqa(x, n);
+    const bool pack = n != m && lanes * (is_double ? 8 : 4) <= 8;
+    if (pack) {
+      if (!is_double && lanes == 1) as_.Punpckldq(x, m);
+      else as_.Punpcklqdq(x, m);
+      lanes *= 2;
+    }
+    LoadFpSubnormalBias(bias, mask, is_double);
+    FpSubnormalMask(x, bias, mask, is_double);
+    if (!success()) return;
+    if (is_double) as_.Movmskpd(mask, x);
+    else as_.Movmskps(mask, x);
+    if (n != m && !pack) {
+      as_.Movdqa(x, m);
+      FpSubnormalMask(x, bias, other, is_double);
+      if (!success()) return;
+      if (is_double) as_.Movmskpd(other, x);
+      else as_.Movmskps(other, x);
+      as_.Orl(mask, other);
+    }
+    as_.Testl(mask, (1 << lanes) - 1);
+    as_.Jcc(Condition::kZero, *done);
+    as_.Orl({.base = as_.rbp, .disp = offsetof(ThreadState, cpu.emulated_fpsr)}, int32_t{1 << 7});
+    as_.Bind(done);
+  }
+
   void FpCompare(const Decoder::FpCompareArgs& args) {
     // FCMP Sn, Sm / FCMP Dn, Dm / FCMP Hn, Hm: compare and set NZCV flags.
     if (args.ftype == 0b10) { Undefined(); return; }
@@ -852,6 +984,10 @@
       } else {
         LoadFpBinary(xmm_n, xmm_m, args.rn, args.rm, bytes);
       }
+    }
+    if (!is_half) {
+      RecordFpInputDenormals(xmm_n, args.with_zero ? xmm_n : xmm_m, is_double, 1);
+      if (!success()) return;
     }
     if (swapped) std::swap(xmm_n, xmm_m);
     EmitFpCompare(xmm_n, xmm_m, is_double, args.signal_nans);
@@ -909,6 +1045,10 @@
     } else {
       as_.Movss(xmm_n, {.base = Assembler::rbp, .disp = src_n_off});
       as_.Movss(xmm_m, {.base = Assembler::rbp, .disp = src_m_off});
+    }
+    if (!is_half) {
+      RecordFpInputDenormals(xmm_n, xmm_m, is_double, 1);
+      if (!success()) return;
     }
     EmitFpCompare(xmm_n, xmm_m, is_double, args.signal_nans);
     SetHostNzcv(NzcvKind::kFp);

@@ -38,6 +38,7 @@
 #include "berberis/guest_state/guest_addr.h"
 #include "berberis/guest_state/guest_state_arch.h"
 #include "berberis/heavy_optimizer/arm64/heavy_optimize_region.h"
+#include "berberis/interpreter/arm64/fcvt_away.h"
 #include "berberis/interpreter/arm64/half_convert.h"
 #include "berberis/intrinsics/intrinsics.h"
 #include "berberis/intrinsics/macro_assembler.h"
@@ -555,30 +556,12 @@ class HeavyOptimizerFrontend {
   [[nodiscard]] FpRegister EmitIntToFp(Register src, bool is_64bit, bool is_double);
   [[nodiscard]] FpRegister EmitU64ToFp(Register src, bool is_double);
 
-  // FCVTZS (op 000) / FCVTZU (op 001), truncating (rmode == 11): FP -> integer
-  // via x86 CVTT{SS,SD}2SI plus the ARM by-sign saturation / NaN fix-up ladder.
-  // BB-split lowering (a shared `result` GP vreg merged via Copy). Mirrors
-  // lite_translator.h::FpIntConversion's FCVTZS/FCVTZU paths.
-  //
-  // The rounding scalar conversions FCVTNS/NU (rmode 00), FCVTPS/PU (rmode 01)
-  // and FCVTMS/MU (rmode 10) reuse this same saturation/NaN ladder: pass
-  // `round_imm >= 0` (an x86 ROUND imm8 for RNE / +inf / -inf) and the source
-  // is ROUND-ed to an integer-valued FP first (NaN/±Inf/sign-of-zero pass
-  // through unchanged), so the truncating cvtt then yields the rounded integer
-  // with the ARM out-of-range/NaN semantics preserved.
-  // `fbits != 0` selects the fixed-point form (FCVTZS/FCVTZU fixed): the FP
-  // source is pre-multiplied by 2^+fbits (exact power-of-2 scale) before the
-  // truncating cvtt + saturation ladder. `fbits == 0` is the plain integer form.
-  // Fixed-point never combines with the rounding paths (round_imm < 0).
-  // `dest_to_simd` (used by the scalar-SIMD `.d` FCVTZS/FCVTZU Dd,Dn forms):
-  // commit the integer result to V[rd]'s low 64-bit lane (via
-  // SetVRegScalarFromGp, zeroing Vd[127:64]) instead of the general register
-  // X[rd]; rd==31 is then V31, a valid destination, not discarded.
-  void EmitFcvtz(const Decoder::FpIntConvArgs& args,
-                 bool is_double,
-                 int8_t round_imm = -1,
-                 uint8_t fbits = 0,
-                 bool dest_to_simd = false);
+  // FCVT[NPMZ][SU] from an S or D, including the scaled Z forms.
+  void EmitFcvtInteger(const Decoder::FpIntConvArgs& args,
+                       bool is_double,
+                       FcvtRound mode,
+                       uint8_t fbits = 0,
+                       bool dest_to_simd = false);
 
   // FCVTAS/FCVTAU of S or D. Returns the integer, zero-extended from 32 bits if not `wide`.
   Register EmitFcvtAway(uint8_t rn, bool is_double, bool wide, bool is_unsigned);
@@ -1007,18 +990,20 @@ class HeavyOptimizerFrontend {
         std::get<0>(Gen<x86_64::MovsdXRegOp>({.base = x86_64::kMachineRegRBP, .disp = off}))};
   }
 
-  // Widen a scalar FP16 in V[reg] bits[15:0] to an FP32 in lane 0 of a fresh XMM,
-  // forcing lanes 1..3 to +0.0. GetVRegScalar's 64-bit MOVSD may leave garbage in
-  // bits[63:16], so PAND with [0x0000FFFF,0,0,0] isolates the half BEFORE
-  // VCVTPH2PS (which reads each 16-bit lane independently). Keeping lanes 1..3 at
-  // +0.0 makes the later VCVTPS2PH narrow yield [half,0,0,0] so SetVRegScalar's
-  // MOVSS lane-0 copy is clean. Bit-exact with the lite tier's Pxor+Pinsrw widen.
-  // Caller must have already checked host_platform::kHasF16C.
-  [[nodiscard]] FpRegister EmitWidenHalfToF32(uint8_t reg) {
+  // F16C reads four halfwords, even for a scalar conversion. Clear
+  // the other lanes after the load so forwarding cannot reintroduce them.
+  [[nodiscard]] FpRegister GetScalarHalf(uint8_t reg) {
     FpRegister raw = GetVRegScalar(reg, /*is_double=*/false);  // MOVSD: [half,junk,0,0]
     FpRegister mask = AllocTempSimdReg();
     GenRaw<x86_64::MovdXRegReg>(mask.machine_reg(), GetImm(uint64_t{0x0000FFFF}));
     GenRaw<x86_64::PandXRegXReg>(raw.machine_reg(), mask.machine_reg());      // [half,0,0,0]
+    return raw;
+  }
+
+  [[nodiscard]] FpRegister EmitFcvtFromHalf(FpRegister src);
+
+  [[nodiscard]] FpRegister EmitWidenHalfToF32(uint8_t reg) {
+    FpRegister raw = GetScalarHalf(reg);
     GenRaw<x86_64::Vcvtph2psXRegXReg>(raw.machine_reg(), raw.machine_reg());  // [f32,+0,+0,+0]
     return raw;
   }
@@ -1313,6 +1298,14 @@ class HeavyOptimizerFrontend {
   Register EmitFpHostCompare(const ScalarCompare& compare, bool swap);
   // Computes the NZCV of `compare` and stores it to cpu.flags, without branches.
   void EmitFpNZCV(const ScalarCompare& compare);
+  [[nodiscard]] Register TestFpcr(int32_t bits);
+  void SkipIfIdcSet(MachineBasicBlock* done);
+  [[nodiscard]] MachineReg FpSubnormalMask(FpRegister input,
+                                           bool is_double,
+                                           std::optional<FpRegister> other = std::nullopt);
+  void FinishIdcCheck(x86_64::Assembler::Condition cond, Register flags, MachineBasicBlock* done);
+  void AccumulateFpExceptions(Register bits);
+  void RecordFpInputDenormals(uint8_t rn, uint8_t rm, bool is_double, int lanes);
   void EmitFpCompare(FpRegister n, FpRegister m, bool is_double, bool signal_nans);
   // Lets B.cond, CSEL and FCSEL compare FP operands themselves, and leaves the
   // NZCV store to the places that read cpu.flags (defined in the .cc).
@@ -1385,7 +1378,13 @@ class HeavyOptimizerFrontend {
   [[nodiscard]] FpRegister EmitSplat32(uint32_t bits);
   void EmitFrinta(FpRegister x, bool is_double);
   [[nodiscard]] FpRegister EmitFcvtzsLanes(FpRegister x);
-  [[nodiscard]] FpRegister EmitFcvtzuLanes(FpRegister x);
+  [[nodiscard]] FpRegister EmitFcvtzuLanes(FpRegister input,
+                                           FcvtRound mode = FcvtRound::kZero,
+                                           unsigned fbits = 0);
+  [[nodiscard]] FpRegister EmitFcvtIntegerLanes(FpRegister input,
+                                                 bool is_unsigned,
+                                                 FcvtRound mode,
+                                                 unsigned fbits = 0);
   [[nodiscard]] FpRegister EmitUcvtfLanes(FpRegister x);
 
   // Flags of a test that is non-zero when one of the low `bytes` bytes of nan_mask is set.
