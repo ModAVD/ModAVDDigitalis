@@ -313,6 +313,8 @@ void HeavyOptimizerFrontend::GenJump(GuestAddr target) {
   if (target > GetInsnAddr()) {
     // Remember that this address was taken to help region formation.
     forward_targets_.push_back(target);
+  } else if (target >= start_pc_) {
+    loops_.emplace_back(target, GetInsnAddr());
   }
 
   // Checking pending signals only on back jumps guarantees no infinite loops
@@ -1570,6 +1572,27 @@ bool HeavyOptimizerFrontend::CanShareFpCheck(const FpCheck& prev,
          x86_64::AsMachineInsnX86_64(store)->disp() == *dest;
 }
 
+bool HeavyOptimizerFrontend::IsInLoop(GuestAddr pc) const {
+  return std::any_of(loops_.begin(), loops_.end(), [pc](const auto& loop) {
+    return loop.first <= pc && pc <= loop.second;
+  });
+}
+
+// Undo the early reads of a check. In a loop they only cost a copy of every
+// operand: its value is in a register there, whichever side it is read on.
+void HeavyOptimizerFrontend::ReadAfterFpCheck(const FpCheck& op) {
+  if (op.early_reads == 0) return;
+  auto* before = op.entry->in_edges().front()->src();
+  auto& from = before->insn_list();
+  auto& to = op.next->insn_list();
+  auto branch = std::prev(from.end());
+  auto first = std::prev(branch, op.early_reads);
+  // Whoever looks the instruction up finds it where it still begins.
+  auto* position = FindInsnPosition(op.pc);
+  if (position && position->first == before && position->second == first) position->second = branch;
+  to.splice(to.begin(), from, first, branch);
+}
+
 void HeavyOptimizerFrontend::EmitFpChecks() {
   auto* ir = builder_.ir();
   auto pending = std::span<const FpCheck>(fp_checks_);
@@ -1587,16 +1610,20 @@ void HeavyOptimizerFrontend::EmitFpChecks() {
     } else if (head.kind == FpCheckKind::kConvert) {
       EmitLaneConversions(run);
     } else {
-      // Scalar compares and conversions to integers mostly sit in branchy code
-      // outside of loops, where testing memory is cheaper and shorter than
-      // loading the controls.
+      // Outside of loops testing memory is cheaper and shorter than loading
+      // the controls. A loop keeps them in a register.
+      const bool scalar = !head.rd || head.ToGpr();
+      const bool in_loop = IsInLoop(head.pc);
+      if (scalar && in_loop) {
+        for (const auto& op : run) ReadAfterFpCheck(op);
+      }
       EmitInputCheck(run,
-                     head.rd && !head.ToGpr()
-                             ? TestFpcr(1 << 24)
-                             : std::get<0>(Gen<x86_64::TestlOpImm>(
-                                   {.base = x86_64::kMachineRegRBP,
-                                    .disp = offsetof(ThreadState, cpu.cached_fpcr)},
-                                   1 << 24)));
+                     !scalar || in_loop
+                         ? TestFpcr(1 << 24)
+                         : std::get<0>(Gen<x86_64::TestlOpImm>(
+                               {.base = x86_64::kMachineRegRBP,
+                                .disp = offsetof(ThreadState, cpu.cached_fpcr)},
+                               1 << 24)));
     }
     // Preserve the original fallthroughs. MergeBasicBlocks removes the
     // empty checks without changing any direct branch target.
