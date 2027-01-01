@@ -1007,17 +1007,24 @@ class HeavyOptimizerFrontend {
     MachineBasicBlock* entry;
     MachineBasicBlock* next;
     FpCheckKind kind;
-    uint8_t rd, rn, rm;
+    std::optional<uint8_t> rd;  // FCMP and FCMPE write NZCV instead of a V register.
+    uint8_t rn, rm;
     int lanes;
+
+    uint32_t WrittenVReg() const { return rd ? 1u << *rd : 0; }
 
     bool IsWidening() const {
       return kind != FpCheckKind::kInputS && kind != FpCheckKind::kInputD;
     }
   };
-  void DeferFpCheck(FpCheckKind kind, uint8_t rd, uint8_t rn, uint8_t rm = 0, int lanes = 0);
+  void DeferFpCheck(FpCheckKind kind,
+                    std::optional<uint8_t> rd,
+                    uint8_t rn,
+                    uint8_t rm = 0,
+                    int lanes = 0);
   void EmitFpChecks();
   void EmitHalfWidening(std::span<const FpCheck> ops);
-  void EmitInputCheck(std::span<const FpCheck> ops, MachineBasicBlock* next);
+  void EmitInputCheck(std::span<const FpCheck> ops, Register fz_test);
 
   [[nodiscard]] FpRegister EmitWidenHalfToF32(uint8_t reg) {
     FpRegister raw = GetScalarHalf(reg);
@@ -1324,7 +1331,7 @@ class HeavyOptimizerFrontend {
                                            std::optional<FpRegister> other = std::nullopt);
   void FinishIdcCheck(x86_64::Assembler::Condition cond, Register flags, MachineBasicBlock* done);
   void AccumulateFpExceptions(Register bits);
-  void RecordFpInputDenormals(uint8_t rn, uint8_t rm, bool is_double, int lanes);
+  void CheckConditionalFpInputs(uint8_t rn, uint8_t rm, bool is_double);
   void EmitFpCompare(FpRegister n, FpRegister m, bool is_double, bool signal_nans);
   // Lets B.cond, CSEL and FCSEL compare FP operands themselves, and leaves the
   // NZCV store to the places that read cpu.flags (defined in the .cc).

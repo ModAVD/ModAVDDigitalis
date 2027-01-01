@@ -1493,7 +1493,7 @@ void HeavyOptimizerFrontend::FinishIdcCheck(x86_64::Assembler::Condition cond,
 // For a widening this block also produces the result. For an input check
 // the comparison or reciprocal step follows in its own normal code.
 void HeavyOptimizerFrontend::DeferFpCheck(FpCheckKind kind,
-                                          uint8_t rd,
+                                          std::optional<uint8_t> rd,
                                           uint8_t rn,
                                           uint8_t rm,
                                           int lanes) {
@@ -1511,7 +1511,7 @@ void HeavyOptimizerFrontend::EmitFpChecks() {
   auto pending = std::span<const FpCheck>(fp_checks_);
   while (!pending.empty()) {
     const auto& head = pending.front();
-    uint32_t written = 1u << head.rd;
+    uint32_t written = head.WrittenVReg();
     size_t n = 1;
     for (; n < pending.size() && n < 8; ++n) {
       const auto& prev = pending[n - 1];
@@ -1527,22 +1527,22 @@ void HeavyOptimizerFrontend::EmitFpChecks() {
         // combine when the preceding guest's write still immediately precedes
         // that branch and none of the inputs have changed since the first op.
         if (op.kind != head.kind || op.lanes != head.lanes ||
+            op.rd.has_value() != head.rd.has_value() ||
             (written & ((1u << op.rn) | (1u << op.rm))) || insns.size() < 2) break;
         const auto* store = *std::prev(insns.end(), 2);
-        if (!ir->IsCPUStatePut(store) ||
-            x86_64::AsMachineInsnX86_64(store)->disp() !=
-                static_cast<uint32_t>(GetVRegOffset(prev.rd))) {
+        uint32_t dest = prev.rd ? GetVRegOffset(*prev.rd) : offsetof(ThreadState, cpu.flags);
+        if (!ir->IsCPUStatePut(store) || x86_64::AsMachineInsnX86_64(store)->disp() != dest) {
           break;
         }
       }
-      written |= 1u << op.rd;
+      written |= op.WrittenVReg();
     }
     auto run = pending.first(n);
     builder_.StartBasicBlock(head.entry);
     if (head.IsWidening()) {
       EmitHalfWidening(run);
     } else {
-      EmitInputCheck(run, head.next);
+      EmitInputCheck(run, TestFpcr(1 << 24));
     }
     // Preserve the original fallthroughs. MergeBasicBlocks removes the
     // empty checks without changing any direct branch target.
@@ -1557,25 +1557,26 @@ void HeavyOptimizerFrontend::EmitFpChecks() {
 
 // Keep IDC out of the NZCV computation, which the compare fuser can
 // move or repeat. FCCMP needs the check only on the taken path.
-void HeavyOptimizerFrontend::RecordFpInputDenormals(uint8_t rn,
-                                                    uint8_t rm,
-                                                    bool is_double,
-                                                    int lanes) {
+void HeavyOptimizerFrontend::CheckConditionalFpInputs(uint8_t rn, uint8_t rm, bool is_double) {
   auto* next = builder_.ir()->NewBasicBlock();
   const auto kind = is_double ? FpCheckKind::kInputD : FpCheckKind::kInputS;
-  const FpCheck op{GetInsnAddr(), builder_.bb(), next, kind, 0, rn, rm, lanes};
-  EmitInputCheck({&op, 1}, next);
+  const FpCheck op{GetInsnAddr(), builder_.bb(), next, kind, std::nullopt, rn, rm, 1};
+  // Test in memory on the taken path. Neither the condition nor the
+  // register holding FPCR has to stay live across the other path.
+  Register flags = std::get<0>(Gen<x86_64::TestlOpImm>(
+      {.base = x86_64::kMachineRegRBP, .disp = offsetof(ThreadState, cpu.cached_fpcr)}, 1 << 24));
+  EmitInputCheck({&op, 1}, flags);
   builder_.StartBasicBlock(next);
 }
 
-void HeavyOptimizerFrontend::EmitInputCheck(std::span<const FpCheck> ops, MachineBasicBlock* next) {
+void HeavyOptimizerFrontend::EmitInputCheck(std::span<const FpCheck> ops, Register fz_test) {
   auto* ir = builder_.ir();
+  auto* next = ops.front().next;
   auto* check = ir->NewBasicBlock();
   check->MarkAsCold();
-  Register flags = TestFpcr(1 << 24);
   ir->AddEdge(builder_.bb(), check);
   ir->AddEdge(builder_.bb(), next);
-  builder_.Gen<CondBranch>(x86_64::Assembler::Condition::kNotZero, check, next, flags);
+  builder_.Gen<CondBranch>(x86_64::Assembler::Condition::kNotZero, check, next, fz_test);
   builder_.StartBasicBlock(check);
   SkipIfIdcSet(next);
   const bool is_double = ops.front().kind == FpCheckKind::kInputD;
@@ -2186,7 +2187,11 @@ void HeavyOptimizerFrontend::FpCompare(const Decoder::FpCompareArgs& args) {
   }
   const bool is_double = (args.ftype == 0b01);
 
-  RecordFpInputDenormals(args.rn, args.with_zero ? args.rn : args.rm, is_double, 1);
+  DeferFpCheck(is_double ? FpCheckKind::kInputD : FpCheckKind::kInputS,
+               std::nullopt,
+               args.rn,
+               args.with_zero ? args.rn : args.rm,
+               1);
   FpRegister n = GetVRegScalar(args.rn, is_double);
   FpRegister m = args.with_zero ? no_fp_register : GetVRegScalar(args.rm, is_double);
   EmitFpCompare(n, m, is_double, args.signal_nans);
@@ -2230,7 +2235,7 @@ void HeavyOptimizerFrontend::FpConditionalCompare(
 
   auto emit_compare_path = [&]() {
     if (is_half) return EmitHalfCompare(args.rn, args.rm, /*with_zero=*/false, args.signal_nans);
-    RecordFpInputDenormals(args.rn, args.rm, is_double, 1);
+    CheckConditionalFpInputs(args.rn, args.rm, is_double);
     FpRegister xmm_n = GetVRegScalar(args.rn, is_double);
     FpRegister xmm_m = GetVRegScalar(args.rm, is_double);
     EmitFpCompare(xmm_n, xmm_m, is_double, args.signal_nans);
@@ -6273,7 +6278,7 @@ void HeavyOptimizerFrontend::EmitHalfWidening(std::span<const FpCheck> ops) {
         GenRaw<x86_64::Cvtss2sdXRegXReg>(d, x);
         x = d;
       }
-      builder_.GenSetSimd<16>(GetVRegOffset(op.rd), x);
+      builder_.GenSetSimd<16>(GetVRegOffset(*op.rd), x);
     }
     ir->AddEdge(builder_.bb(), done);
     builder_.Gen<berberis::Branch>(done);

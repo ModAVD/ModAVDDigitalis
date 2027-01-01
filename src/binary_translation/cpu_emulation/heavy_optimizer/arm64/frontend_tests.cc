@@ -11385,6 +11385,71 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, FpMasksAndReciprocalStepUseOnlyActiveLan
   }
 }
 
+TEST_F(Arm64HeavyOptimizerFrontendTest, ConsecutiveFpComparesKeepFlagsAndEarlierExceptions) {
+  static constexpr uint32_t code[] = {CbzX(8, 8),
+                                      FcmpS(1, 2),
+                                      FcmpeS(3, 4),
+                                      FcmpZeroS(5),
+                                      CselX(3, 4, 5, kCondEq),
+                                      FcselS(9, 6, 7, kCondEq),
+                                      Bcond(kCondEq, 8),
+                                      MovzX(10, 1)};
+  constexpr uint32_t kFz = 1u << 24;
+  const auto end = ToGuestAddr(code) + sizeof(code);
+  for (bool skip : {false, true}) {
+    for (bool tiny_first : {false, true}) {
+      for (bool equal : {false, true}) {
+        state_.cpu.x[8] = !skip;
+        state_.cpu.x[3] = 3;
+        state_.cpu.x[4] = 4;
+        state_.cpu.x[5] = 5;
+        state_.cpu.x[10] = 0;
+        state_.cpu.cached_fpcr = kFz;
+        state_.cpu.emulated_fpsr = 2;
+        SetV128(&state_, 0, 1, 1);  // FCMP #0 must not read this.
+        SetV128(&state_, 1, tiny_first ? 1 : 0x7f800001, 1);
+        SetV128(&state_, 2, 0, 1);
+        SetV128(&state_, 3, tiny_first ? 0x7fc00001 : 1, 1);
+        SetV128(&state_, 4, 0, 1);
+        SetV128(&state_, 5, equal ? 0 : 0x3f800000, 1);
+        SetV128(&state_, 6, 0x40400000, 1);
+        SetV128(&state_, 7, 0x40800000, 1);
+        SetV128(&state_, 9, 0, 1);
+        auto saved = _mm_getcsr();
+        _mm_setcsr(HostMxcsrWithGuestFpcr(0x1f80, kFz));
+        auto stop = RunRegion(&state_, code, end);
+        auto flags = GetHostFpsrFlags() | state_.cpu.emulated_fpsr;
+        _mm_setcsr(saved);
+        ASSERT_EQ(stop, end);
+        EXPECT_EQ(flags, !skip ? 0x83u : tiny_first ? 3u : 0x82u);
+        EXPECT_EQ(state_.cpu.flags, equal ? kFlagsFpEqual : kFlagsFpGreater);
+        EXPECT_EQ(state_.cpu.x[3], equal ? 4u : 5u);
+        EXPECT_EQ(state_.cpu.x[10], equal ? 0u : 1u);
+        EXPECT_EQ(VLo64(&state_, 9), equal ? 0x40400000u : 0x40800000u);
+        EXPECT_EQ(VUpperHi64(&state_, 9), 0u);
+      }
+    }
+  }
+}
+
+TEST_F(Arm64HeavyOptimizerFrontendTest, FinalizeFpChecksAfterPartialTranslation) {
+  if (!host_platform::kHasF16C) GTEST_SKIP() << "no F16C";
+  static constexpr uint32_t code[] = {
+      0x0e217820,  // FCVTL V0.4S, V1.4H
+      0x4e217842,  // FCVTL2 V2.4S, V2.8H
+      FcmpD(3, 4),
+      FcmpD(5, 6),
+      MrsMidrEl1(2),  // Ends translation before Finalize emits the checks.
+  };
+  MachineCode mc;
+  auto [stop, ok, n] = HeavyOptimizeRegion(
+      ToGuestAddr(code), &mc, HeavyOptimizeParams{.end_pc = ToGuestAddr(code) + sizeof(code)});
+  EXPECT_FALSE(ok);
+  EXPECT_EQ(n, 4u);
+  EXPECT_EQ(stop, ToGuestAddr(code) + 16);
+  EXPECT_NE(mc.install_size(), 0u);
+}
+
 TEST_F(Arm64HeavyOptimizerFrontendTest, ConditionalFpCompareRecordsOnlyExecutedInputs) {
   constexpr uint32_t kFz = 1u << 24, kSticky = (1u << 27) | 2;
   constexpr uint16_t kImm = CPUState::kFlagNegative | CPUState::kFlagCarry;
