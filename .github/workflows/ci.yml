@@ -85,6 +85,8 @@ jobs:
           test "$failed" -eq 0
       - name: Validate ordinary program receipt aggregation
         run: python3 -I -B -m unittest discover -s tests/programs -p 'test_b8_coverage.py' -v
+      - name: Check the rules of the performance gate
+        run: python3 -I -B bench/gate/test_judge.py
       - name: Check Android coverage baseline rules
         run: python3 -I -B -m unittest discover -s tests/android -p 'test_coverage.py' -v
       - name: Build only when something that goes into the component changed
@@ -1758,10 +1760,19 @@ jobs:
             missing-category.log
           if-no-files-found: warn
 
+  # Only reports: all-checks lists it but does not look at its result.
+  # Against the base of a pull request or queue entry; on main, by hand and weekly against the last release.
+  perf:
+    needs: component
+    permissions: {contents: read, actions: read}
+    uses: ./.github/workflows/perf-gate.yml
+    with:
+      base: ${{ github.event_name == 'pull_request' && 'HEAD^1' || github.event.merge_group.base_sha || '' }}
+
   # The only check the merge queue requires. Matrix job names change with the
   # test lists, and most jobs are skipped when nothing in the component changed.
   all-checks:
-    needs: [scripts, insn-memory-fixture, insn-protocol, approve-full, component, insn-reference, insn, insn-summary, android-app-build, android-upstream-build, android-smoke, android-forwarding-build, android-forwarding, android-c9-build, android-c9-run, android-c9-summary, android-c10-build, android-c10-run, android-c10-summary, android-summary, signal-stress, signal-stress-summary, programs-reference, programs, programs-whole-build, programs-whole, programs-coverage]
+    needs: [perf, scripts, insn-memory-fixture, insn-protocol, approve-full, component, insn-reference, insn, insn-summary, android-app-build, android-upstream-build, android-smoke, android-forwarding-build, android-forwarding, android-c9-build, android-c9-run, android-c9-summary, android-c10-build, android-c10-run, android-c10-summary, android-summary, signal-stress, signal-stress-summary, programs-reference, programs, programs-whole-build, programs-whole, programs-coverage]
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -1772,7 +1783,7 @@ jobs:
           RESULTS: ${{ toJSON(needs) }}
         run: |
           jq -r 'to_entries[] | "\(.key): \(.value.result)"' <<< "$RESULTS"
-          jq -e 'all(.[]; .result == "success" or .result == "skipped")
+          jq -e 'all(del(.perf)[]; .result == "success" or .result == "skipped")
             and .scripts.result == "success"
             and (.scripts.outputs.build == "false" or
                  (.component.result == "success" and .["android-forwarding-build"].result == "success" and .["android-c9-build"].result == "success" and .["android-c9-run"].result == "success" and .["android-c9-summary"].result == "success" and .["android-c10-build"].result == "success" and .["android-c10-run"].result == "success" and .["android-c10-summary"].result == "success"))' <<< "$RESULTS"

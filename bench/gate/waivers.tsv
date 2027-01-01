@@ -1,0 +1,2 @@
+# Slowdowns over 5 % that a maintainer accepted. A line counts only for the change that adds it, and for the release after it.
+# workload<TAB>highest accepted slowdown in %<TAB>issue URL<TAB>reason

@@ -1,0 +1,100 @@
+name: Perf gate
+# Is the Linux runner this run built more than 5 % slower than that of BASE? See bench/README.md.
+on:
+  workflow_call:
+    inputs:
+      base: {description: 'Commit to compare with, empty for the last release', type: string, default: ''}
+      enforce: {description: 'Fail when it is slower, instead of only warning', type: boolean, default: false}
+permissions: {}
+jobs:
+  prepare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions: {contents: read, actions: read}
+    outputs: {same: '${{ steps.builds.outputs.same }}'}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: {persist-credentials: false, fetch-depth: 0}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with: {name: arm64-host-runner, path: here}
+      - name: Fetch the build to compare with
+        id: builds
+        env: {GH_TOKEN: '${{ github.token }}', BASE: '${{ inputs.base }}'}
+        run: |
+          set -euo pipefail
+          mkdir -p perf/base perf/new
+          if [[ -z "$BASE" ]]; then BASE=$(git describe --tags --abbrev=0 --match 'v*' HEAD^); fi
+          # Also right in a fork, which has no builds of main of its own.
+          built=$(python3 -I -B bench/gate/baseline.py ModAVD/ModAVDDigitalis "$BASE" perf/base)
+          tar xzf here/arm64-host-runner.tar.gz -C perf/new
+          for v in base new; do (cd "perf/$v/arm64-host-runner" && sha256sum --quiet -c SHA256SUMS); done
+          git diff "$BASE" HEAD -- bench/gate/waivers.tsv | sed -n '/^+++/d;s/^+//p' > perf/waivers
+          same=false
+          # Builds are reproducible: a change that leaves the translator alone gives the same files.
+          if diff -rq perf/base/arm64-host-runner/lib64 perf/new/arm64-host-runner/lib64 && diff -rq perf/base/arm64-host-runner/bin perf/new/arm64-host-runner/bin; then same=true; fi
+          echo "same=$same" >> "$GITHUB_OUTPUT"
+          echo "Speed of $(git rev-parse --short HEAD) against $BASE, built from ${built:0:8}. Same files: $same" | tee -a "$GITHUB_STEP_SUMMARY"
+          tar czf perf.tar.gz perf
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with: {name: perf-builds, path: perf.tar.gz, if-no-files-found: error, retention-days: 7}
+  guests:
+    name: build workloads
+    needs: prepare
+    if: needs.prepare.outputs.same == 'false'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 10
+    permissions: {contents: read}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: {persist-credentials: false}
+      - run: |
+          bash .github/retry-download.sh sudo apt-get update -qq
+          bash .github/retry-download.sh sudo apt-get install -y -qq --no-install-recommends clang lld libsqlite3-dev zlib1g-dev libssl-dev
+          bash bench/gate/build.sh guests
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with: {name: perf-guests, path: guests/, if-no-files-found: error, retention-days: 7}
+  measure:
+    name: measure (${{ matrix.machine }} of 3)
+    needs: [prepare, guests]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions: {contents: read}
+    strategy: {fail-fast: false, matrix: {machine: [1, 2, 3]}}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: {persist-credentials: false}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with: {name: perf-builds}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with: {name: perf-guests, path: guests}
+      - env: {MACHINE: '${{ matrix.machine }}'}
+        run: |
+          set -euo pipefail
+          tar xzf perf.tar.gz; chmod +x guests/*
+          cp -r perf/base perf/again
+          mkdir results; lscpu | sed -n 's/^Model name: *//p' | tee "results/$MACHINE.cpu"
+          base=perf/base/arm64-host-runner; new=perf/new/arm64-host-runner
+          python3 -I -B bench/gate/measure.py guests "results/$MACHINE.jsonl" base=$base again=perf/again/arm64-host-runner new=$new
+          if [[ "$MACHINE" == 1 ]]; then
+            sudo install -d -o "$(id -un)" -g "$(id -gn)" -m 0700 /data/local/tmp
+            python3 -B bench/gate/codesize.py guests results/sizes base=$base new=$new
+          fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with: {name: 'perf-result-${{ matrix.machine }}', path: results/, if-no-files-found: error}
+  judge:
+    needs: [prepare, measure]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {contents: read}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: {persist-credentials: false}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with: {name: perf-builds}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with: {pattern: 'perf-result-*', path: results, merge-multiple: true}
+      - env: {MODE: "${{ !inputs.enforce && '--report-only' || '' }}"}
+        run: |
+          tar xzf perf.tar.gz perf/waivers
+          cat results/*.cpu | tee -a "$GITHUB_STEP_SUMMARY"
+          python3 -I -B -X utf8 bench/gate/judge.py results/*.jsonl --sizes results/sizes --waivers perf/waivers --summary "$GITHUB_STEP_SUMMARY" $MODE
