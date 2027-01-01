@@ -130,6 +130,7 @@ class HeavyOptimizerFrontend {
         insn_positions_(machine_ir->arena()),
         exact_qc_(machine_ir->arena()),
         fp_checks_(machine_ir->arena()),
+        loops_(machine_ir->arena()),
         forward_targets_(machine_ir->arena()),
         fused_cond_branches_(machine_ir->arena()),
         cond_selects_(machine_ir->arena()),
@@ -1046,6 +1047,8 @@ class HeavyOptimizerFrontend {
                     int lanes = 0,
                     int early_reads = 0);
   void EmitFpChecks();
+  void ReadAfterFpCheck(const FpCheck& op);
+  bool IsInLoop(GuestAddr pc) const;
   bool CanShareFpCheck(const FpCheck& prev, const FpCheck& op, uint32_t written);
   void EmitHalfWidening(std::span<const FpCheck> ops);
   void EmitInputCheck(std::span<const FpCheck> ops, Register fz_test);
@@ -1550,6 +1553,8 @@ class HeavyOptimizerFrontend {
   };
   ArenaVector<ExactQc> exact_qc_;
   ArenaVector<FpCheck> fp_checks_;
+  // First and last instruction of each loop: the target and the address of a back jump.
+  ArenaVector<std::pair<GuestAddr, GuestAddr>> loops_;
   // The jump targets that were behind the end of the region at that time.
   ArenaVector<GuestAddr> forward_targets_;
   // Every B.cond of the region that BranchCond fused with its setter.

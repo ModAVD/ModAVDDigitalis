@@ -11606,6 +11606,57 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, ConsecutiveFpComparesKeepFlagsAndEarlier
   }
 }
 
+TEST_F(Arm64HeavyOptimizerFrontendTest, FpComparesAndConversionsInLoopSeeEveryIteration) {
+  static constexpr uint32_t code[] = {
+      FcmpS(1, 2),             // The back jump enters here, before the operands are read.
+      FcselS(9, 6, 7, kCondEq),
+      0x9a831463,              // CSINC X3, X3, X3, NE: count the iterations with S1 == S2
+      0x1e380024,              // FCVTZS W4, S1
+      0x1e380066,              // FCVTZS W6, S3
+      0x0b0400a5,              // ADD W5, W5, W4
+      0x1e2040a1,              // FMOV S1, S5
+      0x71000421,              // SUBS W1, W1, #1
+      0x54ffff01,              // B.NE -32
+  };
+  constexpr uint32_t kFz = 1u << 24;
+  constexpr uint32_t kValues[] = {0x40a00000, 0, 1};  // 5.0, zero and a subnormal
+  const auto end = ToGuestAddr(code) + sizeof(code);
+  for (uint32_t fpcr : {0u, kFz}) {
+    auto is_zero = [&](uint32_t v) { return v == 0 || (v == 1 && fpcr); };
+    for (uint32_t first : kValues) {
+      for (uint32_t second : kValues) {
+        SCOPED_TRACE(::testing::Message() << std::hex << fpcr << " " << first << " " << second);
+        state_.cpu.x[1] = 2;
+        for (int reg : {3, 4, 5, 6}) state_.cpu.x[reg] = 0;
+        state_.cpu.cached_fpcr = fpcr;
+        state_.cpu.emulated_fpsr = 2;
+        SetV128(&state_, 1, first, 1);
+        SetV128(&state_, 2, 0, 1);
+        SetV128(&state_, 3, 0x40400000, 1);
+        SetV128(&state_, 5, second, 1);
+        SetV128(&state_, 6, 0x40400000, 1);
+        SetV128(&state_, 7, 0x40800000, 1);
+        SetV128(&state_, 9, 0, 1);
+        auto saved = _mm_getcsr();
+        _mm_setcsr(HostMxcsrWithGuestFpcr(0x1f80, fpcr));
+        auto stop = RunRegion(&state_, code, end);
+        auto flags = GetHostFpsrFlags() | state_.cpu.emulated_fpsr;
+        _mm_setcsr(saved);
+        ASSERT_EQ(stop, end);
+        // A subnormal is flushed (IDC) or makes the conversion inexact (IXC).
+        const bool tiny = first == 1 || second == 1;
+        EXPECT_EQ(flags, 2u | (!tiny ? 0 : fpcr ? 0x80 : 0x10));
+        EXPECT_EQ(state_.cpu.x[1], 0u);
+        EXPECT_EQ(state_.cpu.x[3], uint64_t{is_zero(first)} + is_zero(second));
+        EXPECT_EQ(state_.cpu.x[5], (first == kValues[0] ? 5u : 0u) + (second == kValues[0] ? 5u : 0u));
+        EXPECT_EQ(state_.cpu.x[6], 3u);
+        EXPECT_EQ(VLo64(&state_, 9), is_zero(second) ? 0x40400000u : 0x40800000u);
+        EXPECT_EQ(VUpperHi64(&state_, 9), 0u);
+      }
+    }
+  }
+}
+
 TEST_F(Arm64HeavyOptimizerFrontendTest, FinalizeFpChecksAfterPartialTranslation) {
   if (!host_platform::kHasF16C) GTEST_SKIP() << "no F16C";
   static constexpr uint32_t code[] = {
