@@ -1390,6 +1390,7 @@ class HeavyOptimizerFrontend {
     MachineBasicBlock* cold_bb = ir->NewBasicBlock();
     MachineBasicBlock* cont_bb = ir->NewBasicBlock();
     cold_bb->MarkAsCold();
+    if (cur_bb->IsCold()) cont_bb->MarkAsCold();
     ir->AddEdge(cur_bb, cold_bb);
     ir->AddEdge(cur_bb, cont_bb);
     builder_.Gen<CondBranch>(cond, cold_bb, cont_bb, flags);

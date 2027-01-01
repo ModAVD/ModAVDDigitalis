@@ -8217,6 +8217,55 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, ConsecutiveVectorConversionsRespectFzWit
   }
 }
 
+// Conversions in one run fix up NaNs and overflow out of line, each on its own.
+TEST_F(Arm64HeavyOptimizerFrontendTest, ConsecutiveSignedConversionsFixUpOnlyInvalidLanes) {
+  static constexpr uint32_t code[] = {
+      0x4ea1b880,  // FCVTZS V0.4S, V4.4S
+      0x4ea1b8a1,  // FCVTZS V1.4S, V5.4S
+      0x4ea1a8c2,  // FCVTPS V2.4S, V6.4S
+      0x4e21a8e3,  // FCVTNS V3.4S, V7.4S
+  };
+  constexpr uint32_t kFz = 1u << 24, kSticky = (1u << 27) | 2;
+  const auto end = ToGuestAddr(code) + sizeof(code);
+  auto run = [&](uint32_t fz) {
+    for (int reg = 0; reg < 4; ++reg) SetV128(&state_, reg, 42, 43);
+    state_.cpu.cached_fpcr = fz;
+    state_.cpu.emulated_fpsr = kSticky;
+    const auto saved = _mm_getcsr();
+    _mm_setcsr(HostMxcsrWithGuestFpcr(0x1f80, fz));
+    bool ok = false;
+    const auto stop = RunRegion(&state_, code, end, &ok);
+    const auto flags = GetHostFpsrFlags() | state_.cpu.emulated_fpsr;
+    _mm_setcsr(saved);
+    EXPECT_TRUE(ok);
+    EXPECT_EQ(stop, end);
+    return flags;
+  };
+  for (uint32_t fz : {0u, kFz}) {
+    SCOPED_TRACE(fz);
+    SetV128(&state_, 4, 0xcf0000003fc00000, 0xffc000004f000000);  // 1.5, -2^31, 2^31, -NaN
+    SetV128(&state_, 5, 0xc0e0000040400000, 0x42c8000000000000);  // 3, -7, 0, 100
+    SetV128(&state_, 6, 0xff8000007f800000, 0x000000017fc00000);  // inf, -inf, NaN, tiny
+    SetV128(&state_, 7, 0xcf0000014effffff, 0x7f80000140000000);  // below/above range, 2, SNaN
+    EXPECT_EQ(run(fz), kSticky | 0x11 | (fz ? 0x80 : 0));
+    EXPECT_EQ(VLo64(&state_, 0), 0x8000000000000001u);
+    EXPECT_EQ(VUpperHi64(&state_, 0), 0x000000007fffffffu);
+    EXPECT_EQ(VLo64(&state_, 1), 0xfffffff900000003u);
+    EXPECT_EQ(VUpperHi64(&state_, 1), 0x0000006400000000u);
+    EXPECT_EQ(VLo64(&state_, 2), 0x800000007fffffffu);
+    EXPECT_EQ(VUpperHi64(&state_, 2), fz ? 0u : 0x0000000100000000u);
+    EXPECT_EQ(VLo64(&state_, 3), 0x800000007fffff80u);
+    EXPECT_EQ(VUpperHi64(&state_, 3), 2u);
+    // -2^31 itself also takes the cold path, but is exact and in range.
+    for (int reg = 4; reg < 8; ++reg) SetV128(&state_, reg, 0x3f800000cf000000, 0xbf800000cf000000);
+    EXPECT_EQ(run(fz), kSticky);
+    for (int reg = 0; reg < 4; ++reg) {
+      EXPECT_EQ(VLo64(&state_, reg), 0x0000000180000000u);
+      EXPECT_EQ(VUpperHi64(&state_, reg), 0xffffffff80000000u);
+    }
+  }
+}
+
 TEST_F(Arm64HeavyOptimizerFrontendTest, FcvtIntegerCombinesOnlyActiveLaneFlags) {
   constexpr uint32_t kSticky = (1u << 27) | 2, kFz = 1u << 24;
   constexpr uint64_t kPoison = 0x7f8000017f800001;
