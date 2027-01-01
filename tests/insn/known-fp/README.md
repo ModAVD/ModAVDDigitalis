@@ -14,11 +14,12 @@ even if both the register value and FPSR changed.
 | Floating point to integer, nearest even, down, up or toward zero | 181,889 | 2,594 | 199,604 |
 | Floating point to fixed point | 18,532 | 243 | 16,134 |
 | Half precision to single or double precision, including FCVTL and FCVTL2 | 23,744 | 534 | 22,587 |
-| Conditional comparisons | 296,002 | 1,224 | 71,403 |
-| Comparisons with a register | 219,762 | 1,282 | 83,614 |
-| Comparisons with zero | 48,066 | 970 | 21,981 |
+| FCMP and FCMPE, including half-precision controls | 135,702 | 633 | 45,603 |
+| FCCMP and FCCMPE, including half-precision controls | 160,300 | 591 | 25,800 |
+| SIMD mask comparisons with a register | 219,762 | 1,282 | 83,614 |
+| SIMD mask comparisons with zero | 48,066 | 970 | 21,981 |
 | Single- and double-precision FRECPS | 79,470 | 453 | 189,081 |
-| Half-precision comparison and step controls, and FRSQRTS controls | 95,415 | 0 | 0 |
+| Half-precision mask comparisons and step controls, and FRSQRTS controls | 95,415 | 0 | 0 |
 | Total | 962,880 | 7,300 | 604,404 |
 
 The 45 affected files retain 7,135 rows and their original compression
