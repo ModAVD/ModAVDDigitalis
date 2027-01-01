@@ -1584,7 +1584,14 @@ void HeavyOptimizerFrontend::EmitFpChecks() {
     } else if (head.kind == FpCheckKind::kConvert) {
       EmitLaneConversions(run);
     } else {
-      EmitInputCheck(run, TestFpcr(1 << 24));
+      // Scalar compares mostly sit in branchy code outside of loops, where
+      // testing memory is cheaper than loading the controls.
+      EmitInputCheck(run,
+                     head.rd ? TestFpcr(1 << 24)
+                             : std::get<0>(Gen<x86_64::TestlOpImm>(
+                                   {.base = x86_64::kMachineRegRBP,
+                                    .disp = offsetof(ThreadState, cpu.cached_fpcr)},
+                                   1 << 24)));
     }
     // Preserve the original fallthroughs. MergeBasicBlocks removes the
     // empty checks without changing any direct branch target.
@@ -1653,7 +1660,8 @@ void HeavyOptimizerFrontend::EmitLaneConversions(std::span<const FpCheck> ops) {
 
   builder_.StartBasicBlock(normal);
   convert(false);
-  ir->AddEdge(normal, done);
+  // A conversion may have moved on to another block for its cold fix-up.
+  ir->AddEdge(builder_.bb(), done);
   builder_.Gen<berberis::Branch>(done);
 
   builder_.StartBasicBlock(flush);
@@ -2282,13 +2290,15 @@ void HeavyOptimizerFrontend::FpCompare(const Decoder::FpCompareArgs& args) {
   }
   const bool is_double = (args.ftype == 0b01);
 
+  // Read the operands first: a value computed just before the check then stays
+  // in its register instead of going through the guest context.
+  FpRegister n = GetVRegScalar(args.rn, is_double);
+  FpRegister m = args.with_zero ? no_fp_register : GetVRegScalar(args.rm, is_double);
   DeferFpCheck(is_double ? FpCheckKind::kInputD : FpCheckKind::kInputS,
                std::nullopt,
                args.rn,
                args.with_zero ? args.rn : args.rm,
                1);
-  FpRegister n = GetVRegScalar(args.rn, is_double);
-  FpRegister m = args.with_zero ? no_fp_register : GetVRegScalar(args.rm, is_double);
   EmitFpCompare(n, m, is_double, args.signal_nans);
 }
 
@@ -11581,19 +11591,29 @@ HeavyOptimizerFrontend::FpRegister HeavyOptimizerFrontend::EmitSplat32(uint32_t 
 }
 
 // Four FP32 lanes to int32, truncating. CVTTPS2DQ returns INT32_MIN for a NaN and
-// for anything out of range, Arm 0 and the nearest value in range. INT32_MIN is
-// already right for negative overflow. Flip its bits for positive overflow and
-// clear the result for NaNs of either sign.
+// for anything out of range, Arm 0 and the nearest value in range. It raises the
+// right exceptions for both. INT32_MIN is the only value PABSD leaves negative, so
+// ordinary inputs take one branch and the lanes are fixed up out of line.
 HeavyOptimizerFrontend::FpRegister HeavyOptimizerFrontend::EmitFcvtzsLanes(FpRegister input) {
-  auto high = CopySimd(input).machine_reg();
-  auto nan = CopySimd(input).machine_reg();
-  auto x = input.machine_reg();
-  GenRaw<x86_64::PcmpgtdXRegXReg>(high, EmitSplat32(0x4effffff).machine_reg());
-  GenRaw<x86_64::CmpunordpsXRegXReg>(nan, x);
-  GenRaw<x86_64::Cvttps2dqXRegXReg>(x, x)->set_has_side_effects();
-  GenRaw<x86_64::PxorXRegXReg>(x, high);
-  GenRaw<x86_64::PandnXRegXReg>(nan, x);
-  return FpRegister{nan};
+  const auto x = input.machine_reg();
+  FpRegister result = AllocTempSimdReg();
+  FpRegister magnitude = AllocTempSimdReg();
+  GenRaw<x86_64::Cvttps2dqXRegXReg>(result.machine_reg(), x)->set_has_side_effects();
+  GenRaw<x86_64::PabsdXRegXReg>(magnitude.machine_reg(), result.machine_reg());
+  Register signs = std::get<0>(Gen<x86_64::MovmskpsRegXReg>(magnitude.machine_reg()));
+  Register flags = std::get<0>(Gen<x86_64::TestlRegReg>(signs, signs));
+  EmitCold(x86_64::Assembler::Condition::kNotZero, flags, [&] {
+    // INT32_MIN is already right for negative overflow. Flip its bits for
+    // positive overflow and clear the result for NaNs of either sign.
+    auto high = CopySimd(input).machine_reg();
+    auto nan = CopySimd(input).machine_reg();
+    GenRaw<x86_64::PcmpgtdXRegXReg>(high, EmitSplat32(0x4effffff).machine_reg());
+    GenRaw<x86_64::CmpunordpsXRegXReg>(nan, x);
+    GenRaw<x86_64::PxorXRegXReg>(result.machine_reg(), high);
+    GenRaw<x86_64::PandnXRegXReg>(nan, result.machine_reg());
+    GenRaw<x86_64::MovdqaXRegXReg>(result.machine_reg(), nan);
+  });
+  return result;
 }
 
 // Replace invalid lanes with quiet NaNs before scaling and rounding.
