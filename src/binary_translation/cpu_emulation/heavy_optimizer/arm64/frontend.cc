@@ -1471,8 +1471,8 @@ MachineReg HeavyOptimizerFrontend::FpSubnormalMask(FpRegister input,
   return any;
 }
 
-// Only reached while IDC is clear. The first flushed input makes later
-// checks take SkipIfIdcSet until the guest writes FPSR again.
+// Set IDC for a flushed input, preserving all sticky flags. Conversions
+// can also get here with IDC already set, since they still clear inputs.
 void HeavyOptimizerFrontend::FinishIdcCheck(x86_64::Assembler::Condition cond,
                                            Register flags,
                                            MachineBasicBlock* done) {
@@ -6315,9 +6315,9 @@ void HeavyOptimizerFrontend::EmitHalfWidening(std::span<const FpCheck> ops) {
       auto x = AllocTempSimdReg().machine_reg();
       convert(x, src);
       if (op.kind == FpCheckKind::kHalfToD) {
-        auto d = AllocZeroedSimdReg().machine_reg();
-        GenRaw<x86_64::Cvtss2sdXRegXReg>(d, x);
-        x = d;
+        // Lane 1 is +0 on all three paths. Convert both lanes so the high
+        // 64 bits are defined regardless of the previous destination.
+        x = std::get<0>(Gen<x86_64::Cvtps2pdXRegXReg>(x));
       }
       builder_.GenSetSimd<16>(GetVRegOffset(*op.rd), x);
     }
