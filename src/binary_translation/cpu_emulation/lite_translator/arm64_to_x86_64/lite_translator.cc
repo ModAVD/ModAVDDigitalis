@@ -478,6 +478,101 @@ void LiteTranslator::IcIvau(uint8_t rt) {
   ExitRegionWithStoredRegs(GetInsnAddr() + 4);
 }
 
+// The hot path is a straight line of IEEE widenings. Each side path starts
+// at the first mode test and resumes after the last full register store.
+void LiteTranslator::EmitFcvtFromHalf(HalfDest kind, uint8_t rd, uint8_t rn) {
+  auto scratch = AllocTempReg();
+  auto x = AllocTempSimdReg();
+  auto mask = AllocTempSimdReg();
+  auto constant = AllocTempSimdReg();
+  if (!success()) return;
+
+  // Temp mappings are released after every guest instruction. Only share
+  // a path if all four registers have just been reserved again and nothing
+  // was emitted since the preceding conversion.
+  auto* path = half_widen_paths_.empty() ? nullptr : &half_widen_paths_.back();
+  if (!path || path->next_pc != pc_ || path->end_offset != as_.pc() ||
+      path->count == path->ops.size() || path->scratch != scratch || path->x != x ||
+      path->mask != mask || path->constant != constant) {
+    auto* entry = as_.MakeLabel();
+    as_.Testb({.base = as_.rbp, .disp = offsetof(ThreadState, cpu.cached_fpcr) + 3},
+              int8_t{(half_convert::kAhp | half_convert::kDn) >> 24});
+    as_.Jcc(Condition::kNotZero, *entry);
+    half_widen_paths_.push_back({entry, nullptr, scratch, x, mask, constant, 0, 0, 0, {}});
+    path = &half_widen_paths_.back();
+  }
+
+  HalfWiden op{kind, rd, rn};
+  path->ops[path->count++] = op;
+  EmitHalfWiden(*path, op, HalfMode::kIeee);
+  path->resume = as_.MakeLabel();
+  as_.Bind(path->resume);
+  path->next_pc = pc_ + 4;
+  path->end_offset = as_.pc();
+}
+
+void LiteTranslator::EmitHalfWiden(const HalfWidenPath& path, HalfWiden op, HalfMode mode) {
+  auto x = path.x;
+  auto mask = path.mask;
+  // Read in guest order, including when an earlier result is a later source.
+  const bool scalar = op.kind == HalfDest::kSingle || op.kind == HalfDest::kDouble;
+  const Assembler::Operand src{.base = as_.rbp,
+                               .disp = VRegOffset(op.rn) + (op.kind == HalfDest::kHigh ? 8 : 0)};
+  if (scalar) {
+    as_.Pxor(x, x);
+    as_.Pinsrw(x, src, int8_t{0});
+  }
+  if (mode == HalfMode::kAlternative) {
+    // Shift exponents 16..31 down to 8..23 before F16C, then restore
+    // those eight units. The low halfwords widen exactly even with FZ16.
+    if (!scalar) as_.Movq(x, src);
+    as_.Movdqa(mask, x);
+    as_.Pand(mask, path.constant);
+    as_.Psrlw(mask, int8_t{1});
+    as_.Psubw(x, mask);
+    as_.Vcvtph2ps(x, x);
+    as_.Punpcklwd(mask, mask);
+    as_.Pslld(mask, int8_t{13});
+    as_.Paddd(x, mask);
+  } else {
+    if (scalar) as_.Vcvtph2ps(x, x);
+    else as_.Vcvtph2ps(x, src);
+    if (mode == HalfMode::kDefaultNan) {
+      // Preserve the invalid exception raised by converting an sNaN.
+      as_.Movdqa(mask, x);
+      as_.Cmpunordps(mask, x);
+      if (host_platform::kHasAVX) {
+        as_.Vblendvps(x, x, path.constant, mask);
+      } else {
+        as_.Pxor(x, path.constant);
+        as_.Pandn(mask, x);
+        as_.Pxor(mask, path.constant);
+        as_.Movdqa(x, mask);
+      }
+    }
+  }
+  if (op.kind == HalfDest::kDouble) as_.Cvtps2pd(x, x);  // Lane 1 is +0.
+  StoreVReg(op.rd, x);
+}
+
+void LiteTranslator::EmitHalfWidenSlowPath(const HalfWidenPath& path) {
+  using Masks = half_convert::WidenMasks;
+  auto* alt = as_.MakeLabel();
+  as_.Bind(path.entry);
+  as_.Movq(path.scratch, reinterpret_cast<intptr_t>(&half_convert::kWidenMasks));
+  as_.Testb({.base = as_.rbp, .disp = offsetof(ThreadState, cpu.cached_fpcr) + 3},
+            int8_t{half_convert::kAhp >> 24});
+  as_.Jcc(Condition::kNotZero, *alt);
+  auto emit = [&](HalfMode mode, int32_t offset) {
+    as_.Movdqa(path.constant, {.base = path.scratch, .disp = offset});
+    for (size_t i = 0; i < path.count; ++i) EmitHalfWiden(path, path.ops[i], mode);
+    as_.Jmp(*path.resume);
+  };
+  emit(HalfMode::kDefaultNan, offsetof(Masks, nan));
+  as_.Bind(alt);
+  emit(HalfMode::kAlternative, offsetof(Masks, high_bit));
+}
+
 void LiteTranslator::EmitRecoveryExits() {
   // Later instructions can rename guest registers.
   // Emit each exit using the mappings captured at that instruction.
@@ -521,6 +616,9 @@ void LiteTranslator::EmitRecoveryExits() {
     as_.Jmp(*path.resume);
   }
   fma_slow_paths_.clear();
+
+  for (const auto& path : half_widen_paths_) EmitHalfWidenSlowPath(path);
+  half_widen_paths_.clear();
 
   for (const auto& path : ccmp_cold_paths_) {
     as_.Bind(path.entry);

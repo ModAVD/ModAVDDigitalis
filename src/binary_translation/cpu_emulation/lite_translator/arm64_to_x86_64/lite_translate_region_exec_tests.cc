@@ -19630,6 +19630,57 @@ TEST_F(Arm64LiteTranslateRegionTest, FcvtxnVectorMatchesInterpreter) {
   EXPECT_NE(nan_bits & 0x00400000u, 0u);            // quiet bit set
 }
 
+TEST_F(Arm64LiteTranslateRegionTest, HalfWideningsKeepAliasesAndFlagsAcrossRuns) {
+  if (!host_platform::kHasF16C) GTEST_SKIP() << "no F16C";
+  static constexpr uint32_t code[] = {
+      0xf100051f,  // CMP X8, #1
+      0x0e217820,  // FCVTL V0.4S, V1.4H
+      0x4e217842,  // FCVTL2 V2.4S, V2.8H
+      0x1ee24043,  // FCVT S3, H2
+      0x1ee2c0a5,  // FCVT D5, H5
+      0x1ee2c026,  // FCVT D6, H1
+      0x1ee24027,  // FCVT S7, H1
+      0x0e217829,  // FCVTL V9.4S, V1.4H
+      0x4e21792a,  // FCVTL2 V10.4S, V9.8H
+      0x1ee2c04b,  // FCVT D11, H2
+      0x9a850083,  // CSEL X3, X4, X5, EQ
+  };
+  constexpr uint32_t kDn = 1u << 25, kAhp = 1u << 26;
+  for (uint32_t mode : {0u, kDn, kAhp, kDn | kAhp}) {
+    for (bool eq : {false, true}) {
+      state_.cpu.cached_fpcr = mode;
+      state_.cpu.emulated_fpsr = 2;
+      state_.cpu.x[3] = 3;
+      state_.cpu.x[4] = 4;
+      state_.cpu.x[5] = 5;
+      state_.cpu.x[8] = eq ? 1 : 2;
+      for (int reg : {0, 3, 6, 7, 9, 10, 11}) state_.cpu.v[reg] = (__uint128_t{43} << 64) | 42;
+      state_.cpu.v[1] = 0x7c01;
+      state_.cpu.v[2] = (__uint128_t{0x80007c0000003c01} << 64) | 0x7c01;
+      state_.cpu.v[5] = 0x7c013c00;
+      auto saved = _mm_getcsr();
+      _mm_setcsr(HostMxcsrWithGuestFpcr(0x1f80, mode));
+      auto ok = Run(code, ToGuestAddr(code) + sizeof(code));
+      uint32_t flags = state_.cpu.emulated_fpsr | GetHostFpsrFlags();
+      _mm_setcsr(saved);
+      ASSERT_TRUE(ok);
+      const uint32_t s = (mode & kAhp) ? 0x47802000 : (mode & kDn) ? 0x7fc00000 : 0x7fc02000;
+      const uint64_t d = (mode & kAhp) ? 0x40f0040000000000
+                                      : (mode & kDn) ? 0x7ff8000000000000 : 0x7ff8040000000000;
+      const uint64_t high = (mode & kAhp) ? 0x8000000047800000 : 0x800000007f800000;
+      EXPECT_EQ(state_.cpu.x[3], eq ? 4u : 5u);
+      EXPECT_EQ(flags, (mode & kAhp) ? 2u : 3u);
+      for (int reg : {0, 7, 9}) EXPECT_EQ(state_.cpu.v[reg], s);
+      EXPECT_EQ(state_.cpu.v[2], (static_cast<__uint128_t>(high) << 64) | 0x3f802000);
+      EXPECT_EQ(state_.cpu.v[3], 0x3c000000u);
+      EXPECT_EQ(state_.cpu.v[5], 0x3ff0000000000000u);
+      EXPECT_EQ(state_.cpu.v[6], d);
+      EXPECT_EQ(state_.cpu.v[10], 0u);
+      EXPECT_EQ(state_.cpu.v[11], 0x3f80000000000000u);
+    }
+  }
+}
+
 // Vector FCVTL/FCVTN FP16<->FP32 (size=00) via F16C. FCVTL widens 4 halves to
 // 4 floats (exact); FCVTN narrows 4 floats to 4 halves with round-to-nearest-
 // even. The JIT (VCVTPH2PS / VCVTPS2PH imm8=0) is validated against the
