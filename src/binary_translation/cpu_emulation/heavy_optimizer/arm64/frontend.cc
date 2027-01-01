@@ -6114,9 +6114,11 @@ void HeavyOptimizerFrontend::EmitBfcvt(uint32_t args) {
 
 // Only explicit half widening uses AHP. Arithmetic follows its own
 // rules for FP16 operands. The caller has selected the active halves.
-void HeavyOptimizerFrontend::EmitFcvtFromHalf(FpRegister src) {
+HeavyOptimizerFrontend::FpRegister HeavyOptimizerFrontend::EmitFcvtFromHalf(FpRegister src) {
   using Cond = x86_64::Assembler::Condition;
-  const auto x = src.machine_reg();
+  // F16C accepts a distinct source. Only AHP needs to change the input bits.
+  FpRegister result = AllocTempSimdReg();
+  const auto x = result.machine_reg();
   auto* ir = builder_.ir();
   auto* standard = ir->NewBasicBlock();
   auto* special = ir->NewBasicBlock();
@@ -6138,7 +6140,7 @@ void HeavyOptimizerFrontend::EmitFcvtFromHalf(FpRegister src) {
   };
   test(half_convert::kAhp | half_convert::kDn, Cond::kNotZero, special, standard);
   builder_.StartBasicBlock(standard);
-  GenRaw<x86_64::Vcvtph2psXRegXReg>(x, x)->set_has_side_effects();
+  GenRaw<x86_64::Vcvtph2psXRegXReg>(x, src.machine_reg())->set_has_side_effects();
   finish();
 
   builder_.StartBasicBlock(special);
@@ -6157,6 +6159,7 @@ void HeavyOptimizerFrontend::EmitFcvtFromHalf(FpRegister src) {
   GenRaw<x86_64::PandXRegXReg>(mask, exponent);
   GenRaw<x86_64::PcmpeqwXRegXReg>(mask, exponent);
   GenRaw<x86_64::PandXRegOp>(mask, {.base = base, .disp = offsetof(Masks, step)});
+  GenRaw<x86_64::MovdqaXRegXReg>(x, src.machine_reg());
   GenRaw<x86_64::PxorXRegXReg>(x, mask);
   GenRaw<x86_64::Vcvtph2psXRegXReg>(x, x);
   // Bit 10 becomes bit 23. Its duplicate in bit 26 shifts out.
@@ -6167,8 +6170,8 @@ void HeavyOptimizerFrontend::EmitFcvtFromHalf(FpRegister src) {
 
   builder_.StartBasicBlock(canonical);
   // Quiet signaling NaNs with F16C before replacing the payload.
-  GenRaw<x86_64::Vcvtph2psXRegXReg>(x, x)->set_has_side_effects();
-  auto nan = CopySimd(src).machine_reg();
+  GenRaw<x86_64::Vcvtph2psXRegXReg>(x, src.machine_reg())->set_has_side_effects();
+  auto nan = CopySimd(result).machine_reg();
   auto positive = load(offsetof(Masks, nan));
   GenRaw<x86_64::CmpunordpsXRegXReg>(nan, x);
   if (host_platform::kHasAVX) {
@@ -6182,6 +6185,7 @@ void HeavyOptimizerFrontend::EmitFcvtFromHalf(FpRegister src) {
   finish();
 
   builder_.StartBasicBlock(done);
+  return result;
 }
 
 // FMOV(reg) / FABS / FNEG for FP32 (ftype=00) and FP64 (ftype=01). These are
@@ -6231,8 +6235,7 @@ void HeavyOptimizerFrontend::FpDataProc1(const Decoder::FpDataProc1Args& args) {
     }
     if (args.opcode == 0b000100 || args.opcode == 0b000101) {
       // FCVT Sd,Hn (widen half->single) / FCVT Dd,Hn (->double).
-      FpRegister w = GetScalarHalf(args.rn);
-      EmitFcvtFromHalf(w);
+      FpRegister w = EmitFcvtFromHalf(GetScalarHalf(args.rn));
       if (args.opcode == 0b000101) {
         FpRegister d = AllocZeroedSimdReg();
         GenRaw<x86_64::Cvtss2sdXRegXReg>(d.machine_reg(), w.machine_reg());
@@ -12992,8 +12995,8 @@ void HeavyOptimizerFrontend::AdvSimdTwoRegMiscLowering(const Decoder::AdvSimdTwo
         GenRaw<x86_64::PsrldqXRegImm>(xn.machine_reg(), int8_t{8});
       }
       if (from_half) {
-        EmitFcvtFromHalf(xn);
-        builder_.GenSetSimd<16>(GetVRegOffset(args.rd), xn.machine_reg());
+        auto widened = EmitFcvtFromHalf(xn);
+        builder_.GenSetSimd<16>(GetVRegOffset(args.rd), widened.machine_reg());
       } else {
         FpRegister res = AllocTempSimdReg();
         GenRaw<x86_64::Cvtps2pdXRegXReg>(res.machine_reg(), xn.machine_reg());

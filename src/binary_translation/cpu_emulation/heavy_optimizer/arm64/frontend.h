@@ -1000,7 +1000,7 @@ class HeavyOptimizerFrontend {
     return raw;
   }
 
-  void EmitFcvtFromHalf(FpRegister src);
+  [[nodiscard]] FpRegister EmitFcvtFromHalf(FpRegister src);
 
   [[nodiscard]] FpRegister EmitWidenHalfToF32(uint8_t reg) {
     FpRegister raw = GetScalarHalf(reg);
