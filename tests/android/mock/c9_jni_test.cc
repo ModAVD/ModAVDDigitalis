@@ -7,6 +7,7 @@
 #include "berberis/guest_abi/function_wrappers.h"
 #include "berberis/guest_abi/guest_params.h"
 #include "berberis/jni/jni_trampolines.h"
+#include "berberis/proxy_loader/proxy_library_builder.h"
 #include "berberis/test_utils/guest_exec_region.h"
 #include "berberis/native_bridge/jmethod_shorty.h"
 

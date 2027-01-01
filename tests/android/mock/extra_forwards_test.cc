@@ -166,6 +166,51 @@ TEST(DISABLED_DigitalisC9Jni, extra_jniThrowExceptionFmt) {
   }
 }
 
+// The on-load hook takes the mapped VM itself, not a thread's JNIEnv.
+jint ExtraOnLoad(JavaVM* vm, void* reserved) {
+  ++calls;
+  observed={Bits(vm), Bits(reserved)};
+  return vector_id ? JNI_EVERSION : JNI_VERSION_1_6;
+}
+static_assert(std::is_same_v<decltype(&ExtraOnLoad), decltype(&JNI_OnLoad)>);
+TEST(DISABLED_DigitalisC9Jni, extra_JNI_OnLoad) {
+  const auto call=C9Find_libwebviewchromium_plat_support("JNI_OnLoad");
+  ASSERT_NE(call, nullptr);
+  auto reject=[&](JavaVM* vm, HostCode callee) {
+    Reset(0);
+    Frame frame;
+    frame.Put(vm);
+    frame.Put(Argument<void*>(2));
+    call(callee, &frame.state);
+    EXPECT_EQ(frame.Result<jint>(), Bits(JNI_ERR));
+    EXPECT_EQ(calls, 0u);
+  };
+  // C9 starts each case in its own process. Also allow running the suite together.
+  if (GetHostJavaVM() == nullptr) {
+    reject(&host_vm, AsHostCode(&ExtraOnLoad));
+    ASSERT_EQ(GetHostJavaVM(), nullptr);
+  }
+  Init();
+  for(int v=0;v<2;++v) {
+    Reset(v);
+    void* reserved=v ? Argument<void*>(1) : nullptr;
+    Frame frame;
+    frame.Put(guest_vm);
+    frame.Put(reserved);
+    call(AsHostCode(&ExtraOnLoad), &frame.state);
+    Words e{Bits(&host_vm), Bits(reserved), 1, Bits(v ? JNI_EVERSION : JNI_VERSION_1_6)};
+    Words a=observed;
+    Append(a, {calls, frame.Result<jint>()});
+    Receipt("forward:libwebviewchromium_plat_support:JNI_OnLoad", v, e, a);
+  }
+  JavaVM other=host_vm;
+  reject(nullptr, AsHostCode(&ExtraOnLoad));
+  reject(&other, AsHostCode(&ExtraOnLoad));
+  reject(&host_vm, AsHostCode(&ExtraOnLoad));
+  reject(guest_vm, nullptr);
+  reject(guest_vm, AsHostCode(DoBadThunk));
+}
+
 // The three functions register native methods with the host VM. They get the host's
 // environment of the calling thread, whatever the guest passes. A thread that the VM
 // does not know is attached for the call and detached after it.

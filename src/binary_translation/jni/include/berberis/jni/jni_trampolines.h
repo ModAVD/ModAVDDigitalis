@@ -43,6 +43,9 @@ JavaVM* ToHostJavaVM(GuestType<JavaVM*> guest_java_vm);
 // function but the guest-side JNIEnv it was handed is not a mapped host env
 // (e.g. a guest-spawned worker thread never attached to the host VM).
 JavaVM* GetHostJavaVM();
+
+// Unlike ToHostJavaVM, never pass an unknown pointer to a host library.
+JavaVM* GetMappedHostJavaVM(GuestType<JavaVM*> guest_java_vm);
 // endregion
 
 void InitializeJNI();

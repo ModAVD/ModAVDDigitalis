@@ -62,6 +62,7 @@ SPECIAL = {
         "jniThrowExceptionFmt": ("int", ENV, "const char*", "const char*", "va_list"),
     },
     "libwebviewchromium_plat_support": {
+        "JNI_OnLoad": ("jint", "struct _JavaVM*", "void*"),
         "_ZN7android19RegisterDrawFunctorEP7_JNIEnv": ("void", ENV),
         "_ZN7android21RegisterDrawGLFunctorEP7_JNIEnv": ("void", ENV),
         "_ZN7android21RegisterGraphicsUtilsEP7_JNIEnv": ("void", ENV),
@@ -128,6 +129,7 @@ def verify(api):
             declared = types[described["symbols"][name]["type"]]
             if (declared["kind"] != "function" or declared["has_variadic_args"]
                     or len(declared["params"]) != len(params)
+                    or (name == "JNI_OnLoad" and declared["params"] != params)
                     or not check_type(types, declared["return_type"], result)
                     or not all(check_type(types, *pair) for pair in zip(declared["params"], params))):
                 raise ValueError(f"{lib}:{name}: the ARM64 library describes another signature")

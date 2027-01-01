@@ -75,13 +75,20 @@ The first complete run of these upstream fixtures ([Checks 52256504143](https://
 
 `derived.tsv` lists forwards that another case of the same run really calls and checks: 13 libc functions through the dynamic NDK program (`pthread_create`, `setjmp`, `fork`, `malloc`), 24 through the D12 program (`sigsetjmp`, `realloc`, `pthread_setname_np`) and four entries with a stub through host unit tests of the component job. Each row names the cases, the function they call and what they establish, including what they do not: `free` and the interceptor stub have no result to compare. The summary takes the result from the receipts of those cases in the run at hand, and the component job checks that their source still calls the function. Both programs run only in the default translation mode on Android.
 
-The separate ARM64 dynamic resolver checks **5,540 advertised symbol names of 20 libraries** without calling them: 2,104 of libc, libm and libandroid, and 3,436 of 17 more libraries that an application can open. Each actual address must be nonzero and `dladdr` must identify the corresponding library; the request list is checked against the exact patched build inventory and its guest hash. This only credits resolution, not invocation.
+The separate ARM64 dynamic resolver checks **5,541 advertised symbol names of 20 libraries** without calling them: 2,104 of libc, libm and libandroid, and 3,437 of 17 more libraries that an application can open. Each actual address must be nonzero and `dladdr` must identify the corresponding library; the request list is checked against the exact patched build inventory and its guest hash. This only credits resolution, not invocation.
 
-The resolver also reads the contents of 257 exported variables. The expected contents are in `upstream/variables.tsv`, taken from the AOSP sources with their commits: 162 strings and 94 interface IDs of 16 bytes. `environ` has no fixed contents, so the probe sets a variable and requires its entry in this very list, at the address that `getenv` returns. The names of the 17 libraries and all the variables were registered from run [52621461148](https://github.com/ModAVD/ModAVDDigitalis/actions/runs/52621461148), where 3,693 of 3,694 matched. Every run looks them up again, and a name that is missing or differs fails. The one that is left is `JNI_OnLoad` of `libwebviewchromium_plat_support`. The real ARM64 library exports it and an app can open that library, but the product's ARM64 stub has no such symbol, so `dlsym` fails: a known difference from a real device. It stays pending and is measured in every run until the stub exports it. A name that is still pending is a **candidate**: it is looked up too, but its result can neither pass nor fail the run until it moves to `checked.txt` and `upstream/resolve-selected.txt`. `resolve-candidates.tsv` in the artifact says for each candidate whether it matched. Every library has a process of its own, because the bridge stops the process when the host has no library of that name.
+The resolver also reads the contents of 257 exported variables. The expected contents are in `upstream/variables.tsv`, taken from the AOSP sources with their commits: 162 strings and 94 interface IDs of 16 bytes. `environ` has no fixed contents, so the probe sets a variable and requires its entry in this very list, at the address that `getenv` returns. The names of the 17 libraries and all the variables were registered from run [52621461148](https://github.com/ModAVD/ModAVDDigitalis/actions/runs/52621461148), where 3,693 of 3,694 matched. Every run looks them up again, and a name that is missing or differs fails.
+The remaining name was `JNI_OnLoad` in `libwebviewchromium_plat_support`. The old
+ARM64 stub did not export it. In a separate Android 17 instance the same resolver
+loaded each stub by path. It found 17 of 18 names in the old stub and all 18 in
+the updated one, with each address in the expected module. The regular check
+opens the installed library by name and requires all 18 lookups. The C9 test
+below checks the call to a local host function independently.
+A name that is still pending is a **candidate**: it is looked up too, but its result can neither pass nor fail the run until it moves to `checked.txt` and `upstream/resolve-selected.txt`. `resolve-candidates.tsv` in the artifact says for each candidate whether it matched. Every library has a process of its own, because the bridge stops the process when the host has no library of that name.
 
 The mock generator reads the actual patched trampoline registration tables and requires the explicit selected inventory to match exactly. It generates per-function C++ fake host targets in the host test library, with two distinct raw AArch64 argument register sets, recorded host arguments and independent raw return-register expectations. A separate hosted job runs each generated case once, and the final Android summary reconstructs each value from raw test output. This batch selects 477 normal scalar/pointer `GetTrampolineFunc` rows (libc 61, libm 2, libandroid 414). It checks the precise registered marshalling template; these are synthetic host targets, not claims about real library side effects or symbol resolution. The expected values follow the signature in the same registration table, so a signature copied wrongly into that table is not caught here, but by `upstream/signatures.py` below. No selected row uses a double or passes an argument on the stack. Custom/explicit thunks, chained overrides, JNIEnv-specific paths, callbacks, structs and varargs remain in the explicit pending list until dedicated fixtures exercise them. No mock source or test artifact enters the shipped component; pinned hashes must still reproduce.
 
-符号解析共查 20 个应用能打开的库的 5,540 个名字，并读 257 个导出变量的内容；期望值取 AOSP 源码（`upstream/variables.tsv`，带提交号），`environ` 核和 `getenv` 看到的是同一份。后加的 17 个库和全部变量按运行 52621461148 登记，3,694 条里对上 3,693 条，每次运行都重新查，缺一条或不一样就失败。剩下的一条是 `libwebviewchromium_plat_support` 的 `JNI_OnLoad`：真机的 ARM64 库导出它，应用也打得开这个库，我们的 ARM64 空壳却没有导出，`dlsym` 查不到，已知和真机不一致。它留在待测，每轮实测，等空壳补上导出再登记。还在待测的名字也会查，逐条结果在 `resolve-candidates.tsv`。只查到名字不等于核过参数。
+符号解析共查 20 个应用能打开的库的 5,541 个名字，并读 257 个导出变量的内容。期望值取自 AOSP 源码（`upstream/variables.tsv`，带提交号），`environ` 核对和 `getenv` 看到的是同一份。后加的 17 个库和全部变量按运行 52621461148 登记，3,694 条里对上 3,693 条。剩下的 `libwebviewchromium_plat_support` 的 `JNI_OnLoad` 在旧 ARM64 空壳中没有导出。在独立的 Android 17 实例上用同一程序按路径分别打开新旧库，旧库查到 17 个名字，新库 18 个都能查到，地址也都落在各自的库里。常规检查按库名打开已安装的版本，18 个都必须通过。调用参数和返回值另由下文的 C9 模拟宿主核对。还在待测的名字也会查，逐条结果在 `resolve-candidates.tsv`。
 
 第三批首轮实测：上游 JNI 9/9，APK 9/11，动态 NDK 98/99；两套 GTest 通过 107 条，其中 106 条独立验值；`getauxval_AT_HWCAP2` 在 Digitalis 下一开始就返回，什么也没核，和未完成的整套场景、三条未解决用例一起留在待测名单（见 upstream/deferred.tsv，含失败原因及原 CI 链接）。没有改原判据、放宽系统访问权限或新增功能用例。
 
@@ -716,15 +723,20 @@ the receipts.
 
 The upstream tables stop the program for 13 `jni*` functions of `libnativehelper`,
 the 17 functions of `libwebviewchromium_plat_support` and two of `libbinder_ndk`.
-The Digitalis tables provide them. `mock/extra_forwards.py` adds these 32 to the C9
-JNI group. 31 of them had their expected values in run [52676873004](https://github.com/ModAVD/ModAVDDigitalis/actions/runs/52676873004)
+The Digitalis tables provide them. `mock/extra_forwards.py` tests those 32 functions
+and the WebView library's `JNI_OnLoad` in the C9 JNI group. Of the original 32,
+31 had their expected values in run [52676873004](https://github.com/ModAVD/ModAVDDigitalis/actions/runs/52676873004)
 and are in `checked.txt`. `jniThrowExceptionFmt` was wrong there, and right with the corrected
 product in run [52686698420](https://github.com/ModAVD/ModAVDDigitalis/actions/runs/52686698420). Each case takes the row out
 of the product's own table and gives it a local host function. The signatures come
 from the AOSP headers and must match the platform's description of the ARM64 library.
 
-* The functions with a `JNIEnv` get the host's environment, the others their plain
-  arguments and results. No result is compared where the library returns nothing.
+* The functions with a `JNIEnv` get the host's environment. No result is compared
+  where the library returns nothing.
+* WebView's `JNI_OnLoad` receives the mapped host VM and the original reserved
+  pointer exactly once. The two C9 calls return a JNI version and a negative error.
+  With no mapping, a foreign VM or a missing host function, the trampoline must
+  return `JNI_ERR` without calling the host. The mock does not start a real JVM.
 * The three `Register` functions of the WebView support library: the environment
   comes from the host VM, once for a thread the VM knows and once for one that has to
   be attached and detached. If there is none, the host function must not run.
@@ -743,7 +755,9 @@ from the AOSP headers and must match the platform's description of the ARM64 lib
 Two controls must fail: another thread's `JNIEnv`, and a size with its two values
 swapped. A wrong value of these cases can be listed in `d12-known-wrong.json`.
 
-中文：上游表里直接终止程序、由 Digitalis 表补上的 32 个转发：`libnativehelper` 的 `jni*` 13 个、
+WebView 支持库的 `JNI_OnLoad` 是 C9 额外核对的第 33 个转发。每次只调用一次宿主函数，核对映射后的宿主虚拟机、原样传入的保留参数、返回的版本号和负错误码。没有映射、传入其他虚拟机或找不到宿主入口时，必须返回 `JNI_ERR` 且不调宿主。这里用模拟的虚拟机。
+
+上游表里直接终止程序、由 Digitalis 表补上的 32 个转发包括 `libnativehelper` 的 `jni*` 13 个、
 WebView 支持库 17 个、`libbinder_ndk` 2 个。用例取产品自己表里的那一行，换上本地的宿主函数，并进 C9 的
 JNI 组。31 个在运行 52676873004 和期望一致；`jniThrowExceptionFmt` 那次量到产品错，修好后在运行 52686698420 一致，32 个都已登记为已测。它按库的真实声明用 `va_list` 调，核应用看得见的结果：
 挂着的异常是哪个类、什么文本，返回值是多少。真库用 `vsnprintf`；产品原来自己格式化，不认 `%i`、`%X`、`%f`、精度和
