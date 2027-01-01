@@ -9485,6 +9485,16 @@ class Interpreter {
         (std::isinf(a) && b == FpType{0})) {
       return FpType{2};
     }
+#if defined(__x86_64__)
+    if constexpr (std::is_same_v<FpType, double>) {
+      // A software fma can lose a tiny product under FTZ before subtracting
+      // it from 2. Keep the exact product for rounding and IXC.
+      if (!(host_platform::kHasFMA && host_platform::kHasAVX) &&
+          std::isfinite(a) && std::isfinite(b)) {
+        return FcmlaFiniteDouble(2.0, -a, b);
+      }
+    }
+#endif
     return FpMulAdd(FpType{2}, -a, b);
   }
 

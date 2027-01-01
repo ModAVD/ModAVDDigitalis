@@ -364,6 +364,38 @@ TEST_F(Arm64InterpreterOnlyTest, VectorIntegerFlagsCombineOnlyActiveLanes) {
   EXPECT_EQ(state_.cpu.emulated_fpsr, 1u);
 }
 
+TEST_F(Arm64InterpreterOnlyTest, FrecpsDoubleKeepsTinyProductUntilRounding) {
+  constexpr uint64_t kMinNormal = uint64_t{1} << 52;
+  constexpr uint64_t kSign = uint64_t{1} << 63;
+  constexpr uint64_t kTwo = 0x4000000000000000ULL;
+  constexpr uint32_t kSticky = (1u << 27) | 2;
+  const auto saved = _mm_getcsr();
+  for (uint32_t mode = 0; mode < 4; ++mode) {
+    SCOPED_TRACE(mode);
+    auto run = [&](uint32_t insn, uint64_t low, uint64_t high, uint32_t raised) {
+      state_.cpu.x[0] = (1u << 24) | (mode << 22);
+      Interpret(0xd51b4400);  // MSR FPCR, X0
+      state_.cpu.x[0] = kSticky;
+      Interpret(0xd51b4420);  // MSR FPSR, X0
+      Interpret(insn);
+      Interpret(0xd53b4420);  // MRS X0, FPSR
+      EXPECT_VREG(0, low, high);
+      EXPECT_EQ(state_.cpu.x[0], kSticky | raised);
+    };
+    // Both inputs are normal. Only the fused result rounds, with no UFC.
+    const uint64_t below = mode >= 2 ? kTwo - 1 : kTwo;
+    const uint64_t above = mode == 1 ? kTwo + 1 : kTwo;
+    SetVReg(1, kMinNormal, kMinNormal);
+    SetVReg(2, kMinNormal, kSign | kMinNormal);
+    run(0x5e62fc40, below, 0, 0x10);      // FRECPS D0, D2, D2
+    run(0x4e62fc20, below, above, 0x10);  // FRECPS V0.2D, V1.2D, V2.2D
+    // With subnormal inputs FZ produces exact zeros before the operation.
+    SetVReg(2, kMinNormal - 1, kSign | 1);
+    run(0x4e62fc20, kTwo, kTwo, 0x80);
+  }
+  _mm_setcsr(saved);
+}
+
 TEST_F(Arm64InterpreterOnlyTest, WidenHalfQuietsSignalingNaNs) {
   state_.cpu.emulated_fpsr = 1u << 27;
   SetVReg(1, 0xfc01, UINT64_MAX);
