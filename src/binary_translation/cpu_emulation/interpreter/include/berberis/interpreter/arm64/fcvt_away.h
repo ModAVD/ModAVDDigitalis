@@ -133,16 +133,16 @@ struct alignas(16) FcvtLaneFactors {
   Lanes lower;     // lower boundary for unsigned results
 };
 
-// Shift off the sign, then map unsigned (0, 2 * min_normal) to
-// signed [INT_MIN + 1, 0x80ffffff). Both signed zeros map to INT_MAX.
-struct alignas(16) FpSubnormalTest {
-  FcvtLaneFactors::Lanes bias = FcvtLaneFactors::Splat(0x7fffffff);
-  FcvtLaneFactors::Lanes end = FcvtLaneFactors::Splat(0x80ffffff);
-  std::array<uint64_t, 2> bias64{0x7fffffffffffffff, 0x7fffffffffffffff};
-  std::array<uint64_t, 2> end64{0x801fffffffffffff, 0x801fffffffffffff};
-};
-
-inline constexpr FpSubnormalTest kFpSubnormalTest{};
+// Shift out the sign, then add K = sign_bit - 2 * min_normal_bits.
+// Both zeros become K. Only subnormals land above K in signed order:
+// the smallest normal wraps to INT_MIN and the largest bit pattern to K - 2.
+inline const void* FpSubnormalBias(bool is_double) {
+  alignas(16) static constexpr auto single = FcvtLaneFactors::Splat(0x7f000000);
+  alignas(16) static constexpr std::array<uint64_t, 2> wide{
+      0x7fe0000000000000, 0x7fe0000000000000};
+  if (is_double) return &wide;
+  return &single;
+}
 
 inline const FcvtLaneFactors& GetFcvtLaneFactors(unsigned fbits, FcvtRound mode) {
   // Only truncation has scaled forms. Nearest and floor use different

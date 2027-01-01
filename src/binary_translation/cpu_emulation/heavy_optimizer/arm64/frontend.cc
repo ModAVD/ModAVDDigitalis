@@ -1411,38 +1411,43 @@ void HeavyOptimizerFrontend::SkipIfIdcSet(MachineBasicBlock* done) {
   builder_.StartBasicBlock(inspect);
 }
 
-MachineReg HeavyOptimizerFrontend::FpSubnormalMask(FpRegister input, bool is_double) {
-  auto mag = CopySimd(input).machine_reg();
-  if (is_double && !host_platform::kHasSSE4_2) {
+MachineReg HeavyOptimizerFrontend::FpSubnormalMask(FpRegister input,
+                                                   bool is_double,
+                                                   std::optional<FpRegister> other) {
+  MachineReg bias;
+  if (!is_double || host_platform::kHasSSE4_2) {
+    Register base = GetImm(reinterpret_cast<uintptr_t>(FpSubnormalBias(is_double)));
+    bias = std::get<0>(Gen<x86_64::MovdqaXRegOp>({.base = base}));
+  }
+  auto classify = [&](FpRegister value) {
+    auto bits = CopySimd(value).machine_reg();
+    if (!is_double) {
+      GenRaw<x86_64::PslldXRegImm>(bits, int8_t{1});
+      GenRaw<x86_64::PadddXRegXReg>(bits, bias);
+      GenRaw<x86_64::PcmpgtdXRegXReg>(bits, bias);
+      return bits;
+    }
+    GenRaw<x86_64::PsllqXRegImm>(bits, int8_t{1});
+    if (host_platform::kHasSSE4_2) {
+      GenRaw<x86_64::PaddqXRegXReg>(bits, bias);
+      GenRaw<x86_64::PcmpgtqXRegXReg>(bits, bias);
+      return bits;
+    }
     // SSE2 compares the high dwords. Exclude zero using both halves.
-    GenRaw<x86_64::PsllqXRegImm>(mag, int8_t{1});
-    GenRaw<x86_64::PsrlqXRegImm>(mag, int8_t{1});
+    GenRaw<x86_64::PsrlqXRegImm>(bits, int8_t{1});
     auto zero = AllocZeroedSimdReg();
-    GenRaw<x86_64::PcmpeqdXRegXReg>(zero.machine_reg(), mag);
+    GenRaw<x86_64::PcmpeqdXRegXReg>(zero.machine_reg(), bits);
     auto low = CopySimd(zero).machine_reg();
     GenRaw<x86_64::PsllqXRegImm>(low, int8_t{32});
     GenRaw<x86_64::PandXRegXReg>(zero.machine_reg(), low);
     auto tiny = EmitSplat32(0x00100000).machine_reg();
-    GenRaw<x86_64::PcmpgtdXRegXReg>(tiny, mag);
+    GenRaw<x86_64::PcmpgtdXRegXReg>(tiny, bits);
     GenRaw<x86_64::PandnXRegXReg>(zero.machine_reg(), tiny);
     return zero.machine_reg();
-  }
-  Register base = GetImm(reinterpret_cast<uintptr_t>(&kFpSubnormalTest));
-  auto load = [&](int32_t offset) {
-    return std::get<0>(Gen<x86_64::MovdqaXRegOp>({.base = base, .disp = offset}));
   };
-  if (is_double) {
-    GenRaw<x86_64::PsllqXRegImm>(mag, int8_t{1});
-    GenRaw<x86_64::PaddqXRegXReg>(mag, load(offsetof(FpSubnormalTest, bias64)));
-    auto tiny = load(offsetof(FpSubnormalTest, end64));
-    GenRaw<x86_64::PcmpgtqXRegXReg>(tiny, mag);
-    return tiny;
-  }
-  GenRaw<x86_64::PslldXRegImm>(mag, int8_t{1});
-  GenRaw<x86_64::PadddXRegXReg>(mag, load(offsetof(FpSubnormalTest, bias)));
-  auto tiny = load(offsetof(FpSubnormalTest, end));
-  GenRaw<x86_64::PcmpgtdXRegXReg>(tiny, mag);
-  return tiny;
+  auto any = classify(input);
+  if (other) GenRaw<x86_64::PorXRegXReg>(any, classify(*other));
+  return any;
 }
 
 // Only reached while IDC is clear. The first flushed input makes later
@@ -1490,11 +1495,9 @@ void HeavyOptimizerFrontend::RecordFpInputDenormals(uint8_t rn,
     }
     lanes *= 2;
   }
-  auto any = FpSubnormalMask(a, is_double);
-  if (rn != rm && !pack) {
-    auto other = FpSubnormalMask(GetVRegVector(rm, true), is_double);
-    GenRaw<x86_64::PorXRegXReg>(any, other);
-  }
+  std::optional<FpRegister> other;
+  if (rn != rm && !pack) other = GetVRegVector(rm, true);
+  auto any = FpSubnormalMask(a, is_double, other);
   Register mask = is_double ? std::get<0>(Gen<x86_64::MovmskpdRegXReg>(any))
                             : std::get<0>(Gen<x86_64::MovmskpsRegXReg>(any));
   Register active = std::get<0>(Gen<x86_64::TestlRegImm>(mask, (1 << lanes) - 1));

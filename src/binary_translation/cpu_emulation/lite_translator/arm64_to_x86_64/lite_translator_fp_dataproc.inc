@@ -866,38 +866,39 @@
     else load(m, m_off);
   }
 
-  // Classify each lane without floating-point operations. The input
-  // register is scratch. Only the signs of the resulting mask are used
-  // for doubles, so the SSE2 path can compare the high dword separately.
-  void FpSubnormalMask(SimdRegister x, SimdRegister mask, Register tmp, bool is_double) {
+  void LoadFpSubnormalBias(SimdRegister bias, Register tmp, bool is_double) {
+    if (is_double && !host_platform::kHasSSE4_2) return;
+    as_.Movq(tmp, reinterpret_cast<intptr_t>(FpSubnormalBias(is_double)));
+    as_.Movdqa(bias, {.base = tmp});
+  }
+
+  // Replace x with the subnormal mask. Only MOVMSKPD consumes the double
+  // mask, so SSE2 can compare high dwords and use the bias register as scratch.
+  void FpSubnormalMask(SimdRegister x, SimdRegister bias, Register tmp, bool is_double) {
     if (is_double && !host_platform::kHasSSE4_2) {
       SimdRegister test = AllocTempSimdReg();
       if (!success()) return;
       as_.Psllq(x, int8_t{1});
       as_.Psrlq(x, int8_t{1});
-      as_.Pxor(mask, mask);
-      as_.Pcmpeqd(mask, x);
-      as_.Movdqa(test, mask);
+      as_.Pxor(bias, bias);
+      as_.Pcmpeqd(bias, x);
+      as_.Movdqa(test, bias);
       as_.Psllq(test, int8_t{32});
-      as_.Pand(mask, test);
+      as_.Pand(bias, test);
       as_.Movl(tmp, int32_t{0x00100000});
       as_.Movd(test, tmp);
       as_.Pshufd(test, test, int8_t{0});
       as_.Pcmpgtd(test, x);
-      as_.Pandn(mask, test);
-      return;
-    }
-    as_.Movq(tmp, reinterpret_cast<intptr_t>(&kFpSubnormalTest));
-    if (is_double) {
+      as_.Pandn(bias, test);
+      as_.Movdqa(x, bias);
+    } else if (is_double) {
       as_.Psllq(x, int8_t{1});
-      as_.Paddq(x, {.base = tmp, .disp = offsetof(FpSubnormalTest, bias64)});
-      as_.Movdqa(mask, {.base = tmp, .disp = offsetof(FpSubnormalTest, end64)});
-      as_.Pcmpgtq(mask, x);
+      as_.Paddq(x, bias);
+      as_.Pcmpgtq(x, bias);
     } else {
       as_.Pslld(x, int8_t{1});
-      as_.Paddd(x, {.base = tmp, .disp = offsetof(FpSubnormalTest, bias)});
-      as_.Movdqa(mask, {.base = tmp, .disp = offsetof(FpSubnormalTest, end)});
-      as_.Pcmpgtd(mask, x);
+      as_.Paddd(x, bias);
+      as_.Pcmpgtd(x, bias);
     }
   }
 
@@ -913,7 +914,7 @@
     Register mask = AllocTempReg();
     Register other = AllocTempReg();
     SimdRegister x = AllocTempSimdReg();
-    SimdRegister tiny = AllocTempSimdReg();
+    SimdRegister bias = AllocTempSimdReg();
     if (!success()) return;
     auto* done = as_.MakeLabel();
     as_.Testb({.base = as_.rbp, .disp = offsetof(ThreadState, cpu.cached_fpcr) + 3}, int8_t{1});
@@ -927,20 +928,22 @@
       else as_.Punpcklqdq(x, m);
       lanes *= 2;
     }
-    FpSubnormalMask(x, tiny, mask, is_double);
+    LoadFpSubnormalBias(bias, mask, is_double);
+    FpSubnormalMask(x, bias, mask, is_double);
     if (!success()) return;
-    if (is_double) as_.Movmskpd(mask, tiny);
-    else as_.Movmskps(mask, tiny);
+    if (is_double) as_.Movmskpd(mask, x);
+    else as_.Movmskps(mask, x);
     if (n != m && !pack) {
       as_.Movdqa(x, m);
-      FpSubnormalMask(x, tiny, other, is_double);
+      FpSubnormalMask(x, bias, other, is_double);
       if (!success()) return;
-      if (is_double) as_.Movmskpd(other, tiny);
-      else as_.Movmskps(other, tiny);
+      if (is_double) as_.Movmskpd(other, x);
+      else as_.Movmskps(other, x);
       as_.Orl(mask, other);
     }
-    if (lanes < (is_double ? 2 : 4)) as_.Andl(mask, (1 << lanes) - 1);
-    RecordFpDenormalMask(mask);
+    as_.Testl(mask, (1 << lanes) - 1);
+    as_.Jcc(Condition::kZero, *done);
+    as_.Orl({.base = as_.rbp, .disp = offsetof(ThreadState, cpu.emulated_fpsr)}, int32_t{1 << 7});
     as_.Bind(done);
   }
 

@@ -375,8 +375,9 @@
     auto* normal = as_.MakeLabel();
     as_.Testb({.base = as_.rbp, .disp = offsetof(ThreadState, cpu.cached_fpcr) + 3}, int8_t{1});
     as_.Jcc(Condition::kZero, *normal);
-    as_.Movdqa(high, x);
-    FpSubnormalMask(high, zero, scratch, false);
+    LoadFpSubnormalBias(high, scratch, false);
+    as_.Movdqa(zero, x);
+    FpSubnormalMask(zero, high, scratch, false);
     as_.Movmskps(scratch, zero);
     RecordFpDenormalMask(scratch);
     as_.Pandn(zero, x);
