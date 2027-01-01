@@ -13,6 +13,7 @@
 #ifndef BERBERIS_INTERPRETER_ARM64_FCVT_AWAY_H_
 #define BERBERIS_INTERPRETER_ARM64_FCVT_AWAY_H_
 
+#include <array>
 #include <cstdint>
 
 #include "berberis/guest_state/guest_state.h"
@@ -54,14 +55,127 @@ constexpr FcvtAwayRange GetFcvtAwayRange(bool is_double, bool wide, bool is_unsi
   return {first, end - first};
 }
 
-// Round the magnitude before saturation, independently of FPCR.RMode.
-// FCVTN selects ties to even and FCVTA selects ties away from zero.
-inline uint64_t FcvtNearest(ThreadState* state,
+// The first four modes have the rmode encoding of FCVT[NPMZ][SU].
+enum class FcvtRound { kNearest, kUp, kDown, kZero, kAway };
+
+// The JITs use CVTT for truncation and ROUND with precision exceptions
+// enabled for the other modes. ARM's +inf/-inf encodings are reversed.
+constexpr int8_t FcvtRoundImm(FcvtRound mode) {
+  return mode == FcvtRound::kNearest ? 0 : mode == FcvtRound::kUp ? 2 : 1;
+}
+
+template <typename Op>
+constexpr FcvtRound FcvtVectorRound(Op op) {
+  if (op == Op::kFcvtnsV || op == Op::kFcvtnuV) return FcvtRound::kNearest;
+  if (op == Op::kFcvtpsV || op == Op::kFcvtpuV) return FcvtRound::kUp;
+  if (op == Op::kFcvtmsV || op == Op::kFcvtmuV) return FcvtRound::kDown;
+  return FcvtRound::kZero;
+}
+
+// First out-of-range input magnitude on each side, in the original
+// binary32/64 format. Check these bits before MUL or ROUND: a lane that
+// saturates must not raise a spurious overflow or inexact exception.
+struct FcvtLimits {
+  uint64_t positive;
+  uint64_t negative;
+
+  // Use the high word of a D conservatively. A smaller positive
+  // magnitude also fits on the signed negative side. For unsigned X
+  // tighten the upper exponent by one so a signed CVTT works directly.
+  constexpr int32_t DirectEnd(bool is_double, bool unsigned_x) const {
+    const int32_t end = static_cast<int32_t>(is_double ? positive >> 32 : positive);
+    return end - (unsigned_x ? (is_double ? 0x00100000 : 0x00800000) : 0);
+  }
+};
+
+constexpr FcvtLimits GetFcvtLimits(bool is_double,
+                                   bool wide,
+                                   bool is_unsigned,
+                                   FcvtRound mode,
+                                   unsigned fbits = 0) {
+  const unsigned fraction = is_double ? 52 : 23;
+  const unsigned bias = is_double ? 1023 : 127;
+  const unsigned power = (wide ? 64 : 32) - !is_unsigned;
+  uint64_t positive = uint64_t{bias + power - fbits} << fraction;
+  uint64_t negative = positive + 1;
+  if (is_unsigned) {
+    // For unsigned results, -0.5 ties to zero. Ceil and truncation
+    // also accept negative fractions strictly above -1.
+    const uint64_t unit = uint64_t{bias - fbits} << fraction;
+    negative = mode == FcvtRound::kDown ? 1
+               : mode == FcvtRound::kNearest ? (uint64_t{bias - 1} << fraction) + 1
+                                              : unit;
+  }
+  // Only D -> W can represent fractions at the upper limit. Immediately
+  // below a power of two there are twice as many encodings per unit.
+  if (is_double && !wide) {
+    const uint64_t step = uint64_t{1} << (fraction - power);
+    if (mode == FcvtRound::kNearest) positive -= step;
+    if (mode == FcvtRound::kUp) positive -= 2 * step - 1;
+    if (!is_unsigned) {
+      if (mode == FcvtRound::kNearest) negative += step / 2;
+      if (mode == FcvtRound::kZero || mode == FcvtRound::kUp) negative += step - 1;
+    }
+  }
+  return {positive, negative};
+}
+
+// Four S lanes share a scale. Keep the constants next to each other so
+// both JITs can load them from one base without GP -> SIMD broadcasts.
+struct alignas(16) FcvtLaneFactors {
+  using Lanes = std::array<uint32_t, 4>;
+  static constexpr Lanes Splat(uint32_t v) { return {v, v, v, v}; }
+
+  Lanes split;     // 2^(31 - fbits)
+  Lanes upper;     // 2^(32 - fbits)
+  Lanes opposite;  // -upper
+  Lanes scale;     // 2^fbits
+  Lanes lower;     // lower boundary for unsigned results
+};
+
+// Shift out the sign, then add K = sign_bit - 2 * min_normal_bits.
+// Both zeros become K. Only subnormals land above K in signed order:
+// the smallest normal wraps to INT_MIN and the largest bit pattern to K - 2.
+inline const void* FpSubnormalBias(bool is_double) {
+  alignas(16) static constexpr auto single = FcvtLaneFactors::Splat(0x7f000000);
+  alignas(16) static constexpr std::array<uint64_t, 2> wide{
+      0x7fe0000000000000, 0x7fe0000000000000};
+  if (is_double) return &wide;
+  return &single;
+}
+
+inline const FcvtLaneFactors& GetFcvtLaneFactors(unsigned fbits, FcvtRound mode) {
+  // Only truncation has scaled forms. Nearest and floor use different
+  // lower bounds (-0.5 and 0, both inclusive).
+  static constexpr auto factors = [] {
+    std::array<FcvtLaneFactors, 35> rows{};
+    for (unsigned i = 0; i < rows.size(); ++i) {
+      const unsigned n = i <= 32 ? i : 0;
+      const uint32_t bound = (127 + 32 - n) << 23;
+      const uint32_t lower = i == 33 ? 0xbf000000u
+                             : i == 34 ? 0
+                                       : 0x80000000u | ((127 - n) << 23);
+      rows[i] = {FcvtLaneFactors::Splat((127 + 31 - n) << 23),
+                 FcvtLaneFactors::Splat(bound),
+                 FcvtLaneFactors::Splat(bound | 0x80000000u),
+                 FcvtLaneFactors::Splat((127 + n) << 23),
+                 FcvtLaneFactors::Splat(lower)};
+    }
+    return rows;
+  }();
+  return factors[mode == FcvtRound::kNearest ? 33 : mode == FcvtRound::kDown ? 34 : fbits];
+}
+
+// Scale the exponent before rounding. Converting via a floating product
+// would raise OFC on large inputs. Invalid replaces inexact for this
+// lane only, never an earlier lane's flags.
+inline uint64_t FcvtInteger(ThreadState* state,
                             unsigned type,
                             unsigned width,
                             bool is_unsigned,
-                            bool ties_away,
-                            uint64_t bits) {
+                            FcvtRound mode,
+                            uint64_t bits,
+                            int fbits = 0) {
   const unsigned fraction = type == 3 ? 10 : type == 0 ? 23 : 52;
   const unsigned exponent = type == 3 ? 5 : type == 0 ? 8 : 11;
   const unsigned exp_mask = (1u << exponent) - 1;
@@ -71,45 +185,56 @@ inline uint64_t FcvtNearest(ThreadState* state,
   const uint64_t mantissa = bits & (one - 1);
   auto& fpsr = state->cpu.emulated_fpsr;
   if (biased == 0) {
-    if (mantissa) {
-      const bool flush = state->cpu.cached_fpcr & (1u << (type == 3 ? 19 : 24));
-      // A flushed half subnormal does not signal IDC.
-      if (!flush) fpsr |= 1u << 4;
-      else if (type != 3) fpsr |= 1u << 7;
+    if (!mantissa) return 0;
+    if (state->cpu.cached_fpcr & (1u << (type == 3 ? 19 : 24))) {
+      if (type != 3) fpsr |= 1u << 7;  // Flushing a half does not set IDC.
+      return 0;
     }
-    return 0;
   }
 
   const uint64_t mask = UINT64_MAX >> (64 - width);
   const uint64_t bound = is_unsigned ? (negative ? 0 : mask) : (mask >> 1) + negative;
-  const int power = static_cast<int>(biased) - static_cast<int>(exp_mask >> 1);
-  uint64_t magnitude = 0;
-  bool inexact = false;
+  const int power = static_cast<int>(biased ? biased : 1) - static_cast<int>(exp_mask >> 1) + fbits;
   if (biased != exp_mask && power < 64) {
-    const uint64_t significand = one | mantissa;
+    const uint64_t significand = (biased ? one : 0) | mantissa;
+    uint64_t magnitude = 0;
+    bool inexact = false;
     if (power < -1) {
       inexact = true;
     } else if (power < static_cast<int>(fraction)) {
-      // The shift is 1..53. At an exact midpoint only a retained
-      // odd low bit is incremented for round-to-even.
       const unsigned shift = static_cast<int>(fraction) - power;
       const uint64_t half = uint64_t{1} << (shift - 1);
       const uint64_t remainder = significand & (2 * half - 1);
       magnitude = significand >> shift;
-      if (remainder > half || (remainder == half && (ties_away || (magnitude & 1)))) ++magnitude;
       inexact = remainder != 0;
+      if (mode == FcvtRound::kNearest || mode == FcvtRound::kAway) {
+        if (remainder > half || (remainder == half && (mode == FcvtRound::kAway || (magnitude & 1)))) {
+          ++magnitude;
+        }
+      }
     } else {
       magnitude = significand << (power - fraction);
     }
+    if (inexact && mode == (negative ? FcvtRound::kDown : FcvtRound::kUp)) ++magnitude;
     if (magnitude <= bound) {
       if (inexact) fpsr |= 1u << 4;
       return (negative ? -magnitude : magnitude) & mask;
     }
   }
 
-  fpsr |= 1u;  // IOC replaces IXC for this conversion.
+  fpsr |= 1u;
   if (biased == exp_mask && mantissa) return 0;
   return (negative ? -bound : bound) & mask;
+}
+
+inline uint64_t FcvtNearest(ThreadState* state,
+                            unsigned type,
+                            unsigned width,
+                            bool is_unsigned,
+                            bool ties_away,
+                            uint64_t bits) {
+  return FcvtInteger(state, type, width, is_unsigned,
+                     ties_away ? FcvtRound::kAway : FcvtRound::kNearest, bits);
 }
 
 inline uint64_t FcvtAway(ThreadState* state, uint32_t args, uint64_t bits) {

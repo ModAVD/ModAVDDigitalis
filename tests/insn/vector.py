@@ -545,6 +545,18 @@ def seeds(entry, seed, stack, weekly, symbols, layout):
             refreshed = bytearray(suffix[i])
             put(refreshed, layout, "FPCR", 0)
             suffix[i] = bytes(refreshed)
+    if entry.get("key") in ("0e217800", "4e217800"):  # FCVTL/FCVTL2 in place
+        # Under AHP even the exponent-31 patterns are finite. Use different
+        # values in the opposite half to catch a reversed lane selection.
+        start = layout["V0"] + (8 if entry["word"] == "4e217800" else 0)
+        for lanes in ((0x7c00, 0xfc01, 0x7fff, 0xffff), (1, 0x8001, 0x7bff, 0xfc00)):
+            for dn in (0, 1 << 25):
+                for fz16 in (0, 1 << 19):
+                    block = bytearray(prior[0])
+                    put(block, layout, "FPCR", (1 << 26) | dn | fz16)
+                    block[layout["V0"]:layout["V0"]+16] = b"\x01\x7c" * 8
+                    block[start:start+8] = b"".join(x.to_bytes(2, "little") for x in lanes)
+                    added.append(bytes(block))
     return prior[:end] + added + suffix
 
 
