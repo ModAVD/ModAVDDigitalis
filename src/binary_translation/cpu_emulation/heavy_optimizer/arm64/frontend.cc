@@ -1393,8 +1393,12 @@ void HeavyOptimizerFrontend::EmitFpNZCV(const ScalarCompare& compare) {
 }
 
 Register HeavyOptimizerFrontend::TestFpcr(int32_t bits) {
-  return std::get<0>(Gen<x86_64::TestlOpImm>(
-      {.base = x86_64::kMachineRegRBP, .disp = offsetof(ThreadState, cpu.cached_fpcr)}, bits));
+  // All of these controls are in the high half. An explicit context load
+  // lets the loop optimizer keep it in a register. MSR FPCR ends the region.
+  CHECK_EQ(bits & 0xffff, 0);
+  auto control = std::get<0>(Gen<x86_64::MovwRegOp>(
+      {.base = x86_64::kMachineRegRBP, .disp = offsetof(ThreadState, cpu.cached_fpcr) + 2}));
+  return std::get<0>(Gen<x86_64::TestwRegImm>(control, static_cast<int16_t>(bits >> 16)));
 }
 
 // Only skip work that records IDC. DAZ must still handle the numerical
