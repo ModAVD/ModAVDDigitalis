@@ -1503,7 +1503,8 @@ void HeavyOptimizerFrontend::DeferFpCheck(FpCheckKind kind,
                                           std::optional<uint8_t> rd,
                                           uint8_t rn,
                                           uint8_t rm,
-                                          int lanes) {
+                                          int lanes,
+                                          int early_reads) {
   auto* ir = builder_.ir();
   auto* entry = ir->NewBasicBlock();
   auto* next = ir->NewBasicBlock();
@@ -1511,6 +1512,7 @@ void HeavyOptimizerFrontend::DeferFpCheck(FpCheckKind kind,
   builder_.Gen<berberis::Branch>(entry);
   builder_.StartBasicBlock(next);
   fp_checks_.push_back({GetInsnAddr(), entry, next, kind, rd, rn, rm, lanes});
+  fp_checks_.back().early_reads = early_reads;
   if (!rd && !cond_selects_.empty()) {
     const auto& select = cond_selects_.back();
     fp_checks_.back().follows_integer_select =
@@ -1547,7 +1549,8 @@ bool HeavyOptimizerFrontend::CanShareFpCheck(const FpCheck& prev,
       op.rd.has_value() != prev.rd.has_value() || (written & ((1u << op.rn) | (1u << op.rm)))) {
     return false;
   }
-  auto boundary = std::prev(insns.end());  // Branch to op.entry.
+  // Skip the branch to op.entry and the operands read ahead of it.
+  auto boundary = std::prev(insns.end(), 1 + op.early_reads);
   if (op.pc != prev.pc + kInsnSize) {
     // FCMP, integer CSEL (including CSET), FCMP. The select consumes
     // NZCV without touching the FP inputs. Reject entry at either gap.
@@ -1584,10 +1587,12 @@ void HeavyOptimizerFrontend::EmitFpChecks() {
     } else if (head.kind == FpCheckKind::kConvert) {
       EmitLaneConversions(run);
     } else {
-      // Scalar compares mostly sit in branchy code outside of loops, where
-      // testing memory is cheaper than loading the controls.
+      // Scalar compares and conversions to integers mostly sit in branchy code
+      // outside of loops, where testing memory is cheaper and shorter than
+      // loading the controls.
       EmitInputCheck(run,
-                     head.rd ? TestFpcr(1 << 24)
+                     head.rd && !head.ToGpr()
+                             ? TestFpcr(1 << 24)
                              : std::get<0>(Gen<x86_64::TestlOpImm>(
                                    {.base = x86_64::kMachineRegRBP,
                                     .disp = offsetof(ThreadState, cpu.cached_fpcr)},
@@ -1671,6 +1676,44 @@ void HeavyOptimizerFrontend::EmitLaneConversions(std::span<const FpCheck> ops) {
   FinishIdcCheck(x86_64::Assembler::Condition::kNotZero, active, done);
 }
 
+// The check for one or two scalars. Most of the code a check adds is this cold
+// part, and code that runs once per frame is sensitive to its size. Integer
+// instructions take about half the bytes of the packed classification.
+void HeavyOptimizerFrontend::EmitScalarInputCheck(uint32_t sources,
+                                                  bool is_double,
+                                                  MachineBasicBlock* next) {
+  auto* ir = builder_.ir();
+  auto* set = ir->NewBasicBlock();
+  set->MarkAsCold();
+  // Doubling the encoding drops the sign. Less one, zero wraps around and
+  // only subnormals stay below twice the smallest normal number less one.
+  Register limit = GetImm((uint64_t{2} << (is_double ? 52 : 23)) - 1);
+  while (sources) {
+    const auto reg = static_cast<uint8_t>(std::countr_zero(sources));
+    sources &= sources - 1;
+    auto value = GetVRegScalar(reg, is_double).machine_reg();
+    Register bits = is_double ? std::get<0>(Gen<x86_64::MovqRegXReg>(value))
+                              : std::get<0>(Gen<x86_64::MovdRegXReg>(value));
+    Register twice = is_double ? std::get<0>(GenInPlace<x86_64::AddqRegReg>(Copy(bits), bits))
+                               : std::get<0>(GenInPlace<x86_64::AddlRegReg>(Copy(bits), bits));
+    Register less_one = std::get<0>(GenInPlace<x86_64::SubqRegImm>(twice, 1));
+    Register flags = std::get<0>(Gen<x86_64::CmpqRegReg>(less_one, limit));
+    auto* other = sources ? ir->NewBasicBlock() : next;
+    if (sources) other->MarkAsCold();
+    ir->AddEdge(builder_.bb(), set);
+    ir->AddEdge(builder_.bb(), other);
+    builder_.Gen<CondBranch>(x86_64::Assembler::Condition::kBelow, set, other, flags);
+    if (sources) builder_.StartBasicBlock(other);
+  }
+  builder_.StartBasicBlock(set);
+  // emulated_fpsr is only ever accessed in memory, see AccumulateFpExceptions.
+  Gen<x86_64::OrbOpImm>({.base = x86_64::kMachineRegRBP,
+                         .disp = offsetof(ThreadState, cpu.emulated_fpsr)},
+                        static_cast<int8_t>(0x80));
+  ir->AddEdge(set, next);
+  builder_.Gen<berberis::Branch>(next);
+}
+
 void HeavyOptimizerFrontend::EmitInputCheck(std::span<const FpCheck> ops, Register fz_test) {
   auto* ir = builder_.ir();
   auto* next = ops.front().next;
@@ -1680,12 +1723,16 @@ void HeavyOptimizerFrontend::EmitInputCheck(std::span<const FpCheck> ops, Regist
   ir->AddEdge(builder_.bb(), next);
   builder_.Gen<CondBranch>(x86_64::Assembler::Condition::kNotZero, check, next, fz_test);
   builder_.StartBasicBlock(check);
-  SkipIfIdcSet(next);
   const bool is_double = ops.front().kind == FpCheckKind::kInputD ||
                          ops.front().kind == FpCheckKind::kToGprD;
   const int lanes = ops.front().lanes;
   uint32_t sources = 0;
   for (const auto& op : ops) sources |= (1u << op.rn) | (1u << op.rm);
+  if (lanes == 1 && std::popcount(sources) <= 2) {
+    EmitScalarInputCheck(sources, is_double, next);
+    return;
+  }
+  SkipIfIdcSet(next);
   auto take = [&] {
     auto reg = std::countr_zero(sources);
     sources &= sources - 1;
@@ -2292,13 +2339,15 @@ void HeavyOptimizerFrontend::FpCompare(const Decoder::FpCompareArgs& args) {
 
   // Read the operands first: a value computed just before the check then stays
   // in its register instead of going through the guest context.
+  const size_t emitted = builder_.bb()->insn_list().size();
   FpRegister n = GetVRegScalar(args.rn, is_double);
   FpRegister m = args.with_zero ? no_fp_register : GetVRegScalar(args.rm, is_double);
   DeferFpCheck(is_double ? FpCheckKind::kInputD : FpCheckKind::kInputS,
                std::nullopt,
                args.rn,
                args.with_zero ? args.rn : args.rm,
-               1);
+               1,
+               static_cast<int>(builder_.bb()->insn_list().size() - emitted));
   EmitFpCompare(n, m, is_double, args.signal_nans);
 }
 
@@ -2554,14 +2603,21 @@ void HeavyOptimizerFrontend::EmitFcvtInteger(const Decoder::FpIntConvArgs& args,
   // first, or ROUND would set IXC for an invalid conversion.
   const bool use_sentinel = !is_unsigned && !fbits &&
                             (mode == FcvtRound::kZero || !is_double || wide);
+  // As in FpCompare, read the operand before the check splits the block.
+  const size_t emitted = builder_.bb()->insn_list().size();
+  FpRegister src = GetVRegScalar(args.rn, is_double);
   if (use_sentinel) {
     // DAZ supplies signed zero to ROUND and CVTT. Check the original
     // bits for IDC before any scalar operation can change the input.
     auto kind = dest_to_simd ? (is_double ? FpCheckKind::kInputD : FpCheckKind::kInputS)
                              : (is_double ? FpCheckKind::kToGprD : FpCheckKind::kToGprS);
-    DeferFpCheck(kind, args.rd, args.rn, args.rn, 1);
+    DeferFpCheck(kind,
+                 args.rd,
+                 args.rn,
+                 args.rn,
+                 1,
+                 static_cast<int>(builder_.bb()->insn_list().size() - emitted));
   }
-  FpRegister src = GetVRegScalar(args.rn, is_double);
   auto bits = [&] {
     return is_double ? std::get<0>(Gen<x86_64::MovqRegXReg>(src.machine_reg()))
                      : std::get<0>(Gen<x86_64::MovdRegXReg>(src.machine_reg()));
