@@ -1001,18 +1001,28 @@ class HeavyOptimizerFrontend {
     return raw;
   }
 
-  enum class FpCheckKind { kInputS, kInputD, kConvert, kHalfToS, kHalfToD, kHalfLow, kHalfHigh };
+  enum class FpCheckKind {
+    kInputS, kInputD, kToGprS, kToGprD, kConvert, kHalfToS, kHalfToD, kHalfLow, kHalfHigh
+  };
   struct FpCheck {
     GuestAddr pc;
     MachineBasicBlock* entry;
     MachineBasicBlock* next;
     FpCheckKind kind;
-    std::optional<uint8_t> rd;  // FCMP and FCMPE write NZCV instead of a V register.
+    std::optional<uint8_t> rd;  // No destination register for FCMP and FCMPE.
     uint8_t rn, rm;
     int lanes;
     MachineReg input = no_register;  // Prepared on both paths for a vector conversion.
 
-    uint32_t WrittenVReg() const { return rd ? 1u << *rd : 0; }
+    bool ToGpr() const { return kind == FpCheckKind::kToGprS || kind == FpCheckKind::kToGprD; }
+    uint32_t WrittenVReg() const { return rd && !ToGpr() ? 1u << *rd : 0; }
+
+    std::optional<uint32_t> StoreOffset() const {
+      if (!rd) return offsetof(ThreadState, cpu.flags);
+      if (!ToGpr()) return GetVRegOffset(*rd);
+      if (*rd == 31) return std::nullopt;  // WZR/XZR has no store.
+      return GetThreadStateRegOffset(*rd);
+    }
 
     bool IsWidening() const {
       return kind == FpCheckKind::kHalfToS || kind == FpCheckKind::kHalfToD ||

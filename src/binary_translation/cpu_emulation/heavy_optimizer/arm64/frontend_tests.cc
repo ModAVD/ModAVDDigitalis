@@ -8131,6 +8131,50 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, FcvtIntegerRoundsBeforeRaisingInvalid) {
   }
 }
 
+TEST_F(Arm64HeavyOptimizerFrontendTest, SignedConversionsPreserveExceptionsForZeroRegister) {
+  static constexpr uint32_t code[] = {
+      CbzX(8, 8),
+      0x9e78011f,  // FCVTZS XZR, D8
+      0x9e680120,  // FCVTPS X0, D9
+      0x9e700141,  // FCVTMS X1, D10
+      0x1e780162,  // FCVTZS W2, D11
+      0x9e600183,  // FCVTNS X3, D12
+      0x9e7803ff,  // FCVTZS XZR, D31
+      0x1e7801c4,  // FCVTZS W4, D14
+      0x9e7801e5,  // FCVTZS X5, D15
+  };
+  const auto end = ToGuestAddr(code) + sizeof(code);
+  for (uint32_t fz : {0u, 1u << 24}) {
+    for (bool skip : {false, true}) {
+      for (bool tiny : {false, true}) {
+        state_.cpu.x[8] = !skip;
+        state_.cpu.sp = 0x1230;
+        state_.cpu.cached_fpcr = fz;
+        state_.cpu.emulated_fpsr = 2;
+        for (int reg = 0; reg < 6; ++reg) state_.cpu.x[reg] = 42;
+        SetV128(&state_, 8, 0x7ff0000000000001, 1);
+        SetV128(&state_, 9, 0x3ff0000000000000, 1);
+        SetV128(&state_, 10, 0xbff0000000000000, 1);
+        SetV128(&state_, 11, 0xc1e0000000000000, 1);
+        SetV128(&state_, 12, 0x4000000000000000, 1);
+        SetV128(&state_, 31, tiny ? 1 : 0, 1);
+        SetV128(&state_, 14, 0xbff0000000000000, 1);
+        SetV128(&state_, 15, 0xc3e0000000000000, 1);
+        auto saved = _mm_getcsr();
+        _mm_setcsr(HostMxcsrWithGuestFpcr(0x1f80, fz));
+        auto stop = RunRegion(&state_, code, end);
+        auto flags = GetHostFpsrFlags() | state_.cpu.emulated_fpsr;
+        _mm_setcsr(saved);
+        ASSERT_EQ(stop, end);
+        EXPECT_EQ(flags, (skip ? 2u : 3u) | (tiny ? (fz ? 0x80u : 0x10u) : 0u));
+        EXPECT_EQ(state_.cpu.sp, 0x1230u);
+        constexpr uint64_t results[] = {1, UINT64_MAX, 1u << 31, 2, UINT32_MAX, 1ULL << 63};
+        for (int reg = 0; reg < 6; ++reg) EXPECT_EQ(state_.cpu.x[reg], results[reg]);
+      }
+    }
+  }
+}
+
 TEST_F(Arm64HeavyOptimizerFrontendTest, ConsecutiveVectorConversionsRespectFzWithStickyIdc) {
   static constexpr uint32_t code[] = {
       0x2e21b900,  // FCVTMU V0.2S, V8.2S

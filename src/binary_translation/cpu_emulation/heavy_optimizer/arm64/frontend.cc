@@ -1538,8 +1538,9 @@ void HeavyOptimizerFrontend::EmitFpChecks() {
             op.rd.has_value() != head.rd.has_value() ||
             (written & ((1u << op.rn) | (1u << op.rm))) || insns.size() < 2) break;
         const auto* store = *std::prev(insns.end(), 2);
-        uint32_t dest = prev.rd ? GetVRegOffset(*prev.rd) : offsetof(ThreadState, cpu.flags);
-        if (!ir->IsCPUStatePut(store) || x86_64::AsMachineInsnX86_64(store)->disp() != dest) {
+        auto dest = prev.StoreOffset();
+        if (!dest || !ir->IsCPUStatePut(store) ||
+            x86_64::AsMachineInsnX86_64(store)->disp() != *dest) {
           break;
         }
       }
@@ -1620,7 +1621,8 @@ void HeavyOptimizerFrontend::EmitInputCheck(std::span<const FpCheck> ops, Regist
     return;
   }
   SkipIfIdcSet(next);
-  const bool is_double = ops.front().kind == FpCheckKind::kInputD;
+  const bool is_double = ops.front().kind == FpCheckKind::kInputD ||
+                         ops.front().kind == FpCheckKind::kToGprD;
   const int lanes = ops.front().lanes;
   uint32_t sources = 0;
   for (const auto& op : ops) sources |= (1u << op.rn) | (1u << op.rm);
@@ -2485,23 +2487,28 @@ void HeavyOptimizerFrontend::EmitFcvtInteger(const Decoder::FpIntConvArgs& args,
     builder_.Gen<CondBranch>(cond, taken, other, flags);
   };
 
-  FpRegister src = GetVRegScalar(args.rn, is_double);
-  auto bits = [&] {
-    return is_double ? std::get<0>(Gen<x86_64::MovqRegXReg>(src.machine_reg()))
-                     : std::get<0>(Gen<x86_64::MovdRegXReg>(src.machine_reg()));
-  };
   // CVTT handles signed truncation directly. For other rounding modes
   // only D -> W can still have a fraction at overflow. Test that case
   // first, or ROUND would set IXC for an invalid conversion.
   const bool use_sentinel = !is_unsigned && !fbits &&
                             (mode == FcvtRound::kZero || !is_double || wide);
-  auto* special = ir->NewBasicBlock();
-  auto* direct = ir->NewBasicBlock();
-  special->MarkAsCold();
-  Register raw = no_register;
   if (use_sentinel) {
-    branch(Cond::kNotZero, TestFpcr(1 << 24), special, direct);
-  } else {
+    // DAZ supplies signed zero to ROUND and CVTT. Check the original
+    // bits for IDC before any scalar operation can change the input.
+    auto kind = dest_to_simd ? (is_double ? FpCheckKind::kInputD : FpCheckKind::kInputS)
+                             : (is_double ? FpCheckKind::kToGprD : FpCheckKind::kToGprS);
+    DeferFpCheck(kind, args.rd, args.rn, args.rn, 1);
+  }
+  FpRegister src = GetVRegScalar(args.rn, is_double);
+  auto bits = [&] {
+    return is_double ? std::get<0>(Gen<x86_64::MovqRegXReg>(src.machine_reg()))
+                     : std::get<0>(Gen<x86_64::MovdRegXReg>(src.machine_reg()));
+  };
+  Register raw = no_register;
+  if (!use_sentinel) {
+    auto* special = ir->NewBasicBlock();
+    auto* direct = ir->NewBasicBlock();
+    special->MarkAsCold();
     raw = bits();
     Register top = Copy(raw);
     if (is_double) top = std::get<0>(GenInPlace<x86_64::ShrqRegImm>(top, int8_t{32}));
@@ -2511,33 +2518,18 @@ void HeavyOptimizerFrontend::EmitFcvtInteger(const Decoder::FpIntConvArgs& args,
     Register range = std::get<0>(GenInPlace<x86_64::SublRegImm>(top, first));
     branch(Cond::kAboveEqual, std::get<0>(Gen<x86_64::CmplRegImm>(range, end - first)),
            special, direct);
-  }
 
-  builder_.StartBasicBlock(special);
-  if (use_sentinel) {
-    SkipIfIdcSet(direct);
-    raw = bits();
-  }
-  // Adding the encoding to itself puts the sign in CF and leaves twice
-  // the magnitude, so a single unsigned comparison covers both bounds.
-  Register limit = no_register;
-  Register negative = no_register;
-  if (!use_sentinel) {
-    limit = twice(limits.positive);
-    negative = twice(limits.negative);
-  }
-  auto [magnitude, sign] = is_double ? GenInPlace<x86_64::AddqRegReg>(Copy(raw), raw)
-                                     : GenInPlace<x86_64::AddlRegReg>(Copy(raw), raw);
-  if (!use_sentinel) GenRaw<x86_64::CmovqRegReg>(Cond::kBelow, limit, negative, sign);
-
-  // DAZ consumes a subnormal but does not set the guest IDC bit.
-  Register adjusted = std::get<0>(GenInPlace<x86_64::SubqRegImm>(Copy(magnitude), 1));
-  Register subnormal = std::get<0>(
-      Gen<x86_64::CmpqRegReg>(adjusted, GetImm((uint64_t{2} << fraction) - 1)));
-  if (use_sentinel) {
-    // DAZ already supplies signed zero to ROUND and CVTT.
-    FinishIdcCheck(Cond::kBelow, subnormal, direct);
-  } else {
+    builder_.StartBasicBlock(special);
+    // Adding the encoding to itself puts the sign in CF and leaves twice
+    // the magnitude, so a single unsigned comparison covers both bounds.
+    Register limit = twice(limits.positive);
+    Register negative = twice(limits.negative);
+    auto [magnitude, sign] = is_double ? GenInPlace<x86_64::AddqRegReg>(Copy(raw), raw)
+                                       : GenInPlace<x86_64::AddlRegReg>(Copy(raw), raw);
+    GenRaw<x86_64::CmovqRegReg>(Cond::kBelow, limit, negative, sign);
+    Register adjusted = std::get<0>(GenInPlace<x86_64::SubqRegImm>(Copy(magnitude), 1));
+    Register subnormal = std::get<0>(
+        Gen<x86_64::CmpqRegReg>(adjusted, GetImm((uint64_t{2} << fraction) - 1)));
     auto* flush = ir->NewBasicBlock();
     flush->MarkAsCold();
     auto* tiny = ir->NewBasicBlock();
@@ -2586,9 +2578,9 @@ void HeavyOptimizerFrontend::EmitFcvtInteger(const Decoder::FpIntConvArgs& args,
     builder_.StartBasicBlock(flush);
     AccumulateFpExceptions(GetImm(1 << 7));
     finish(GetImm(0));
+    builder_.StartBasicBlock(direct);
   }
 
-  builder_.StartBasicBlock(direct);
   const auto x = src.machine_reg();
   if (fbits) {
     Register scale = GetImm(uint64_t{bias + fbits} << fraction);
