@@ -65,22 +65,21 @@
     auto* done = as_.MakeLabel();
     splat(result, 0x40000000, 0x4000000000000000ULL);
     splat(bits, 0x7f800000, 0x7ff0000000000000ULL);
-    auto classify = [&](SimdRegister x) {
-      as_.Pand(x, bits);
-      as_.Pcmpeqd(x, bits);  // MOVMSKPD observes the high dword only.
-    };
     as_.Movdqa(a, n);
     if (rn != rm && bytes < 16) {
       // The loads zeroed all bytes outside the active lanes.
       if (bytes == 4) as_.Punpckldq(a, m);
       else as_.Punpcklqdq(a, m);
     }
-    classify(a);
+    as_.Pand(a, bits);
     if (rn != rm && bytes == 16) {
+      // Each masked exponent fits in one nonnegative 16-bit word.
+      // The larger exponent is all ones if either input is non-finite.
       as_.Movdqa(b, m);
-      classify(b);
-      as_.Por(a, b);
+      as_.Pand(b, bits);
+      as_.Pmaxsw(a, b);
     }
+    as_.Pcmpeqd(a, bits);  // MOVMSKPD observes the high dword only.
     if (is_double) as_.Movmskpd(tmp, a);
     else as_.Movmskps(tmp, a);
     as_.Testl(tmp, tmp);
@@ -112,8 +111,7 @@
 
     auto* use_default = as_.MakeLabel();
     auto* merge = as_.MakeLabel();
-    as_.Movl(tmp, {.base = as_.rbp, .disp = offsetof(ThreadState, cpu.cached_fpcr)});
-    as_.Testl(tmp, int32_t{1 << 25});
+    as_.Testb({.base = as_.rbp, .disp = offsetof(ThreadState, cpu.cached_fpcr) + 3}, int8_t{2});
     as_.Jcc(Condition::kNotZero, *use_default);
     // In {-n, m}, prefer n unless it is quiet and m is signaling.
     splat(bits, 0x00400000, 0x0008000000000000ULL);
