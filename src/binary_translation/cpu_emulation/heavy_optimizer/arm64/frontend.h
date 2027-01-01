@@ -125,6 +125,7 @@ class HeavyOptimizerFrontend {
         is_uncond_branch_(false),
         insn_positions_(machine_ir->arena()),
         exact_qc_(machine_ir->arena()),
+        fp_checks_(machine_ir->arena()),
         forward_targets_(machine_ir->arena()),
         fused_cond_branches_(machine_ir->arena()),
         cond_selects_(machine_ir->arena()),
@@ -1000,7 +1001,23 @@ class HeavyOptimizerFrontend {
     return raw;
   }
 
-  [[nodiscard]] FpRegister EmitFcvtFromHalf(FpRegister src);
+  enum class FpCheckKind { kInputS, kInputD, kHalfToS, kHalfToD, kHalfLow, kHalfHigh };
+  struct FpCheck {
+    GuestAddr pc;
+    MachineBasicBlock* entry;
+    MachineBasicBlock* next;
+    FpCheckKind kind;
+    uint8_t rd, rn, rm;
+    int lanes;
+
+    bool IsWidening() const {
+      return kind != FpCheckKind::kInputS && kind != FpCheckKind::kInputD;
+    }
+  };
+  void DeferFpCheck(FpCheckKind kind, uint8_t rd, uint8_t rn, uint8_t rm = 0, int lanes = 0);
+  void EmitFpChecks();
+  void EmitHalfWidening(std::span<const FpCheck> ops);
+  void EmitInputCheck(std::span<const FpCheck> ops, MachineBasicBlock* next);
 
   [[nodiscard]] FpRegister EmitWidenHalfToF32(uint8_t reg) {
     FpRegister raw = GetScalarHalf(reg);
@@ -1300,8 +1317,10 @@ class HeavyOptimizerFrontend {
   void EmitFpNZCV(const ScalarCompare& compare);
   [[nodiscard]] Register TestFpcr(int32_t bits);
   void SkipIfIdcSet(MachineBasicBlock* done);
+  [[nodiscard]] MachineReg LoadFpSubnormalBias(bool is_double);
   [[nodiscard]] MachineReg FpSubnormalMask(FpRegister input,
                                            bool is_double,
+                                           MachineReg bias,
                                            std::optional<FpRegister> other = std::nullopt);
   void FinishIdcCheck(x86_64::Assembler::Condition cond, Register flags, MachineBasicBlock* done);
   void AccumulateFpExceptions(Register bits);
@@ -1457,6 +1476,7 @@ class HeavyOptimizerFrontend {
     MachineInsnList::iterator last;
   };
   ArenaVector<ExactQc> exact_qc_;
+  ArenaVector<FpCheck> fp_checks_;
   // The jump targets that were behind the end of the region at that time.
   ArenaVector<GuestAddr> forward_targets_;
   // Every B.cond of the region that BranchCond fused with its setter.
