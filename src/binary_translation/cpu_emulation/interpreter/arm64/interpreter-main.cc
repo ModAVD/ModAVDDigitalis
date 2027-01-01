@@ -20,9 +20,12 @@
 #include <bit>
 #include <cmath>
 #include <cstring>
+#include <optional>
 #include <utility>
 
+#include "berberis/base/config.h"
 #include "berberis/decoder/arm64/decoder.h"
+#include "berberis/decoder/arm64/exclusive_sequence.h"
 #include "berberis/decoder/arm64/semantics_player.h"
 #include "berberis/guest_state/guest_addr.h"
 #include "berberis/guest_state/guest_state.h"
@@ -458,20 +461,51 @@ void RunIcIvau(GuestAddr addr) {
   InvalidateGuestRange(line, line + kCacheLine);
 }
 
+namespace {
+
+// If there is a load-exclusive at pc, and up to its store-exclusive only instructions that use
+// nothing but registers, returns how many instructions further the store-exclusive is. Otherwise 0.
+unsigned FindSimpleExclusive(GuestAddr pc) {
+  const auto* insns = ToHostAddr<const uint32_t>(pc);
+  if (!IsLoadExclusive(insns[0])) return 0;
+  return FindExclusiveCounterpart(insns[0], [&](unsigned distance) -> std::optional<uint32_t> {
+    // The next page may not be readable or executable.
+    if (pc / config::kGuestPageSize != (pc + distance * 4) / config::kGuestPageSize) {
+      return std::nullopt;
+    }
+    return insns[distance];
+  });
+}
+}  // namespace
+
 void InterpretBatch(ThreadState* state, int max_insns, TranslationCache* cache) {
   // Create interpreter/decoder ONCE and reuse across instructions.
   // This eliminates per-instruction construction overhead (~60% of cost).
   Interpreter interpreter(state);
   SemanticsPlayer sem_player(&interpreter);
   Decoder decoder(&sem_player);
+  const auto run_insn = [&](GuestAddr pc) {
+    interpreter.Reset();
+    uint8_t insn_len = decoder.Decode(ToHostAddr<const uint16_t>(pc));
+    interpreter.FinalizeInsn(insn_len);
+  };
 
   for (int i = 0; i < max_insns; i++) {
     GuestAddr pc = state->cpu.insn_addr;
     if (pc == 0 || ArePendingSignalsPresent(*state)) break;
 
-    interpreter.Reset();
-    uint8_t insn_len = decoder.Decode(ToHostAddr<const uint16_t>(pc));
-    interpreter.FinalizeInsn(insn_len);
+    if (const unsigned distance = FindSimpleExclusive(pc)) {
+      // Up to and including the store-exclusive, unless a branch leaves before.
+      interpreter.set_runs_simple_exclusive(true);
+      for (GuestAddr next = pc; next <= pc + distance * 4 && state->cpu.insn_addr == next;
+           next += 4) {
+        run_insn(next);
+        if (interpreter.HasException()) break;
+      }
+      interpreter.set_runs_simple_exclusive(false);
+    } else {
+      run_insn(pc);
+    }
 
     // If a memory fault occurred, HandleHostSignal queued it as pending.
     // Break so ExecuteGuest can deliver the signal to the guest handler.

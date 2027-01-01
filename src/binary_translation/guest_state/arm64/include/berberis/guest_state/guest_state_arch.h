@@ -73,6 +73,9 @@ struct ThreadState {
   // Only this thread can set or consume it, separately from host signals.
   // SIGSEGV here means that the signal frame it has returned from was damaged.
   uint8_t instruction_signal = 0;
+
+  // Belongs to cpu.reservation_address, see exclusive_monitor.h. If that is 0, it means nothing.
+  uint64_t reservation_version = 0;
 };
 
 // The fence translated code left out, for host code.

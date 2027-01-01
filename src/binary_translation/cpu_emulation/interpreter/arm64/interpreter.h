@@ -56,6 +56,7 @@
 #include "berberis/interpreter/arm64/interpreter.h"
 #include "berberis/kernel_api/run_guest_syscall.h"
 #include "berberis/runtime_library/runtime_library.h"
+#include "berberis/runtime_primitives/exclusive_monitor.h"
 #include "berberis/runtime_primitives/interpret_helpers.h"
 #include "berberis/runtime_primitives/platform.h"
 
@@ -105,6 +106,10 @@ class Interpreter {
   }
 
   bool HasException() const { return exception_raised_; }
+
+  // Set while the caller runs everything from a load-exclusive to its store-exclusive, with only
+  // instructions in between that use nothing but registers. See exclusive_monitor.h.
+  void set_runs_simple_exclusive(bool value) { runs_simple_exclusive_ = value; }
 
   //
   // Instruction implementations.
@@ -3765,6 +3770,8 @@ class Interpreter {
       }
 
       case Decoder::AtomicOp::kLdxr: {
+        const uint64_t version = runs_simple_exclusive_ ? PeekExclusiveMonitorVersion(base)
+                                                        : GetExclusiveMonitorVersion(base);
         uint64_t val = 0;
         switch (args.size) {
           case 0: val = AtomicLoad<uint8_t>(host_addr); break;
@@ -3773,6 +3780,7 @@ class Interpreter {
           case 3: val = AtomicLoad<uint64_t>(host_addr); break;
         }
         state_->cpu.reservation_address = base;
+        state_->reservation_version = version;
         memcpy(&state_->cpu.reservation_value, &val, sizeof(val));
         if (args.rt < 31) state_->cpu.x[args.rt] = val;
         break;
@@ -3783,12 +3791,25 @@ class Interpreter {
         uint64_t expected;
         memcpy(&expected, &state_->cpu.reservation_value, sizeof(expected));
         bool success = false;
-        if (state_->cpu.reservation_address == base) {
+        const auto swap = [&] {
           switch (args.size) {
-            case 0: success = AtomicCAS<uint8_t>(host_addr, expected, new_val); break;
-            case 1: success = AtomicCAS<uint16_t>(host_addr, expected, new_val); break;
-            case 2: success = AtomicCAS<uint32_t>(host_addr, expected, new_val); break;
-            case 3: success = AtomicCAS<uint64_t>(host_addr, expected, new_val); break;
+            case 0:
+              return AtomicCAS<uint8_t>(host_addr, expected, new_val);
+            case 1:
+              return AtomicCAS<uint16_t>(host_addr, expected, new_val);
+            case 2:
+              return AtomicCAS<uint32_t>(host_addr, expected, new_val);
+            case 3:
+              return AtomicCAS<uint64_t>(host_addr, expected, new_val);
+          }
+          return false;
+        };
+        if (state_->cpu.reservation_address == base) {
+          if (runs_simple_exclusive_ && !IsExclusiveMonitorWatched(base)) {
+            success = swap();
+          } else if (TryLockExclusiveMonitor(base)) {
+            success = swap();
+            UnlockExclusiveMonitor(base);
           }
         }
         state_->cpu.reservation_address = 0;
@@ -3884,6 +3905,7 @@ class Interpreter {
       // arms the exclusive monitor (modeled as an address reservation, like
       // LDXR). args.size: 2 = 32-bit pair (8 bytes), 3 = 64-bit pair (16 bytes).
       case Decoder::AtomicOp::kLdxp: {
+        const uint64_t version = GetExclusiveMonitorVersion(base);
         if (args.size == 2) {
           uint64_t pair = AtomicLoad<uint64_t>(host_addr);
           if (args.rt < 31) state_->cpu.x[args.rt] = pair & 0xFFFFFFFF;
@@ -3901,6 +3923,7 @@ class Interpreter {
           // for STXP's exact-monitor compare-and-swap below.
           state_->cpu.reservation_value = pair;
         }
+        state_->reservation_version = version;
         break;
       }
 
@@ -3911,27 +3934,29 @@ class Interpreter {
       // leaves memory untouched — the LL/SC contract lock-free code depends on.
       case Decoder::AtomicOp::kStxp: {
         bool success = false;
+        if (state_->cpu.reservation_address != base || !TryLockExclusiveMonitor(base)) {
+          state_->cpu.reservation_address = 0;
+          if (args.rs < 31) state_->cpu.x[args.rs] = 1;
+          break;
+        }
         if (args.size == 2) {
           uint64_t new_lo = (args.rt < 31) ? (state_->cpu.x[args.rt] & 0xFFFFFFFF) : 0;
           uint64_t new_hi = (args.rt2 < 31) ? (state_->cpu.x[args.rt2] & 0xFFFFFFFF) : 0;
           uint64_t new_pair = (new_hi << 32) | new_lo;
           uint64_t expected;
           memcpy(&expected, &state_->cpu.reservation_value, sizeof(expected));
-          if (state_->cpu.reservation_address == base) {
-            success = AtomicCAS<uint64_t>(host_addr, expected, new_pair);
-          }
+          success = AtomicCAS<uint64_t>(host_addr, expected, new_pair);
         } else {  // args.size == 3
-          if (state_->cpu.reservation_address == base) {
-            uint64_t new_lo = (args.rt < 31) ? state_->cpu.x[args.rt] : 0;
-            uint64_t new_hi = (args.rt2 < 31) ? state_->cpu.x[args.rt2] : 0;
-            __uint128_t desired = (static_cast<__uint128_t>(new_hi) << 64) | new_lo;
-            __uint128_t expected = state_->cpu.reservation_value;
-            // CMPXCHG16B: stores desired and returns expected iff *addr ==
-            // expected; otherwise returns the current value and stores nothing.
-            __uint128_t prev = AtomicCASVal128(host_addr, expected, desired);
-            success = (prev == expected);
-          }
+          uint64_t new_lo = (args.rt < 31) ? state_->cpu.x[args.rt] : 0;
+          uint64_t new_hi = (args.rt2 < 31) ? state_->cpu.x[args.rt2] : 0;
+          __uint128_t desired = (static_cast<__uint128_t>(new_hi) << 64) | new_lo;
+          __uint128_t expected = state_->cpu.reservation_value;
+          // CMPXCHG16B: stores desired and returns expected iff *addr ==
+          // expected; otherwise returns the current value and stores nothing.
+          __uint128_t prev = AtomicCASVal128(host_addr, expected, desired);
+          success = (prev == expected);
         }
+        UnlockExclusiveMonitor(base);
         state_->cpu.reservation_address = 0;
         if (args.rs < 31) state_->cpu.x[args.rs] = success ? 0 : 1;
         break;
@@ -9256,6 +9281,14 @@ class Interpreter {
   //
   // Atomic helpers.
   //
+  // For a store-exclusive. The access has no recovery code: a fault ends the process, or goes to a
+  // host handler. Either way it must not happen under the lock, which a vfork child shares with its
+  // parent. This CMPXCHG changes nothing, but needs the same access to the page as the store.
+  bool TryLockExclusiveMonitor(GuestAddr addr) {
+    AtomicCASVal<uint8_t>(ToHostAddr<void>(addr), 0, 0);
+    return berberis::TryLockExclusiveMonitor(addr, state_->reservation_version);
+  }
+
   template <typename T>
   uint64_t AtomicLoad(void* addr) {
     return static_cast<uint64_t>(__atomic_load_n(static_cast<T*>(addr), __ATOMIC_ACQUIRE));
@@ -9785,6 +9818,7 @@ class Interpreter {
   ThreadState* state_;
   bool branch_taken_;
   bool exception_raised_;
+  bool runs_simple_exclusive_ = false;
   // (removed: page cache variables no longer needed with FaultyLoad/FaultyStore)
 };
 

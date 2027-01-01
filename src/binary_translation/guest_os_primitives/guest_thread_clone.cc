@@ -46,6 +46,9 @@
 #include "berberis/runtime_library/runtime_library.h"
 #include "berberis/runtime_primitives/code_pool.h"
 // region digitalis
+#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
+#include "berberis/runtime_primitives/exclusive_monitor.h"
+#endif
 #include "berberis/runtime_primitives/guest_function_wrapper_impl.h"
 #include "berberis/runtime_primitives/optimizer_thread.h"
 // endregion
@@ -140,6 +143,11 @@ void UnlockGuestRuntimeAfterFork(ForkFileLocks files, bool in_child) {
   if (!in_child) {
     OptimizerThread::GetInstance()->ResumeAfterFork();
   }
+#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
+  if (in_child) {
+    UnlockExclusiveMonitorAfterFork();
+  }
+#endif
   files.unlock();
 }
 

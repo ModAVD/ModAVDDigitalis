@@ -142,6 +142,10 @@ void BeforeHostFork() {
   HostSigset mask, old_mask{};
   HostSigfillset(&mask);
   RTSigprocmaskSyscallOrDie(SIG_BLOCK, &mask, &old_mask);
+  // For the guest this is a syscall, whose ERET clears the monitor of the parent, too.
+  if (GuestThread* thread = FindCurrentThread()) {
+    ClearExclusiveReservation(*thread->state());
+  }
   LockGuestRuntimeForFork(g_fork_files);
   g_fork_mask = old_mask;
 }
@@ -275,6 +279,8 @@ void ResetCurrentGuestThreadAfterFork(GuestThread* thread) {
   g_vfork_child.thread = nullptr;
   g_host_tls_sharers.store(0, std::memory_order_relaxed);
   g_current_thread = thread;
+  // The guest's fork() may be a call of the host's, which is no syscall for the guest.
+  ClearExclusiveReservation(*thread->state());
   // endregion
 #if defined(__BIONIC__)
   // Force (host) bionic to update cached tid if necessary

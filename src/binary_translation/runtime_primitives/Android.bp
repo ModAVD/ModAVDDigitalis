@@ -140,6 +140,7 @@ cc_library_static {
     host_supported: true,
     srcs: [
         "checks_arm64.cc",
+        "exclusive_monitor.cc",
         "host_function_wrapper_impl_arm64.cc",
         "interpret_helpers_arm64.cc",
         "virtual_guest_call_frame_arm64.cc",

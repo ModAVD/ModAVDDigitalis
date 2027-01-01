@@ -656,6 +656,9 @@ void LiteTranslator::EmitRecoveryExits() {
   // Emit each exit using the mappings captured at that instruction.
   for (const auto& exit : recovery_exits_) {
     as_.Bind(exit.label);
+    if (exit.locked_monitor != no_register) {
+      as_.Movb(MonitorEntry(exit.locked_monitor), int8_t{0});
+    }
     StoreMappedRegs(exit.modified);
       if (exit.interpret) {
       EmitInterpretInsn(&as_, exit.pc);

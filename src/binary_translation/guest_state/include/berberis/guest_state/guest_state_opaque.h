@@ -64,6 +64,12 @@ void SetPendingSignalsStatusAtomic(ThreadState& state, PendingSignalsStatus stat
 const CPUState& GetCPUState(const ThreadState& state);
 CPUState& GetCPUState(ThreadState& state);
 void SetCPUState(ThreadState& state, const CPUState& cpu);
+// region digitalis
+// The next store-exclusive fails unless there is a new load-exclusive before it. Call this where a
+// real CPU would take an ERET, and for a CPUState from elsewhere: its reservation needs the
+// reservation_version of its ThreadState. Only for ARM64, does nothing for others.
+void ClearExclusiveReservation(ThreadState& state);
+// endregion
 
 GuestAddr GetReturnValueRegister(const CPUState& cpu);
 void SetReturnValueRegister(CPUState& cpu, GuestAddr val);
