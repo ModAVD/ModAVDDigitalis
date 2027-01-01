@@ -8131,6 +8131,46 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, FcvtIntegerRoundsBeforeRaisingInvalid) {
   }
 }
 
+TEST_F(Arm64HeavyOptimizerFrontendTest, ConsecutiveVectorConversionsRespectFzWithStickyIdc) {
+  static constexpr uint32_t code[] = {
+      0x2e21b900,  // FCVTMU V0.2S, V8.2S
+      0x0ea1a921,  // FCVTPS V1.2S, V9.2S
+      0x0f20fd42,  // FCVTZS V2.2S, V10.2S, #32
+      0x2f20fd63,  // FCVTZU V3.2S, V11.2S, #32
+  };
+  constexpr uint32_t kFz = 1u << 24, kIdc = 1u << 7;
+  constexpr uint64_t kInactive = 0x7f80000100000001;
+  const auto end = ToGuestAddr(code) + sizeof(code);
+  // Pre-existing IDC must not suppress flushing, even when the host
+  // floating-point environment differs from the cached guest controls.
+  for (auto [fz, host] : {std::pair{0u, 0u}, std::pair{kFz, kFz}, std::pair{kFz, 0u}}) {
+    for (uint32_t idc : {0u, kIdc}) {
+      for (bool tiny : {false, true}) {
+        uint32_t sticky = (1u << 27) | idc | 2;
+        state_.cpu.cached_fpcr = fz;
+        state_.cpu.emulated_fpsr = sticky;
+        for (int reg = 0; reg < 4; ++reg) SetV128(&state_, reg, 42, 43);
+        SetV128(&state_, 8, 0x8000000000000000 | (tiny ? 0x80000001u : 0u), kInactive);
+        SetV128(&state_, 9, 0x3f80000000000000 | (tiny ? 0x007fffffu : 0u), kInactive);
+        SetV128(&state_, 10, 0xbf00000000000000 | (tiny ? 0x807fffffu : 0u), kInactive);
+        SetV128(&state_, 11, 0x3f00000000000000 | (tiny ? 0x80000001u : 0u), kInactive);
+        auto saved = _mm_getcsr();
+        _mm_setcsr(HostMxcsrWithGuestFpcr(0x1f80, host));
+        auto stop = RunRegion(&state_, code, end);
+        auto flags = GetHostFpsrFlags() | state_.cpu.emulated_fpsr;
+        _mm_setcsr(saved);
+        ASSERT_EQ(stop, end);
+        EXPECT_EQ(flags, sticky | (tiny ? (fz ? kIdc : 0x11u) : 0u));
+        EXPECT_EQ(VLo64(&state_, 0), 0u);
+        EXPECT_EQ(VLo64(&state_, 1), (1ULL << 32) | (tiny && !fz));
+        EXPECT_EQ(VLo64(&state_, 2), 1ULL << 63);
+        EXPECT_EQ(VLo64(&state_, 3), 1ULL << 63);
+        for (int reg = 0; reg < 4; ++reg) EXPECT_EQ(VUpperHi64(&state_, reg), 0u);
+      }
+    }
+  }
+}
+
 TEST_F(Arm64HeavyOptimizerFrontendTest, FcvtIntegerCombinesOnlyActiveLaneFlags) {
   constexpr uint32_t kSticky = (1u << 27) | 2, kFz = 1u << 24;
   constexpr uint64_t kPoison = 0x7f8000017f800001;

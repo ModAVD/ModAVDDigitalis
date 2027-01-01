@@ -1001,7 +1001,7 @@ class HeavyOptimizerFrontend {
     return raw;
   }
 
-  enum class FpCheckKind { kInputS, kInputD, kHalfToS, kHalfToD, kHalfLow, kHalfHigh };
+  enum class FpCheckKind { kInputS, kInputD, kConvert, kHalfToS, kHalfToD, kHalfLow, kHalfHigh };
   struct FpCheck {
     GuestAddr pc;
     MachineBasicBlock* entry;
@@ -1010,11 +1010,13 @@ class HeavyOptimizerFrontend {
     std::optional<uint8_t> rd;  // FCMP and FCMPE write NZCV instead of a V register.
     uint8_t rn, rm;
     int lanes;
+    MachineReg input = no_register;  // Prepared on both paths for a vector conversion.
 
     uint32_t WrittenVReg() const { return rd ? 1u << *rd : 0; }
 
     bool IsWidening() const {
-      return kind != FpCheckKind::kInputS && kind != FpCheckKind::kInputD;
+      return kind == FpCheckKind::kHalfToS || kind == FpCheckKind::kHalfToD ||
+             kind == FpCheckKind::kHalfLow || kind == FpCheckKind::kHalfHigh;
     }
   };
   void DeferFpCheck(FpCheckKind kind,
@@ -1025,6 +1027,8 @@ class HeavyOptimizerFrontend {
   void EmitFpChecks();
   void EmitHalfWidening(std::span<const FpCheck> ops);
   void EmitInputCheck(std::span<const FpCheck> ops, Register fz_test);
+  [[nodiscard]] FpRegister DeferConversionInput(uint8_t rd, uint8_t rn, int lanes);
+  void FlushConversionInputs(std::span<const FpCheck> ops);
 
   [[nodiscard]] FpRegister EmitWidenHalfToF32(uint8_t reg) {
     FpRegister raw = GetScalarHalf(reg);
