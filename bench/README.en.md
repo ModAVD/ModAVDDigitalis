@@ -14,6 +14,25 @@ After changing the source or its upstream version, use these tools to compare tr
 
 Building needs Linux x86-64. Run all commands from the repository root. These tools measure how fast the CPU runs translated code. Measure frame rates separately in the game.
 
+## Speed check in CI
+
+Once CI has built the component, the `perf` job compares its speed with a baseline: main before the merge for pull requests and the merge queue, the last release for main. It is skipped when the translator is byte for byte the same. For now it only reports: it does not block merging, and `all-checks` ignores its result. Before a release, read the report of the run on main. To make it block later, add `enforce: true` to `perf` in `ci.yml` and remove `del(.perf)` from `all-checks`.
+
+Three GitHub machines run 15 rounds each. A round runs the baseline, a copy of the baseline and the new component in random order and takes the ratio. For each workload, the result is the median of the 15 rounds on each machine, then the median of the three machines. More than 5% slower is reported. If the copy of the baseline is off by more than 3%, the machines were too busy and the check has to run again.
+
+| File (in `gate/`) | Purpose |
+|---|---|
+| `game.c`, `real.c`, `mc.c`, `frame.c` | Workloads: small loops common in games, real libraries, threads, and the cold caches of a 60 fps game. `workloads/cpu.c` runs as well |
+| `build.sh`, `evp.c`, `sys.h` | Build the workloads statically on ARM64 Linux |
+| `baseline.py` | Find the Linux runner CI built for the baseline commit |
+| `measure.py`, `judge.py`, `test_judge.py` | Timing, the decision, and tests of its rules |
+| `codesize.py` | Bytes of optimized code, listed in the report to help find the cause |
+| `count.py` | Count executed instructions with valgrind, run by hand when looking for a cause |
+| `waivers.tsv` | Accepted slowdowns |
+
+`frame.c` depends on where code lands in the caches. On AMD machines the same component can differ from itself by 13%, so it is only reported. Processor models react differently to the same change, so the report lists every machine. Measure the cold start of games separately.
+
+When a maintainer accepts a slowdown, add a line to `waivers.tsv` in the same pull request, separated by tabs: workload, highest accepted slowdown in percent, issue URL, reason. Only lines added by the change itself count. The comparison with the last release uses every line added since then.
 ## Building the Android test programs
 
 The test programs use Bionic and zlib from the AOSP source tree, so build the component once first. The steps below fetch the sources using the pins in `upstream.json`. Like [CI](../.github/actions/build-component/action.yml), they use `scripts/component.py apply` to verify both upstream pins and replace both AOSP projects with the copies in `src/`. Install `binutils`, `e2fsprogs`, `erofs-utils` and `jq` first. This downloads several gigabytes, and paths must not contain spaces.
@@ -142,4 +161,4 @@ The two seeds are for performance and validation. Every run must print `Correct 
 
 ## License
 
-The files in this directory were moved from `scripts/digitalis/` in ModAVDManager. They were written by [3265204](https://github.com/3265204) and are under [AGPL-3.0-or-later](LICENSE).
+The files outside `gate/` were moved from `scripts/digitalis/` in ModAVDManager. They were written by [3265204](https://github.com/3265204) and are under [AGPL-3.0-or-later](LICENSE).
