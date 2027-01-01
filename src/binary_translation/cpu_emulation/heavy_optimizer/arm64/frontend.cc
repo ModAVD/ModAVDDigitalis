@@ -208,7 +208,8 @@ struct alignas(16) FpStepTable {
   }
 
   Lanes minuend;
-  Lanes infinity = Splat(std::numeric_limits<T>::infinity());
+  static constexpr uint64_t kBias = sizeof(T) == 4 ? 0x7f0000007f000000 : 0x7fe0000000000000;
+  std::array<uint64_t, 2> nonfinite_bias{kBias, kBias};
   Lanes half = Splat(T{0.5});
   Lanes exponent_unit = Splat(std::numeric_limits<T>::min());
   Lanes nan = Splat(std::numeric_limits<T>::quiet_NaN());
@@ -17809,17 +17810,25 @@ HeavyOptimizerFrontend::FpRegister HeavyOptimizerFrontend::EmitFpStep(uint8_t rn
     if (is_scalar && !is_double) GenRaw<x86_64::PunpckldqXRegXReg>(suspect, m);
     else GenRaw<x86_64::PunpcklqdqXRegXReg>(suspect, m);
   }
-  auto exponent = constant(offsetof(Table, infinity), /*packed=*/true);
-  GenRaw<x86_64::PandXRegXReg>(suspect, exponent);
-  if (rn != rm && !pack) {
-    // Both binary32 and binary64 exponents fit in one nonnegative
-    // halfword after masking. Either input can supply the maximum.
+  // MOVMSK reads only the top halfword of each lane. Shift out its sign:
+  // non-finites start at 0xff00 (S) or 0xffe0 (D). Subtracting the bias
+  // with unsigned saturation leaves bit 15 set exactly for these values.
+  // Combine full vectors before loading the bias to save a live register.
+  GenRaw<x86_64::PsllwXRegImm>(suspect, int8_t{1});
+  const bool full_pair = rn != rm && !pack;
+  if (full_pair && host_platform::kHasSSE4_1) {
     auto second = CopySimd(FpRegister{m}).machine_reg();
-    GenRaw<x86_64::PandXRegXReg>(second, exponent);
-    GenRaw<x86_64::PmaxswXRegXReg>(suspect, second);
+    GenRaw<x86_64::PsllwXRegImm>(second, int8_t{1});
+    GenRaw<x86_64::PmaxuwXRegXReg>(suspect, second);
   }
-  // MOVMSKPD observes only the high dword of each double.
-  GenRaw<x86_64::PcmpeqdXRegXReg>(suspect, exponent);
+  auto bias = constant(offsetof(Table, nonfinite_bias), /*packed=*/true);
+  GenRaw<x86_64::PsubuswXRegXReg>(suspect, bias);
+  if (full_pair && !host_platform::kHasSSE4_1) {
+    auto second = CopySimd(FpRegister{m}).machine_reg();
+    GenRaw<x86_64::PsllwXRegImm>(second, int8_t{1});
+    GenRaw<x86_64::PsubuswXRegXReg>(second, bias);
+    GenRaw<x86_64::PorXRegXReg>(suspect, second);
+  }
   Register mask = is_double ? std::get<0>(Gen<x86_64::MovmskpdRegXReg>(suspect))
                             : std::get<0>(Gen<x86_64::MovmskpsRegXReg>(suspect));
   // Load the minuend after the exponent temporaries die, before either FMA.

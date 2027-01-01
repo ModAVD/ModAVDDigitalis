@@ -573,10 +573,10 @@ void LiteTranslator::EmitHalfWidenSlowPath(const HalfWidenPath& path) {
   emit(HalfMode::kAlternative, offsetof(Masks, high_bit));
 }
 
-// The Lite region has no interior entries. Only unconditional, adjacent
-// comparisons of the same shape can share the first check. Vector writes
-// are committed to ThreadState, so their original inputs are available at
-// that point until a later comparison needs one of the written registers.
+// Lite has no interior entries. Consecutive unconditional comparisons of
+// the same shape can share one check, including a scalar pair separated by
+// an integer select. Read the original operands from ThreadState and end
+// the group before a comparison needs an earlier result.
 void LiteTranslator::CheckFpCompareInputs(uint8_t rn,
                                            uint8_t rm,
                                            std::optional<uint8_t> rd,
