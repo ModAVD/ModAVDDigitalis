@@ -1423,14 +1423,28 @@ MachineReg HeavyOptimizerFrontend::FpSubnormalMask(FpRegister input,
     Register base = GetImm(reinterpret_cast<uintptr_t>(FpSubnormalBias(is_double)));
     bias = std::get<0>(Gen<x86_64::MovdqaXRegOp>({.base = base}));
   }
-  auto classify = [&](FpRegister value) {
-    auto bits = CopySimd(value).machine_reg();
-    if (!is_double) {
+  if (!is_double) {
+    auto biased = [&](FpRegister value) {
+      auto bits = CopySimd(value).machine_reg();
       GenRaw<x86_64::PslldXRegImm>(bits, int8_t{1});
       GenRaw<x86_64::PadddXRegXReg>(bits, bias);
-      GenRaw<x86_64::PcmpgtdXRegXReg>(bits, bias);
       return bits;
+    };
+    auto any = biased(input);
+    if (other && host_platform::kHasSSE4_1) {
+      // max(a, b) > bias iff at least one of the two signed values exceeds it.
+      GenRaw<x86_64::PmaxsdXRegXReg>(any, biased(*other));
     }
+    GenRaw<x86_64::PcmpgtdXRegXReg>(any, bias);
+    if (other && !host_platform::kHasSSE4_1) {
+      auto second = biased(*other);
+      GenRaw<x86_64::PcmpgtdXRegXReg>(second, bias);
+      GenRaw<x86_64::PorXRegXReg>(any, second);
+    }
+    return any;
+  }
+  auto classify = [&](FpRegister value) {
+    auto bits = CopySimd(value).machine_reg();
     GenRaw<x86_64::PsllqXRegImm>(bits, int8_t{1});
     if (host_platform::kHasSSE4_2) {
       GenRaw<x86_64::PaddqXRegXReg>(bits, bias);
@@ -9042,8 +9056,9 @@ void HeavyOptimizerFrontend::AdvSimdThreeSameLowering(const Decoder::AdvSimdThre
       }
       result = xm;
     }
-    // Q=0 (.2S) zeroes Vd[127:64] via SetVRegFull's D-form merge.
-    SetVRegFull(args.rd, result, args.q);
+    // Both .2S operands have zero upper lanes. Strict comparisons already
+    // produce zero there; equality and greater-or-equal still need MOVQ.
+    SetVRegFull(args.rd, result, args.q || (!is_eq && !is_ge));
     return;
   }
 
@@ -11914,7 +11929,9 @@ void HeavyOptimizerFrontend::AdvSimdTwoRegMiscLowering(const Decoder::AdvSimdTwo
           UndefinedReturningVoid();
           return;
       }
-      SetVRegFull(args.rd, res, args.q);
+      // The inactive lanes compare zero with zero.
+      const bool strict = args.opcode == Op::kFcmgtZero || args.opcode == Op::kFcmltZero;
+      SetVRegFull(args.rd, res, args.q || strict);
       return;
     }
 

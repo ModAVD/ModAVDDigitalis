@@ -11263,6 +11263,17 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, FpMasksAndReciprocalStepUseOnlyActiveLan
        0xffffffff00000000, 0, 0x81},
       {0x2ea0c820, kFz, 0x7fc0999980000001, kPoison, 0, 0, 0xffffffff, 0, 0x81},
       {0x6ee2ec20, kFz, 1, 0xbff0000000000000, 0, 0, 0, UINT64_MAX, 0x80},
+      // The unselected halves must neither signal nor leave mask bits in V0.
+      {0x2ea2e420, kFz, 0xbf8000003f800000, kPoison, 0x3f800000bf800000, kPoison,
+       0xffffffff, 0, 0},
+      {0x2ea2ec20, kFz, 0x40000000bf800000, kPoison, 0x00000001c0000000, kPoison,
+       0xffffffff00000000, 0, 0x80},
+      {0x0ea0e820, 0, 0x3f800000bf800000, kPoison, 0, 0, 0xffffffff, 0, 0},
+      {0x0ea0c820, 0, 0x3f800000bf800000, kPoison, 0, 0, 0xffffffff00000000, 0, 0},
+      // Same mask, but only the second comparison flushes lane 3 of Vm.
+      {0x6e22e420, kFz, 0, 0x3f80000000000000, 0, 0, UINT64_MAX, UINT64_MAX, 0},
+      {0x6e22e420, kFz, 0, 0x3f80000000000000, 0, 0x0000000100000000,
+       UINT64_MAX, UINT64_MAX, 0x80},
   };
   for (const auto& c : cases) {
     const bool step = (c.insn & 0xfc00) == 0xfc00;
