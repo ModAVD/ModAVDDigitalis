@@ -484,27 +484,27 @@ void InterpretBatch(ThreadState* state, int max_insns, TranslationCache* cache) 
   Interpreter interpreter(state);
   SemanticsPlayer sem_player(&interpreter);
   Decoder decoder(&sem_player);
+  const auto run_insn = [&](GuestAddr pc) {
+    interpreter.Reset();
+    uint8_t insn_len = decoder.Decode(ToHostAddr<const uint16_t>(pc));
+    interpreter.FinalizeInsn(insn_len);
+  };
 
   for (int i = 0; i < max_insns; i++) {
     GuestAddr pc = state->cpu.insn_addr;
     if (pc == 0 || ArePendingSignalsPresent(*state)) break;
 
-    const auto run_insn = [&] {
-      interpreter.Reset();
-      uint8_t insn_len = decoder.Decode(ToHostAddr<const uint16_t>(state->cpu.insn_addr));
-      interpreter.FinalizeInsn(insn_len);
-    };
     if (const unsigned distance = FindSimpleExclusive(pc)) {
       // Up to and including the store-exclusive, unless a branch leaves before.
       interpreter.set_runs_simple_exclusive(true);
       for (GuestAddr next = pc; next <= pc + distance * 4 && state->cpu.insn_addr == next;
            next += 4) {
-        run_insn();
+        run_insn(next);
         if (interpreter.HasException()) break;
       }
       interpreter.set_runs_simple_exclusive(false);
     } else {
-      run_insn();
+      run_insn(pc);
     }
 
     // If a memory fault occurred, HandleHostSignal queued it as pending.
