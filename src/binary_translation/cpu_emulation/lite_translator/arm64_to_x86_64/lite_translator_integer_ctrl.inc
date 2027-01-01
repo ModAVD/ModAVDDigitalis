@@ -1197,6 +1197,15 @@
 
   Register ConditionalSelect(Decoder::ConditionalSelectOpcode opcode, bool is_64bit,
                               Register src1, Register src2, Decoder::Condition cond) {
+    // Integer CSEL (including CSET) consumes the comparison without
+    // changing any FP register, control or exception status.
+    if (!compare_idc_paths_.empty()) {
+      auto& path = compare_idc_paths_.back();
+      if (path.lanes == 1 && path.next_pc == pc_ && !path.crossed_select) {
+        path.next_pc += 4;
+        path.crossed_select = true;
+      }
+    }
     // Prepare result = src2 (false case), then apply opcode transformation.
     Register result = AllocTempReg();
     if (!success()) return no_register;

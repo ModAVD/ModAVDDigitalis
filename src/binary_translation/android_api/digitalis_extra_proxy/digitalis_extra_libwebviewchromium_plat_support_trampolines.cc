@@ -19,12 +19,14 @@
 // leaves every symbol as DoBadTrampoline, so a guest hitting any of them aborts
 // with `Bad '<sym>' call` (Douyin's libclay.so calls RegisterDrawFunctor
 // during WebView init -> abort). This covers the whole C-ABI surface of the
-// library (17 of its 18 exported symbols) so those calls forward to the host
+// library (18 exported symbols) so those calls forward to the host
 // library instead of aborting. The host functions are reached via the dlsym'd
 // `callee` (not by name), so this static lib adds no link dependency on
 // libwebviewchromium_plat_support to libberberis_arm64.so.
 //
-// Two marshalling kinds are used:
+//   * JNI_OnLoad forwards a guest call into the host library with the mapped
+//     host JavaVM. ART loading a guest library uses the opposite direction
+//     (WrapGuestJNIOnLoad).
 //   * The three `android::Register{DrawFunctor,DrawGLFunctor,GraphicsUtils}
 //     (JNIEnv*)` JNI-registration entry points run jniRegisterNativeMethods on
 //     the *host* VM, so they need a valid HOST JNIEnv. Translating the guest
@@ -46,10 +48,6 @@
 //     GetTrampolineFunc marshaller with void* for every pointer and int for the
 //     enum. The buffer ids and CPU mappings these return live in the shared
 //     guest/host address space, so they are valid for the guest to use directly.
-//
-// JNI_OnLoad is intentionally NOT covered here: it is the library's
-// JavaVM*-taking entry point with dedicated native-bridge handling, and the
-// observed path is the app calling the individual Register* symbols directly.
 
 #if defined(__x86_64__)
 
@@ -78,6 +76,19 @@ using Sig_RegisterWebView = jint(JNIEnv*);
 template <typename Sig>
 Sig* HostFn(HostCode callee) {
   return reinterpret_cast<Sig*>(const_cast<void*>(callee));
+}
+
+void DoCustomTrampoline_JNI_OnLoad(HostCode callee, ProcessState* state) {
+  using Signature = decltype(JNI_OnLoad);
+  auto [guest_vm, reserved] = GuestParamsValues<Signature>(state);
+  auto&& [ret] = GuestReturnReference<Signature>(state);
+  JavaVM* host_vm = GetMappedHostJavaVM(guest_vm);
+  // The proxy loader substitutes DoBadThunk when the host symbol is absent.
+  if (host_vm == nullptr || callee == nullptr || callee == AsHostCode(DoBadThunk)) {
+    ret = JNI_ERR;
+    return;
+  }
+  ret = HostFn<Signature>(callee)(host_vm, reserved);
 }
 
 // All three registration symbols share the same jint(JNIEnv*) signature, so one
@@ -114,6 +125,8 @@ void DoCustomTrampoline_RegisterWebView(HostCode callee, ProcessState* state) {
 }
 
 const KnownTrampoline kDigitalisExtraLibwebviewchromiumPlatSupportTrampolines[] = {
+    {"JNI_OnLoad", DoCustomTrampoline_JNI_OnLoad, nullptr},
+
     // JNI registration entry points (translate JNIEnv*).
     {"_ZN7android19RegisterDrawFunctorEP7_JNIEnv", DoCustomTrampoline_RegisterWebView, nullptr},
     {"_ZN7android21RegisterDrawGLFunctorEP7_JNIEnv", DoCustomTrampoline_RegisterWebView, nullptr},

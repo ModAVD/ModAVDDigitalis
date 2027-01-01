@@ -2124,8 +2124,8 @@ class CoveragePolicy(unittest.TestCase):
         for script in ("c9_jni.py", "c9_procs.py"):
             self.assertLess(install, action.index("tests/android/mock/" + script))
         jni = jni_cases()
-        self.assertEqual(len(jni), 299)
-        self.assertEqual(sum(k.startswith("forward:") for k in jni), 65)
+        self.assertEqual(len(jni), 300)
+        self.assertEqual(sum(k.startswith("forward:") for k in jni), 66)
         self.assertEqual(sum(k.startswith("jnienv:") for k in jni), 229)
         self.assertEqual(sum(k.startswith("javavm:") for k in jni), 5)
         source = generated()
@@ -2216,7 +2216,7 @@ class CoveragePolicy(unittest.TestCase):
         bt = here.parents[1] / "src/binary_translation"
         api = here.parents[1] / "src/native_bridge_support/android_api"
         cases = extra_forwards.cases()
-        self.assertEqual(len(cases), 32)
+        self.assertEqual(len(cases), 33)
         extra, _ = extra_tables(bt)
         self.assertEqual(set(cases), {f"forward:{lib}:{name}" for lib in extra_forwards.TABLES for name in extra[lib]}
                          - derived.keys())
@@ -2235,6 +2235,10 @@ class CoveragePolicy(unittest.TestCase):
             with (self.subTest(name=name), mock.patch.dict(extra_forwards.PLAIN[lib], {name: wrong}),
                   self.assertRaisesRegex(ValueError, "another signature")):
                 extra_forwards.verify(api)
+        with (mock.patch.dict(extra_forwards.SPECIAL["libwebviewchromium_plat_support"],
+                              {"JNI_OnLoad": ("jint", "void*", "struct _JavaVM*")}),
+              self.assertRaisesRegex(ValueError, "another signature")):
+            extra_forwards.verify(api)
         swap = extra_forwards.CONTROLS["negative:extra_swap"]
         want, got = [5, 1013, 3, 4, 1, 9], [5, 1013, 4, 3, 1, 9]
         for actual, rejected in ((got, True), (want, False), ([5, 1013, 4, 4, 1, 9], False), ([5, 1013, 4, 3, 1, 8], False)):
@@ -2670,7 +2674,7 @@ class CoveragePolicy(unittest.TestCase):
             self.assertLessEqual(len(matches), 1)
             return re.findall(r'"([^"]+)"', matches[0]) if matches else []
 
-        sizes = {"jni": (299, 8, 4), "egl0": (1722, 21, 5),
+        sizes = {"jni": (300, 8, 4), "egl0": (1722, 21, 5),
                  "egl1": (1722, 21, 5), "vulkan": (231, 6, 5)}
         for group in ("jni", *GROUPS):
             with self.subTest(group=group), tempfile.TemporaryDirectory() as temp:

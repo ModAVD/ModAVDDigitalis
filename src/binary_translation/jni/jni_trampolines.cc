@@ -785,6 +785,10 @@ JavaVM* ToHostJavaVM(GuestType<JavaVM*> guest_java_vm) {
 JavaVM* GetHostJavaVM() {
   return g_host_java_vm;
 }
+
+JavaVM* GetMappedHostJavaVM(GuestType<JavaVM*> guest_java_vm) {
+  return ToHostAddr(guest_java_vm) == &g_guest_java_vm ? GetHostJavaVM() : nullptr;
+}
 // endregion
 
 namespace {

@@ -20,10 +20,14 @@
 
 #include <pthread.h>
 #include <signal.h>
+#include <sys/resource.h>
 #include <sys/syscall.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
+#include <cerrno>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <optional>
 #include <span>
@@ -1011,8 +1015,8 @@ TEST(GuestSignalHandlingGlibcTest, AutodisarmedAltStackComesBack) {
   }
 }
 
-// abort() of guest code gets to the guest's handler. The action of the host stays, so that a failed
-// check of the translator ends and is reported as if there was no such handler.
+// abort() of guest code gets to the guest's handler. The host has its own action back as soon as
+// there is no such handler.
 TEST(GuestSignalHandlingGlibcTest, GuestHandlesItsOwnAbort) {
   auto run = [] {
     InitBerberis();
@@ -1079,6 +1083,222 @@ TEST(GuestSignalHandlingGlibcTest, GuestHandlesItsOwnAbort) {
     _exit(ok ? 0 : 1);
   };
   EXPECT_EXIT(run(), ::testing::ExitedWithCode(0), "");
+}
+
+// Counts its calls and keeps the last si_code. Can also run while the thread is in host code.
+struct AbortHandler {
+  uint64_t handled = 0;
+  uint64_t si_code = 0;
+  alignas(16) uint32_t code[8] = {
+      0x580000c9,  // ldr x9, &code[6]
+      0xf940012a,  // ldr x10, [x9]
+      0x9100054a,  // add x10, x10, #1
+      0xb9400828,  // ldr w8, [x1, #8] (si_code)
+      0xa900212a,  // stp x10, x8, [x9]
+      0xd65f03c0,  // ret
+  };
+  ScopedExecutableCode exec{code, sizeof(code)};
+
+  AbortHandler() {
+    const GuestAddr handled_addr = ToGuestAddr(&handled);
+    memcpy(&code[6], &handled_addr, sizeof(handled_addr));
+  }
+};
+
+long SendAbortTo(pid_t tid) {
+  return syscall(SYS_tgkill, getpid(), tid, SIGABRT);
+}
+
+bool SetAbortAction(GuestAddr handler, unsigned long flags = 0) {
+  Guest_sigaction action{};
+  action.guest_sa_sigaction = handler;
+  action.sa_flags = flags;
+  int err = 0;
+  return SetGuestSignalHandler(SIGABRT, &action, nullptr, &err);
+}
+
+// For a test in a child process. Call after InitBerberis, which makes the process ignore SIGALRM.
+void SetTimeout() {
+  signal(SIGALRM, SIG_DFL);
+  alarm(30);
+}
+
+TEST(GuestSignalHandlingGlibcTest, GuestHandlesAbortFromElsewhere) {
+  auto run = [] {
+    InitBerberis();
+    GetCurrentGuestThread();
+    SetTimeout();
+    AbortHandler handler;
+    bool ok = SetAbortAction(ToGuestAddr(&handler.code[0]), SA_SIGINFO);
+    // Another thread of the guest.
+    pthread_t worker;
+    static pid_t tid;
+    tid = GettidSyscall();
+    auto body = [](void*) -> void* {
+      return reinterpret_cast<void*>(SendAbortTo(tid));
+    };
+    void* result = nullptr;
+    ok &= pthread_create(&worker, nullptr, body, nullptr) == 0;
+    ok &= pthread_join(worker, &result) == 0 && result == nullptr;
+    ok &= handler.handled == 1 && handler.si_code == static_cast<uint32_t>(SI_TKILL);
+    // Another process.
+    const pid_t child = fork();
+    if (child == 0) {
+      _exit(kill(getppid(), SIGABRT) == 0 ? 0 : 1);
+    }
+    int status = 1;
+    while (waitpid(child, &status, 0) == -1 && errno == EINTR) {
+    }
+    ok &= status == 0 && handler.handled == 2 && handler.si_code == SI_USER;
+    // What the proxies of these functions do. Here the host sends it from its own code.
+    ok &= pthread_kill(pthread_self(), SIGABRT) == 0;
+    ok &= handler.handled == 3 && handler.si_code == static_cast<uint32_t>(SI_TKILL);
+    ok &= pthread_sigqueue(pthread_self(), SIGABRT, sigval{}) == 0;
+    ok &= handler.handled == 4 && handler.si_code == static_cast<uint32_t>(SI_QUEUE);
+    _exit(ok ? 0 : 1);
+  };
+  EXPECT_EXIT(run(), ::testing::ExitedWithCode(0), "");
+}
+
+// What counts is the action at the time when the signal gets through. But ignoring it drops what is
+// already there.
+TEST(GuestSignalHandlingGlibcTest, GuestChangesActionOfBlockedAbort) {
+  auto run = [] {
+    InitBerberis();
+    GetCurrentGuestThread();
+    AbortHandler handler;
+    const GuestAddr handler_addr = ToGuestAddr(&handler.code[0]);
+    sigset_t abort_only, old_mask;
+    sigemptyset(&abort_only);
+    sigaddset(&abort_only, SIGABRT);
+    bool ok = sigprocmask(SIG_BLOCK, &abort_only, &old_mask) == 0;
+    ok &= SendAbortTo(GettidSyscall()) == 0;
+    ok &= SetAbortAction(handler_addr);
+    ok &= sigprocmask(SIG_SETMASK, &old_mask, nullptr) == 0;
+    ok &= handler.handled == 1;
+
+    ok &= sigprocmask(SIG_BLOCK, &abort_only, nullptr) == 0;
+    ok &= SendAbortTo(GettidSyscall()) == 0;
+    ok &= SetAbortAction(Guest_SIG_IGN);
+    ok &= SetAbortAction(handler_addr);
+    ok &= sigprocmask(SIG_SETMASK, &old_mask, nullptr) == 0;
+    ok &= handler.handled == 1;
+    _exit(ok ? 0 : 1);
+  };
+  EXPECT_EXIT(run(), ::testing::ExitedWithCode(0), "");
+}
+
+TEST(GuestSignalHandlingGlibcTest, GuestIgnoresAbort) {
+  auto run = [] {
+    InitBerberis();
+    GuestThread* thread = GetCurrentGuestThread();
+    struct sigaction host_before{}, host_after{};
+    sigaction(SIGABRT, nullptr, &host_before);
+    Guest_sigaction ignored{}, now{};
+    ignored.guest_sa_sigaction = Guest_SIG_IGN;
+    ignored.sa_flags = SA_RESTART | SA_RESETHAND;
+    ignored.sa_mask.__bits[0] = 1ul << (SIGUSR2 - 1);
+    int err = 0;
+    bool ok = SetGuestSignalHandler(SIGABRT, &ignored, nullptr, &err);
+    siginfo_t info{};
+    info.si_code = SI_QUEUE;
+    info.si_pid = getpid();
+    ok &= SendAbortTo(GettidSyscall()) == 0;
+    ok &= syscall(SYS_rt_tgsigqueueinfo, getpid(), GettidSyscall(), SIGABRT, &info) == 0;
+    ok &= syscall(SYS_rt_sigqueueinfo, getpid(), SIGABRT, &info) == 0;
+    ok &= kill(getpid(), SIGABRT) == 0;
+    // What clone3 does for CLONE_CLEAR_SIGHAND.
+    ClearGuestSignalHandlers(thread);
+    ok &= SetGuestSignalHandler(SIGABRT, nullptr, &now, &err);
+    ok &= now.guest_sa_sigaction == Guest_SIG_IGN && now.sa_flags == ignored.sa_flags &&
+          now.sa_mask.__bits[0] == ignored.sa_mask.__bits[0];
+    ok &= SetAbortAction(Guest_SIG_DFL);
+    ok &= SetGuestSignalHandler(SIGABRT, nullptr, &now, &err);
+    ok &= now.guest_sa_sigaction == Guest_SIG_DFL && now.sa_flags == 0;
+    sigaction(SIGABRT, nullptr, &host_after);
+    ok &= host_before.sa_handler == host_after.sa_handler;
+    _exit(ok ? 0 : 1);
+  };
+  EXPECT_EXIT(run(), ::testing::ExitedWithCode(0), "");
+}
+
+// A failed check of the translator ends in the handler that the host had, whatever the guest has
+// set.
+TEST(GuestSignalHandlingGlibcTest, AbortOfHostGoesToHostHandler) {
+  auto run = [](bool ignores, bool without_siginfo) {
+    struct sigaction host{};
+    host.sa_flags = SA_SIGINFO;
+    host.sa_sigaction = [](int, siginfo_t*, void* context) {
+      // Our handler blocks SIGUSR2. This one must have interrupted abort() and not that handler.
+      _exit(sigismember(&static_cast<ucontext_t*>(context)->uc_sigmask, SIGUSR2) ? 3 : 42);
+    };
+    sigaction(SIGABRT, &host, nullptr);
+    InitBerberis();
+    GetCurrentGuestThread();
+    SetTimeout();
+    AbortHandler handler;
+    Guest_sigaction action{};
+    action.guest_sa_sigaction = ignores ? Guest_SIG_IGN : ToGuestAddr(&handler.code[0]);
+    action.sa_flags = SA_NODEFER;
+    action.sa_mask.__bits[0] = 1ul << (SIGUSR2 - 1);
+    int err = 0;
+    if (!SetGuestSignalHandler(SIGABRT, &action, nullptr, &err)) {
+      _exit(1);
+    }
+    if (without_siginfo) {
+      // The kernel has no memory for siginfo then and sends the signal without it.
+      const rlimit none{};
+      setrlimit(RLIMIT_SIGPENDING, &none);
+    }
+    abort();
+  };
+  for (bool ignores : {false, true}) {
+    for (bool without_siginfo : {false, true}) {
+      EXPECT_EXIT(run(ignores, without_siginfo), ::testing::ExitedWithCode(42), "");
+    }
+  }
+}
+
+// Host code that adds its handler to ours still calls it after the guest has changed the action.
+TEST(GuestSignalHandlingGlibcTest, AbortOfHostWithHandlerAroundOurs) {
+  static struct sigaction inner;
+  auto run = [](bool guest_handles_again, bool host_handles) {
+    struct sigaction host{};
+    host.sa_handler = [](int) { _exit(42); };
+    if (host_handles) {
+      sigaction(SIGABRT, &host, nullptr);
+    } else {
+      // The handler of the host leads back to ours, so only the default action can end this.
+      host.sa_flags = SA_SIGINFO;
+      host.sa_sigaction = [](int sig, siginfo_t* info, void* context) {
+        inner.sa_sigaction(sig, info, context);
+      };
+      sigaction(SIGABRT, &host, nullptr);
+    }
+    InitBerberis();
+    GetCurrentGuestThread();
+    AbortHandler handler;
+    bool ok = SetAbortAction(ToGuestAddr(&handler.code[0]));
+    struct sigaction outer{};
+    outer.sa_flags = SA_SIGINFO;
+    outer.sa_sigaction = [](int sig, siginfo_t* info, void* context) {
+      inner.sa_sigaction(sig, info, context);
+    };
+    ok &= sigaction(SIGABRT, &outer, &inner) == 0;
+    ok &= SetAbortAction(Guest_SIG_DFL);
+    if (guest_handles_again) {
+      ok &= SetAbortAction(ToGuestAddr(&handler.code[0]));
+    }
+    if (!ok) {
+      _exit(1);
+    }
+    SetTimeout();  // In case the handlers call each other forever.
+    abort();
+  };
+  EXPECT_EXIT(run(false, true), ::testing::ExitedWithCode(42), "");
+  EXPECT_EXIT(run(true, true), ::testing::ExitedWithCode(42), "");
+  EXPECT_EXIT(run(false, false), ::testing::KilledBySignal(SIGABRT), "");
+  EXPECT_EXIT(run(true, false), ::testing::KilledBySignal(SIGABRT), "");
 }
 
 }  // namespace

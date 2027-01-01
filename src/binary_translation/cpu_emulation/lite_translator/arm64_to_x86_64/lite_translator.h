@@ -86,6 +86,8 @@ class LiteTranslator {
         is_region_end_reached_(false),
         nan_sign_fixes_(machine_code->arena()),
         fma_slow_paths_(machine_code->arena()),
+        half_widen_paths_(machine_code->arena()),
+        compare_idc_paths_(machine_code->arena()),
         ccmp_cold_paths_(machine_code->arena()),
         recovery_exits_(machine_code->arena()) {
     recovery_exits_.reserve(16);
@@ -677,6 +679,39 @@ class LiteTranslator {
             int32_t{1 << 27});
   }
 
+  // Keep both possible FPSR values across consecutive scalar saturating
+  // instructions. The set value stays the same because QC is sticky.
+  // Commit every instruction. Like StoreFpResult, only reuse a temporary
+  // at the very next guest PC and with no intervening host code.
+  struct ScalarQc {
+    Register current;
+    Register saturated;
+    Register value;
+    bool reuse_value;
+  };
+
+  ScalarQc PrepareScalarQc(unsigned rn, unsigned bytes) {
+    ScalarQc qc{AllocTempReg(), AllocTempReg(), AllocTempReg(), false};
+    const bool reuse = last_qc_.next_pc == pc_ && last_qc_.end_offset == as_.pc() &&
+                       last_qc_.regs.current == qc.current && last_qc_.regs.saturated == qc.saturated;
+    // Only a zero-extended result fitting in the requested width can
+    // replace a load. The actual temp must have been reallocated as well.
+    qc.reuse_value = reuse && last_qc_.regs.value == qc.value &&
+                     last_qc_.guest == rn && last_qc_.bytes <= bytes;
+    if (success() && !reuse) {
+      as_.Movl(qc.current, {.base = as_.rbp, .disp = offsetof(ThreadState, cpu.emulated_fpsr)});
+      as_.Movl(qc.saturated, qc.current);
+      as_.Orl(qc.saturated, int32_t{1 << 27});
+    }
+    return qc;
+  }
+
+  void CommitScalarQc(ScalarQc qc, Condition saturated, unsigned rd, unsigned bytes) {
+    as_.Cmovl(saturated, qc.current, qc.saturated);
+    as_.Movl({.base = as_.rbp, .disp = offsetof(ThreadState, cpu.emulated_fpsr)}, qc.current);
+    last_qc_ = {pc_ + 4, as_.pc(), qc, rd, bytes};
+  }
+
   // SQRDMLAH/SQRDMLSH: compute (d << (bits - 1)) +/- n*m + round in
   // double-width lanes. The entire sum fits, including INT_MIN squared.
   // Round and saturate once, after the subtraction for SQRDMLSH.
@@ -1259,6 +1294,14 @@ class LiteTranslator {
     size_t fma_path;  // One-based index, stable across vector reallocations.
   };
   LastFpResult last_fp_{0, 0, 32, 0, no_simd_register, 0};
+  struct LastScalarQc {
+    GuestAddr next_pc = 0;
+    uint32_t end_offset = 0;
+    ScalarQc regs{no_register, no_register, no_register, false};
+    unsigned guest = 32;
+    unsigned bytes = 0;
+  };
+  LastScalarQc last_qc_;
   // Two committed full-Q values immediately after a non-writeback pair
   // load. Never retain a noncommitted guest vector value across a fault.
   struct LastQPair {
@@ -1306,6 +1349,50 @@ class LiteTranslator {
   };
   ArenaVector<FmaSlowPath> fma_slow_paths_;
   void EmitFmaSuspect(const FmaSlowPath& path);
+
+  enum class HalfDest { kSingle, kDouble, kLow, kHigh };
+  enum class HalfMode { kIeee, kDefaultNan, kAlternative };
+  struct HalfWiden {
+    HalfDest kind;
+    uint8_t rd, rn;
+  };
+  struct HalfWidenPath {
+    AssemblerBase::Label* entry;
+    AssemblerBase::Label* resume;
+    Register scratch;
+    SimdRegister x, mask, constant;
+    GuestAddr next_pc;
+    uint32_t end_offset;
+    size_t count;
+    std::array<HalfWiden, 8> ops;
+  };
+  ArenaVector<HalfWidenPath> half_widen_paths_;
+  void EmitFcvtFromHalf(HalfDest kind, uint8_t rd, uint8_t rn);
+  void EmitHalfWiden(const HalfWidenPath& path, HalfWiden op, HalfMode mode);
+  void EmitHalfWidenSlowPath(const HalfWidenPath& path);
+
+  struct CompareIdcPath {
+    AssemblerBase::Label* entry;
+    AssemblerBase::Label* resume;
+    Register mask;
+    SimdRegister x, bias, any;
+    bool is_double;
+    int lanes;
+    GuestAddr next_pc = 0;
+    unsigned count = 0;
+    uint32_t sources = 0;
+    uint32_t written = 0;
+    bool crossed_select = false;
+  };
+  ArenaVector<CompareIdcPath> compare_idc_paths_;
+  void CheckFpCompareInputs(uint8_t rn,
+                            uint8_t rm,
+                            std::optional<uint8_t> rd,
+                            SimdRegister n,
+                            SimdRegister m,
+                            bool is_double,
+                            int lanes);
+  void EmitCompareIdcPath(const CompareIdcPath& path);
 
   // Cold NZCV=0 result of 64-bit CCMP ..., #0, EQ with a backward B.EQ.
   struct CcmpColdPath {

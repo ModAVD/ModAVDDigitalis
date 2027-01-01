@@ -257,25 +257,85 @@ bool GuestSignalAction::Change(int sig,
 }
 
 // region digitalis
-bool GuestSignalAction::ChangeGuestOnly(int sig,
-                                        const Guest_sigaction* new_sa,
-                                        Guest_sigaction* old_sa,
-                                        int* error) {
-  // new_sa and old_sa might point to the same object here, too.
-  Guest_sigaction saved_new_sa{};
-  if (new_sa) {
-    saved_new_sa = *new_sa;
-  }
-  if (!Change(sig, nullptr, nullptr, old_sa, error)) {
+namespace {
+
+HostStructSigaction g_host_abort_action;
+bool g_has_host_abort_action = false;
+
+}  // namespace
+
+const HostStructSigaction& GuestSignalAction::GetHostAbortAction() {
+  return g_host_abort_action;
+}
+
+bool GuestSignalAction::ChangeAbort(const Guest_sigaction* new_sa,
+                                    host_sa_sigaction_t handle,
+                                    host_sa_sigaction_t ignore,
+                                    Guest_sigaction* old_sa,
+                                    int* error) {
+  HostStructSigaction current_host_sa{};
+  if (!DoSigaction(SIGABRT, nullptr, &current_host_sa, error)) {
     return false;
   }
-  if (new_sa) {
-    HostStructSigaction unused{};
-    if (ConvertGuestSigactionToHost(&saved_new_sa, nullptr, &unused)) {
-      Claim(&saved_new_sa);
+  // new_sa and old_sa might point to the same object here, too.
+  const Guest_sigaction saved_new_sa = new_sa ? *new_sa : Guest_sigaction{};
+  if (old_sa) {
+    if (guest_only_) {
+      *old_sa = claimed_guest_sa_;
     } else {
-      Unclaim();
+      ConvertHostSigactionToGuest(&current_host_sa, old_sa);
     }
+  }
+  if (!new_sa) {
+    return true;
+  }
+
+  HostStructSigaction host_sa{};
+  bool claim = ConvertGuestSigactionToHost(&saved_new_sa, handle, &host_sa);
+  if (saved_new_sa.guest_sa_sigaction == Guest_SIG_IGN) {
+    claim = true;
+    host_sa = {};
+    host_sa.sa_sigaction = ignore;
+    host_sa.sa_flags = SA_SIGINFO | SA_RESTART;
+  }
+  if (claim) {
+    // Only the first time. Later, host code may have a handler that calls ours. And our handlers
+    // read this without a lock, so it must not change once one of them is there.
+    if (!g_has_host_abort_action) {
+      g_host_abort_action = current_host_sa;
+      g_has_host_abort_action = true;
+    }
+    if (saved_new_sa.guest_sa_sigaction == Guest_SIG_IGN) {
+      // Drops what the kernel still has in its queues, which our handler alone would not do.
+      HostStructSigaction kernel_ignore{};
+      kernel_ignore.sa_handler = SIG_IGN;
+      if (!DoSigaction(SIGABRT, &kernel_ignore, nullptr, error)) {
+        return false;
+      }
+    }
+    if (!DoSigaction(SIGABRT, &host_sa, nullptr, error)) {
+      return false;
+    }
+    Claim(&saved_new_sa);
+    guest_only_ = true;
+    return true;
+  }
+
+  if (IsClaimed()) {
+    const bool is_ours = (current_host_sa.sa_flags & SA_SIGINFO) &&
+                         (current_host_sa.sa_sigaction == handle ||
+                          current_host_sa.sa_sigaction == ignore);
+    SetHostClaimed(false);
+    if (is_ours && !DoSigaction(SIGABRT, &g_host_abort_action, nullptr, error)) {
+      SetHostClaimed(true);
+      return false;
+    }
+  }
+  Unclaim();
+  // A handler of the host, which the guest got from here, stands for the action that the host has.
+  guest_only_ = saved_new_sa.guest_sa_sigaction == Guest_SIG_DFL;
+  if (guest_only_) {
+    claimed_guest_sa_ = saved_new_sa;
   }
   return true;
 }

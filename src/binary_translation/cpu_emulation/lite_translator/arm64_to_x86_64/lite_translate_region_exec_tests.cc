@@ -12101,8 +12101,9 @@ TEST_F(Arm64LiteTranslateRegionTest, FrecpsScalarDNegInfTimesZero) {
   EXPECT_FALSE(std::signbit(result));
 }
 
-// FRECPS NaN input (S): default qNaN, not the input NaN payload.
+// With FPCR.DN, FRECPS returns the positive default NaN.
 TEST_F(Arm64LiteTranslateRegionTest, FrecpsScalarSNaNInput) {
+  state_.cpu.cached_fpcr = 1u << 25;
   StoreScalarToV<float>(state_.cpu, 1, std::nanf(""));
   StoreScalarToV<float>(state_.cpu, 2, 1.0f);
   static const uint32_t code[] = {FrecpsScalarS(0, 1, 2)};
@@ -16228,9 +16229,9 @@ TEST_F(Arm64LiteTranslateRegionTest, FrecpsVec4SZeroTimesInfSaturation) {
   EXPECT_FLOAT_EQ(r[3], 2.0f);
 }
 
-// FRECPS .4S — NaN input must yield the default qNaN, not the saturation
-// constant.  Lanes mix NaN, saturation, and finite inputs.
+// FRECPS .4S with DN. Lanes mix NaN, saturation, and finite inputs.
 TEST_F(Arm64LiteTranslateRegionTest, FrecpsVec4SNaNInputDefaultsToQnan) {
+  state_.cpu.cached_fpcr = 1u << 25;
   const float inf = std::numeric_limits<float>::infinity();
   const float qnan_in = std::nanf("");
   StoreVec4S(state_.cpu, 1, qnan_in, 0.0f, 1.0f, 1.0f);
@@ -16243,6 +16244,8 @@ TEST_F(Arm64LiteTranslateRegionTest, FrecpsVec4SNaNInputDefaultsToQnan) {
   // Lane 0 / 3: NaN input -> default qNaN.
   EXPECT_TRUE(std::isnan(r[0]));
   EXPECT_TRUE(std::isnan(r[3]));
+  EXPECT_EQ(std::bit_cast<uint32_t>(r[0]), 0x7fc00000u);
+  EXPECT_EQ(std::bit_cast<uint32_t>(r[3]), 0x7fc00000u);
   // Lane 1: (0, inf) cross -> +2.0.
   EXPECT_FLOAT_EQ(r[1], 2.0f);
   // Lane 2: 2 - 1*1 = 1.
@@ -19627,6 +19630,95 @@ TEST_F(Arm64LiteTranslateRegionTest, FcvtxnVectorMatchesInterpreter) {
   EXPECT_EQ(nan_bits & 0x7F800000u, 0x7F800000u);  // exp all ones
   EXPECT_NE(nan_bits & 0x007FFFFFu, 0u);            // mantissa nonzero (NaN)
   EXPECT_NE(nan_bits & 0x00400000u, 0u);            // quiet bit set
+}
+
+TEST_F(Arm64LiteTranslateRegionTest, AdjacentFpMasksIgnoreOverwrittenAndInactiveInputs) {
+  static constexpr uint32_t code[] = {
+      0xf100051f,  // CMP X8, #1
+      0x0e22e420,  // FCMEQ V0.2S, V1.2S, V2.2S
+      0x0ea0c883,  // FCMGT V3.2S, V4.2S, #0
+      0x0e22e4e6,  // FCMEQ V6.2S, V7.2S, V2.2S
+      0x0e24e465,  // FCMEQ V5.2S, V3.2S, V4.2S
+      0x9a850083,  // CSEL X3, X4, X5, EQ
+  };
+  constexpr __uint128_t kHigh = __uint128_t{0x7f80000100000001} << 64;
+  for (uint32_t fz : {0u, 1u << 24}) {
+    for (bool tiny : {false, true}) {
+      state_.cpu.cached_fpcr = fz;
+      state_.cpu.emulated_fpsr = 2;
+      state_.cpu.x[3] = 3;
+      state_.cpu.x[4] = 4;
+      state_.cpu.x[5] = 5;
+      state_.cpu.x[8] = tiny ? 1 : 2;
+      for (int reg = 0; reg < 8; ++reg) state_.cpu.v[reg] = kHigh;
+      state_.cpu.v[3] |= 1;  // This subnormal is overwritten before it is read.
+      state_.cpu.v[4] |= 0xbf800000u;
+      if (tiny) state_.cpu.v[7] |= 0x8000000100000000;
+      auto saved = _mm_getcsr();
+      _mm_setcsr(HostMxcsrWithGuestFpcr(0x1f80, fz));
+      auto ok = Run(code, ToGuestAddr(code) + sizeof(code));
+      uint32_t flags = state_.cpu.emulated_fpsr | GetHostFpsrFlags();
+      _mm_setcsr(saved);
+      ASSERT_TRUE(ok);
+      EXPECT_EQ(state_.cpu.x[3], tiny ? 4u : 5u);
+      EXPECT_EQ(flags, fz && tiny ? 0x82u : 2u);
+      EXPECT_EQ(state_.cpu.v[0], UINT64_MAX);
+      EXPECT_EQ(state_.cpu.v[3], 0u);
+      EXPECT_EQ(state_.cpu.v[5], 0xffffffff00000000u);
+      EXPECT_EQ(state_.cpu.v[6], tiny && !fz ? UINT32_MAX : UINT64_MAX);
+    }
+  }
+}
+
+TEST_F(Arm64LiteTranslateRegionTest, HalfWideningsKeepAliasesAndFlagsAcrossRuns) {
+  if (!host_platform::kHasF16C) GTEST_SKIP() << "no F16C";
+  static constexpr uint32_t code[] = {
+      0xf100051f,  // CMP X8, #1
+      0x0e217820,  // FCVTL V0.4S, V1.4H
+      0x4e217842,  // FCVTL2 V2.4S, V2.8H
+      0x1ee24043,  // FCVT S3, H2
+      0x1ee2c0a5,  // FCVT D5, H5
+      0x1ee2c026,  // FCVT D6, H1
+      0x1ee24027,  // FCVT S7, H1
+      0x0e217829,  // FCVTL V9.4S, V1.4H
+      0x4e21792a,  // FCVTL2 V10.4S, V9.8H
+      0x1ee2c04b,  // FCVT D11, H2
+      0x9a850083,  // CSEL X3, X4, X5, EQ
+  };
+  constexpr uint32_t kDn = 1u << 25, kAhp = 1u << 26;
+  for (uint32_t mode : {0u, kDn, kAhp, kDn | kAhp}) {
+    for (bool eq : {false, true}) {
+      state_.cpu.cached_fpcr = mode;
+      state_.cpu.emulated_fpsr = 2;
+      state_.cpu.x[3] = 3;
+      state_.cpu.x[4] = 4;
+      state_.cpu.x[5] = 5;
+      state_.cpu.x[8] = eq ? 1 : 2;
+      for (int reg : {0, 3, 6, 7, 9, 10, 11}) state_.cpu.v[reg] = (__uint128_t{43} << 64) | 42;
+      state_.cpu.v[1] = 0x7c01;
+      state_.cpu.v[2] = (__uint128_t{0x80007c0000003c01} << 64) | 0x7c01;
+      state_.cpu.v[5] = 0x7c013c00;
+      auto saved = _mm_getcsr();
+      _mm_setcsr(HostMxcsrWithGuestFpcr(0x1f80, mode));
+      auto ok = Run(code, ToGuestAddr(code) + sizeof(code));
+      uint32_t flags = state_.cpu.emulated_fpsr | GetHostFpsrFlags();
+      _mm_setcsr(saved);
+      ASSERT_TRUE(ok);
+      const uint32_t s = (mode & kAhp) ? 0x47802000 : (mode & kDn) ? 0x7fc00000 : 0x7fc02000;
+      const uint64_t d = (mode & kAhp) ? 0x40f0040000000000
+                                      : (mode & kDn) ? 0x7ff8000000000000 : 0x7ff8040000000000;
+      const uint64_t high = (mode & kAhp) ? 0x8000000047800000 : 0x800000007f800000;
+      EXPECT_EQ(state_.cpu.x[3], eq ? 4u : 5u);
+      EXPECT_EQ(flags, (mode & kAhp) ? 2u : 3u);
+      for (int reg : {0, 7, 9}) EXPECT_EQ(state_.cpu.v[reg], s);
+      EXPECT_EQ(state_.cpu.v[2], (static_cast<__uint128_t>(high) << 64) | 0x3f802000);
+      EXPECT_EQ(state_.cpu.v[3], 0x3c000000u);
+      EXPECT_EQ(state_.cpu.v[5], 0x3ff0000000000000u);
+      EXPECT_EQ(state_.cpu.v[6], d);
+      EXPECT_EQ(state_.cpu.v[10], 0u);
+      EXPECT_EQ(state_.cpu.v[11], 0x3f80000000000000u);
+    }
+  }
 }
 
 // Vector FCVTL/FCVTN FP16<->FP32 (size=00) via F16C. FCVTL widens 4 halves to
@@ -23256,6 +23348,106 @@ constexpr uint32_t SqsubScalarD(uint8_t rd, uint8_t rn, uint8_t rm) {
 constexpr uint32_t UqsubScalarD(uint8_t rd, uint8_t rn, uint8_t rm) {
   return ScalarThreeSame(/*u=*/1, /*size=*/0b11, /*opcode=*/0b00101,
                          rd, rn, rm);
+}
+
+TEST_F(Arm64LiteTranslateRegionTest, ScalarAddSubQcWithDestinationAliasingSecondInput) {
+  constexpr uint32_t kQc = 1u << 27;
+  constexpr uint16_t kFlags = CPUState::kFlagCarry | CPUState::kFlagOverflow;
+  static constexpr struct {
+    uint32_t insn;
+    uint64_t n, m, result;
+    bool saturates;
+  } cases[] = {
+      {SqaddScalarB(2, 1, 2), 0x80, 0xff, 0x80, true},
+      {SqaddScalarB(2, 1, 2), 0x81, 0xff, 0x80, false},
+      {SqsubScalarH(2, 1, 2), 0x7fff, 0xffff, 0x7fff, true},
+      {SqsubScalarH(2, 1, 2), 0x7ffe, 0xffff, 0x7fff, false},
+      {UqaddScalarS(2, 1, 2), UINT32_MAX, 1, UINT32_MAX, true},
+      {UqsubScalarD(2, 1, 2), 0, 1, 0, true},
+      {SqaddScalarD(2, 1, 2), uint64_t{1} << 63, UINT64_MAX, uint64_t{1} << 63, true},
+      {SqsubScalarD(2, 1, 2), INT64_MAX, UINT64_MAX, INT64_MAX, true},
+  };
+  for (auto c : cases) {
+    for (uint32_t initial : {0x91u, 0x91u | kQc}) {
+      state_.cpu.flags = kFlags;
+      state_.cpu.emulated_fpsr = initial;
+      state_.cpu.v[1] = (__uint128_t{UINT64_MAX} << 64) | c.n;
+      state_.cpu.v[2] = (__uint128_t{UINT64_MAX} << 64) | c.m;
+      const uint32_t code[] = {c.insn};
+      ASSERT_TRUE(Run(code, ToGuestAddr(code) + sizeof(code)));
+      EXPECT_EQ(static_cast<uint64_t>(state_.cpu.v[2]), c.result);
+      EXPECT_EQ(static_cast<uint64_t>(state_.cpu.v[2] >> 64), 0u);
+      EXPECT_EQ(state_.cpu.emulated_fpsr, initial | (c.saturates ? kQc : 0u));
+      EXPECT_EQ(state_.cpu.flags, kFlags);
+    }
+  }
+}
+
+TEST_F(Arm64LiteTranslateRegionTest, ConsecutiveScalarSaturationKeepsQcAndLiveFlags) {
+  constexpr uint32_t kQc = 1u << 27;
+  const uint32_t code[] = {
+      0xf100053f,  // cmp x9, #1
+      SqaddScalarB(0, 1, 2),
+      UqsubScalarH(3, 4, 5),
+      0x7e6128e6,  // sqxtun h6, s7
+      0x5e6db58b,  // sqdmulh h11, h12, h13
+      SqaddScalarH(14, 15, 16),
+      0x9a8ac128,  // csel x8, x9, x10, gt
+  };
+  // Each pair produces the same value. Only one operand in the pair
+  // saturates. Exercise every position as the first instruction to set QC.
+  for (unsigned mask = 0; mask < 32; ++mask) {
+    for (uint64_t n : {0u, 2u}) {
+      state_.cpu.x[9] = n;
+      state_.cpu.x[10] = 42;
+      state_.cpu.v[1] = mask & 1 ? 127 : 126;
+      state_.cpu.v[2] = 1;
+      state_.cpu.v[4] = 0;
+      state_.cpu.v[5] = mask & 2 ? 0x100 : 0;
+      state_.cpu.v[7] = mask & 4 ? 65536 : 65535;
+      state_.cpu.v[12] = 0x8000;
+      state_.cpu.v[13] = mask & 8 ? 0x8000 : 0x8001;
+      state_.cpu.v[15] = 0x7fff;
+      state_.cpu.v[16] = mask & 16 ? 0x100 : 0;
+      state_.cpu.emulated_fpsr = 0x91;
+      ASSERT_TRUE(Run(code, ToGuestAddr(code) + sizeof(code)));
+      EXPECT_EQ(state_.cpu.x[8], n > 1 ? n : 42u);
+      EXPECT_EQ(state_.cpu.emulated_fpsr, 0x91u | (mask ? kQc : 0u));
+      EXPECT_EQ(static_cast<uint64_t>(state_.cpu.v[0]), 127u);
+      EXPECT_EQ(static_cast<uint64_t>(state_.cpu.v[3]), 0u);
+      EXPECT_EQ(static_cast<uint64_t>(state_.cpu.v[6]), 65535u);
+      EXPECT_EQ(static_cast<uint64_t>(state_.cpu.v[11]), 32767u);
+      EXPECT_EQ(static_cast<uint64_t>(state_.cpu.v[14]), 32767u);
+    }
+  }
+}
+
+TEST_F(Arm64LiteTranslateRegionTest, ConsecutiveScalarResultsRespectOperandWidth) {
+  const uint32_t code[] = {
+      SqdmulhScalarS(0, 1, 2),  // -1, zero-extended from S
+      UqaddScalarD(3, 0, 4),    // D reads 0xffffffff, not -1
+      SqsubScalarB(5, 3, 6),    // B reads only the low byte of D
+      SqaddScalarH(7, 5, 8),
+      SqdmulhScalarH(9, 7, 10),
+      0x7e21292b,               // SQXTUN B11, H9
+      UqaddScalarS(12, 11, 8),
+  };
+  state_.cpu.emulated_fpsr = 0x91;
+  state_.cpu.v[1] = 1;
+  state_.cpu.v[2] = UINT32_MAX;
+  state_.cpu.v[4] = 1;
+  state_.cpu.v[6] = 1;
+  state_.cpu.v[8] = 1;
+  state_.cpu.v[10] = 0x8000;
+  ASSERT_TRUE(Run(code, ToGuestAddr(code) + sizeof(code)));
+  EXPECT_EQ(static_cast<uint64_t>(state_.cpu.v[0]), UINT32_MAX);
+  EXPECT_EQ(static_cast<uint64_t>(state_.cpu.v[3]), 0x100000000ULL);
+  EXPECT_EQ(static_cast<uint64_t>(state_.cpu.v[5]), 0xffu);
+  EXPECT_EQ(static_cast<uint64_t>(state_.cpu.v[7]), 0x100u);
+  EXPECT_EQ(static_cast<uint64_t>(state_.cpu.v[9]), 0xff00u);
+  EXPECT_EQ(static_cast<uint64_t>(state_.cpu.v[11]), 0u);
+  EXPECT_EQ(static_cast<uint64_t>(state_.cpu.v[12]), 1u);
+  EXPECT_EQ(state_.cpu.emulated_fpsr, 0x91u | (1u << 27));
 }
 
 TEST_F(Arm64LiteTranslateRegionTest, SatArithScalarBHEncodingsMatchLlvmMc) {
@@ -46996,20 +47188,8 @@ TEST_F(Arm64LiteTranslateRegionTest, SqshrunScalarSDVdEqVnJit) {
   EXPECT_EQ(static_cast<uint64_t>(state_.cpu.v[0] >> 64), 0ULL);
 }
 
-// SQRSHRN scalar D-source GPR fallback.
-// AdvSimdShiftByImm — SQRSHRN scalar D-source: signed-saturating-
-// rounding narrow shift, src lane is 64 bits, dst is signed 32-bit S.
-// ARM ARM C7.2.226.  Encoding: `01 U=0 011111 immh immb 100011 Rn Rd`
-// with immh = 01xx (src=D, dst=S), narrow_rshift = 64 - immh:immb,
-// range [1, 32].  Sibling-promote of SQSHRN scalar D-source: same
-// single-lane GPR fallback with a pre-Sarq saturating-signed add of
-// `(1 << (shift-1))`.  The round constant is always positive, so only
-// positive overflow is possible (a near INT64_MAX); negative-direction
-// underflow can never happen with a positive addend.  Cmovq.o vs
-// INT64_MAX after the Addq drives saturated lanes to INT64_MAX, and
-// the post-Sarq clamp to [INT32_MIN, INT32_MAX] settles them at
-// exactly INT32_MAX (at cnt==32: INT64_MAX >> 32 = INT32_MAX directly;
-// at smaller cnts: > INT32_MAX, then clamps to INT32_MAX).
+// SQRSHRN scalar D-source. Rounding can carry beyond the signed
+// destination maximum even when shifting by the entire destination width.
 constexpr uint32_t kSqrshrnScalarSD_1   = 0x5F3F9C20;  // sqrshrn s0, d1, #1
 constexpr uint32_t kSqrshrnScalarSD_11  = 0x5F359C20;  // sqrshrn s0, d1, #11
 constexpr uint32_t kSqrshrnScalarSD_16  = 0x5F309C20;  // sqrshrn s0, d1, #16
@@ -47056,12 +47236,42 @@ TEST_F(Arm64LiteTranslateRegionTest, SqrshrnScalarSDShift1RoundsHalfUpJit) {
   EXPECT_EQ(static_cast<uint64_t>(state_.cpu.v[0] >> 64), 0ULL);
 }
 
+TEST_F(Arm64LiteTranslateRegionTest, ScalarRoundedNarrowQcAtLastCarry) {
+  static const uint32_t code[] = {kSqrshrnScalarSD_32};
+  constexpr uint32_t kQc = 1u << 27;
+  for (uint32_t initial : {1u, 1u | kQc}) {
+    for (bool saturates : {false, true}) {
+      state_.cpu.emulated_fpsr = initial;
+      state_.cpu.v[1] = (static_cast<__uint128_t>(INT64_MAX) << 64) |
+                        (0x7fffffff7fffffffULL + saturates);
+      ASSERT_TRUE(Run(code, ToGuestAddr(code) + sizeof(code)));
+      EXPECT_EQ(static_cast<uint64_t>(state_.cpu.v[0]), 0x7fffffffu);
+      EXPECT_EQ(static_cast<uint64_t>(state_.cpu.v[0] >> 64), 0u);
+      EXPECT_EQ(state_.cpu.emulated_fpsr, initial | (saturates ? kQc : 0u));
+    }
+  }
+}
+
+TEST_F(Arm64LiteTranslateRegionTest, ScalarRoundedNarrowNegativeTieInPlace) {
+  // SQRSHRUN S1, D1, #32. A negative half rounds to zero exactly; one
+  // below that tie rounds to -1 and must be clamped to the same zero.
+  static const uint32_t code[] = {0x7f208c21};
+  constexpr uint32_t kQc = 1u << 27;
+  for (uint32_t initial : {1u, 1u | kQc}) {
+    for (bool saturates : {false, true}) {
+      state_.cpu.emulated_fpsr = initial;
+      state_.cpu.v[1] = (static_cast<__uint128_t>(UINT64_MAX) << 64) |
+                        (0xffffffff80000000ULL - saturates);
+      ASSERT_TRUE(Run(code, ToGuestAddr(code) + sizeof(code)));
+      EXPECT_EQ(static_cast<uint64_t>(state_.cpu.v[1]), 0u);
+      EXPECT_EQ(static_cast<uint64_t>(state_.cpu.v[1] >> 64), 0u);
+      EXPECT_EQ(state_.cpu.emulated_fpsr, initial | (saturates ? kQc : 0u));
+    }
+  }
+}
+
 TEST_F(Arm64LiteTranslateRegionTest, SqrshrnScalarSDShift32MaxInt64OFSaturatesJit) {
-  // Vn[63:0] = INT64_MAX = 0x7FFFFFFFFFFFFFFF.  round = 1<<31 =
-  // 0x80000000.  sum = a + round overflows int64 positively (OF set).
-  // Cmovq.o clamps the sum to INT64_MAX.  Sarq INT64_MAX, 32 =
-  // 0x000000007FFFFFFF = INT32_MAX — exactly at the upper clamp,
-  // upper Cmovq.g a no-op.  This pins the OF-saturation path.
+  // INT64_MAX rounded right by 32 is 2^31 before saturation.
   uint64_t in[2] = {uint64_t{0x7FFFFFFFFFFFFFFFULL}, uint64_t{0xDEADBEEFCAFEBABEULL}};
   std::memcpy(&state_.cpu.v[1], in, 16);
   state_.cpu.v[0] = 0;
@@ -47069,8 +47279,7 @@ TEST_F(Arm64LiteTranslateRegionTest, SqrshrnScalarSDShift32MaxInt64OFSaturatesJi
   EXPECT_TRUE(Run(code, ToGuestAddr(code) + sizeof(code)));
   EXPECT_EQ(static_cast<uint64_t>(state_.cpu.v[0]),
             uint64_t{0x000000007FFFFFFFULL})
-      << "Vd[31:0] = INT32_MAX (OF-saturated then Sarq 32 lands on the "
-         "upper boundary); Vd[63:32] = 0";
+      << "Vd[31:0] = INT32_MAX after rounding and saturation; Vd[63:32] = 0";
   EXPECT_EQ(static_cast<uint64_t>(state_.cpu.v[0] >> 64), 0ULL);
 }
 
