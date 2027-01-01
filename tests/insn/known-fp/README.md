@@ -1,5 +1,32 @@
 # Known scalar FP discrepancies
 
+### Floating-point conversions, comparisons and reciprocal steps ([#1018](https://github.com/ModAVD/ModAVD/issues/1018))
+
+The [native ARM and QEMU 11.1.4 answers](https://github.com/ModAVD/ModAVDDigitalis/actions/runs/52946501502)
+agree on 962,880 fixed inputs per mode across 2,896 tests and consumer chains
+(seed 54017). The [combined runner](https://github.com/ModAVD/ModAVDDigitalis/actions/runs/53066448738)
+matched both references for these inputs. The execution tier for each input
+stayed the same. A corrected observation counts one input in one mode once,
+even if both the register value and FPSR changed.
+
+| Operation | Fixed inputs per mode | Rows removed | Corrected observations |
+|---|---:|---:|---:|
+| Floating point to integer, nearest even, down, up or toward zero | 181,889 | 2,594 | 199,604 |
+| Floating point to fixed point | 18,532 | 243 | 16,134 |
+| Half precision to single or double precision, including FCVTL and FCVTL2 | 23,744 | 534 | 22,587 |
+| Conditional comparisons | 296,002 | 1,224 | 71,403 |
+| Comparisons with a register | 219,762 | 1,282 | 83,614 |
+| Comparisons with zero | 48,066 | 970 | 21,981 |
+| Single- and double-precision FRECPS | 79,470 | 453 | 189,081 |
+| Half-precision comparison and step controls, and FRSQRTS controls | 95,415 | 0 | 0 |
+| Total | 962,880 | 7,300 | 604,404 |
+
+The 45 affected files retain 7,135 rows and their original compression
+dictionaries. The removals comprise 2,330 interpreter, 2,490 Lite and 2,480
+two-gear rows. Counts exclude known SIGILL entries, the seed-dependent
+tail and 88 additional inputs covering FPCR.AHP and the sign of the first
+NaN operand of FRECPS.
+
 ### Integer conversion ([#1018](https://github.com/ModAVD/ModAVD/issues/1018))
 
 For 299 encodings and their consumer chains, the 353 cases contained
