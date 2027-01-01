@@ -188,56 +188,6 @@
     return done;
   }
 
-  // FCVT and FCVTL widen half subnormals exactly even with FZ16.
-  // The caller selects the four active halves, clearing unused lanes.
-  void EmitFcvtFromHalf(SimdRegister x) {
-    Register scratch = AllocTempReg();
-    SimdRegister mask = AllocTempSimdReg();
-    SimdRegister constant = AllocTempSimdReg();
-    if (!success()) return;
-    using Masks = half_convert::WidenMasks;
-    auto* standard = as_.MakeLabel();
-    auto* alternative = as_.MakeLabel();
-    auto* done = as_.MakeLabel();
-    const Assembler::Operand control{.base = as_.rbp,
-                                     .disp = offsetof(ThreadState, cpu.cached_fpcr) + 3};
-    as_.Testb(control, int8_t{(half_convert::kAhp | half_convert::kDn) >> 24});
-    as_.Jcc(Condition::kZero, *standard);
-
-    as_.Movq(scratch, reinterpret_cast<intptr_t>(&half_convert::kWidenMasks));
-    as_.Testb(control, int8_t{half_convert::kAhp >> 24});
-    as_.Jcc(Condition::kNotZero, *alternative);
-    // Keep the invalid exception from converting a signaling NaN.
-    as_.Vcvtph2ps(x, x);
-    as_.Movdqa(mask, x);
-    as_.Cmpunordps(mask, x);
-    as_.Movdqa(constant, {.base = scratch, .disp = offsetof(Masks, nan)});
-    as_.Pxor(x, constant);
-    as_.Pandn(mask, x);
-    as_.Pxor(mask, constant);
-    as_.Movdqa(x, mask);
-    as_.Jmp(*done);
-
-    as_.Bind(alternative);
-    // Exponent 31 is finite in AHP. Widen it as exponent 30 to
-    // avoid an invalid exception, then restore one exponent unit.
-    as_.Movdqa(mask, x);
-    as_.Movdqa(constant, {.base = scratch, .disp = offsetof(Masks, exponent)});
-    as_.Pand(mask, constant);
-    as_.Pcmpeqw(mask, constant);
-    as_.Pand(mask, {.base = scratch, .disp = offsetof(Masks, step)});
-    as_.Pxor(x, mask);
-    as_.Vcvtph2ps(x, x);
-    as_.Punpcklwd(mask, mask);  // The high copy of bit 10 shifts out.
-    as_.Pslld(mask, int8_t{13});
-    as_.Paddd(x, mask);
-    as_.Jmp(*done);
-
-    as_.Bind(standard);
-    as_.Vcvtph2ps(x, x);
-    as_.Bind(done);
-  }
-
   void FpDataProc1Lowering(const Decoder::FpDataProc1Args& args) {
     // JIT path for FP one-source ops across FP16/FP32/FP64.
     //
@@ -303,31 +253,10 @@
       // if absent.
       if (!host_platform::kHasF16C) { success_ = false; return; }
 
-      // FCVT Sd, Hn (opcode=0b000100) and FCVT Dd, Hn (opcode=0b000101):
-      // widen half->single via VCVTPH2PS, then optionally widen to double
-      // via CVTSS2SD.  Result lives in lane 0 of a freshly-zeroed dst XMM,
-      // so MOVDQU writes the AArch64 scalar layout [val_in_low_N, 0×rest]
-      // verbatim.
       if (args.opcode == 0b000100 || args.opcode == 0b000101) {
-        bool to_double = (args.opcode == 0b000101);
-        SimdRegister xmm_src = AllocTempSimdReg();
-        SimdRegister xmm_dst = AllocTempSimdReg();
-        if (!success()) { return; }
-        as_.Pxor(xmm_src, xmm_src);
-        as_.Pinsrw(xmm_src, {.base = Assembler::rbp, .disp = src_offset},
-                   int8_t{0});
-        EmitFcvtFromHalf(xmm_src);
-        if (!success()) return;
-        if (to_double) {
-          as_.Pxor(xmm_dst, xmm_dst);
-          as_.Cvtss2sd(xmm_dst, xmm_src);  // single->double in lane 0; dst
-                                           // upper 96 preserved (zero).
-          as_.Movdqu({.base = Assembler::rbp, .disp = dst_offset}, xmm_dst);
-        } else {
-          // VCVTPH2PS already produced [single, 0, 0, 0] in xmm_src
-          // because lanes 1..3 of the source halves were zero.
-          as_.Movdqu({.base = Assembler::rbp, .disp = dst_offset}, xmm_src);
-        }
+        EmitFcvtFromHalf(args.opcode == 0b000100 ? HalfDest::kSingle : HalfDest::kDouble,
+                         args.rd,
+                         args.rn);
         return;
       }
 
@@ -986,7 +915,8 @@
       }
     }
     if (!is_half) {
-      RecordFpInputDenormals(xmm_n, args.with_zero ? xmm_n : xmm_m, is_double, 1);
+      CheckFpCompareInputs(args.rn, args.with_zero ? args.rn : args.rm,
+                           std::nullopt, xmm_n, xmm_m, is_double, 1);
       if (!success()) return;
     }
     if (swapped) std::swap(xmm_n, xmm_m);

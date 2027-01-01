@@ -374,23 +374,16 @@
       // Q=1/FCVTN2 upper-half merge).  size=00 (FP16) is JIT-lowered via F16C
       // (VCVTPH2PS / VCVTPS2PH), bailing to the interpreter only without F16C.
       case Decoder::AdvSimdTwoRegMiscOpcode::kFcvtl: {
+        if (args.size == 0b00 && host_platform::kHasF16C) {
+          EmitFcvtFromHalf(args.q ? HalfDest::kHigh : HalfDest::kLow, args.rd, args.rn);
+          return;
+        }
+        if (args.size != 0b01) { success_ = false; return; }
         SimdRegister xn = AllocTempSimdReg();
         if (!success()) { return; }
         as_.Movdqu(xn, {.base = Assembler::rbp, .disp = vn_off});
-        if (args.size == 0b01) {
-          // FP32 -> FP64 widen.
-          if (args.q) as_.Psrldq(xn, int8_t{8});  // FCVTL2: high 2 floats -> low
-          as_.Cvtps2pd(xn, xn);
-        } else if (args.size == 0b00) {
-          // FP16 -> FP32 widen (4 lanes) via F16C; widening is exact.
-          if (!host_platform::kHasF16C) { success_ = false; return; }
-          if (args.q) as_.Psrldq(xn, int8_t{8});  // FCVTL2: high 4 halves -> low
-          EmitFcvtFromHalf(xn);
-          if (!success()) return;
-        } else {
-          success_ = false;
-          return;
-        }
+        if (args.q) as_.Psrldq(xn, int8_t{8});  // FCVTL2: high 2 floats -> low
+        as_.Cvtps2pd(xn, xn);
         as_.Movdqu({.base = Assembler::rbp, .disp = vd_off}, xn);
         return;
       }
@@ -501,7 +494,8 @@
         if (!success()) { return; }
         if (args.q) LoadVReg(xn, args.rn);
         else as_.Movq(xn, {.base = Assembler::rbp, .disp = vn_off});
-        RecordFpInputDenormals(xn, xn, is_double, is_double || !args.q ? 2 : 4);
+        CheckFpCompareInputs(args.rn, args.rn, args.rd, xn, xn,
+                             is_double, is_double || !args.q ? 2 : 4);
         if (!success()) return;
         as_.Pxor(xz, xz);
         using Op = Decoder::AdvSimdTwoRegMiscOpcode;
@@ -532,7 +526,9 @@
             break;
           default: Undefined(); return;
         }
-        if (!args.q) MaskLow64(xn);
+        if (!args.q && args.opcode != Op::kFcmgtZero && args.opcode != Op::kFcmltZero) {
+          MaskLow64(xn);
+        }
         as_.Movdqu({.base = Assembler::rbp, .disp = vd_off}, xn);
         return;
       }

@@ -208,7 +208,8 @@ struct alignas(16) FpStepTable {
   }
 
   Lanes minuend;
-  Lanes infinity = Splat(std::numeric_limits<T>::infinity());
+  static constexpr uint64_t kBias = sizeof(T) == 4 ? 0x7f0000007f000000 : 0x7fe0000000000000;
+  std::array<uint64_t, 2> nonfinite_bias{kBias, kBias};
   Lanes half = Splat(T{0.5});
   Lanes exponent_unit = Splat(std::numeric_limits<T>::min());
   Lanes nan = Splat(std::numeric_limits<T>::quiet_NaN());
@@ -1393,8 +1394,12 @@ void HeavyOptimizerFrontend::EmitFpNZCV(const ScalarCompare& compare) {
 }
 
 Register HeavyOptimizerFrontend::TestFpcr(int32_t bits) {
-  return std::get<0>(Gen<x86_64::TestlOpImm>(
-      {.base = x86_64::kMachineRegRBP, .disp = offsetof(ThreadState, cpu.cached_fpcr)}, bits));
+  // All of these controls are in the high half. An explicit context load
+  // lets the loop optimizer keep it in a register. MSR FPCR ends the region.
+  CHECK_EQ(bits & 0xffff, 0);
+  auto control = std::get<0>(Gen<x86_64::MovwRegOp>(
+      {.base = x86_64::kMachineRegRBP, .disp = offsetof(ThreadState, cpu.cached_fpcr) + 2}));
+  return std::get<0>(Gen<x86_64::TestwRegImm>(control, static_cast<int16_t>(bits >> 16)));
 }
 
 // Only skip work that records IDC. DAZ must still handle the numerical
@@ -1411,22 +1416,39 @@ void HeavyOptimizerFrontend::SkipIfIdcSet(MachineBasicBlock* done) {
   builder_.StartBasicBlock(inspect);
 }
 
+MachineReg HeavyOptimizerFrontend::LoadFpSubnormalBias(bool is_double) {
+  if (is_double && !host_platform::kHasSSE4_2) return no_register;
+  auto base = std::get<0>(Gen<x86_64::MovqRegImm>(
+      reinterpret_cast<uintptr_t>(FpSubnormalBias(is_double))));
+  return std::get<0>(Gen<x86_64::MovdqaXRegOp>({.base = base}));
+}
+
 MachineReg HeavyOptimizerFrontend::FpSubnormalMask(FpRegister input,
                                                    bool is_double,
+                                                   MachineReg bias,
                                                    std::optional<FpRegister> other) {
-  MachineReg bias;
-  if (!is_double || host_platform::kHasSSE4_2) {
-    Register base = GetImm(reinterpret_cast<uintptr_t>(FpSubnormalBias(is_double)));
-    bias = std::get<0>(Gen<x86_64::MovdqaXRegOp>({.base = base}));
+  if (!is_double) {
+    auto biased = [&](FpRegister value) {
+      auto bits = CopySimd(value).machine_reg();
+      GenRaw<x86_64::PslldXRegImm>(bits, int8_t{1});
+      GenRaw<x86_64::PadddXRegXReg>(bits, bias);
+      return bits;
+    };
+    auto any = biased(input);
+    if (other && host_platform::kHasSSE4_1) {
+      // max(a, b) > bias iff at least one of the two signed values exceeds it.
+      GenRaw<x86_64::PmaxsdXRegXReg>(any, biased(*other));
+    }
+    GenRaw<x86_64::PcmpgtdXRegXReg>(any, bias);
+    if (other && !host_platform::kHasSSE4_1) {
+      auto second = biased(*other);
+      GenRaw<x86_64::PcmpgtdXRegXReg>(second, bias);
+      GenRaw<x86_64::PorXRegXReg>(any, second);
+    }
+    return any;
   }
   auto classify = [&](FpRegister value) {
     auto bits = CopySimd(value).machine_reg();
-    if (!is_double) {
-      GenRaw<x86_64::PslldXRegImm>(bits, int8_t{1});
-      GenRaw<x86_64::PadddXRegXReg>(bits, bias);
-      GenRaw<x86_64::PcmpgtdXRegXReg>(bits, bias);
-      return bits;
-    }
     GenRaw<x86_64::PsllqXRegImm>(bits, int8_t{1});
     if (host_platform::kHasSSE4_2) {
       GenRaw<x86_64::PaddqXRegXReg>(bits, bias);
@@ -1450,8 +1472,8 @@ MachineReg HeavyOptimizerFrontend::FpSubnormalMask(FpRegister input,
   return any;
 }
 
-// Only reached while IDC is clear. The first flushed input makes later
-// checks take SkipIfIdcSet until the guest writes FPSR again.
+// Set IDC for a flushed input, preserving all sticky flags. Conversions
+// can also get here with IDC already set, since they still clear inputs.
 void HeavyOptimizerFrontend::FinishIdcCheck(x86_64::Assembler::Condition cond,
                                            Register flags,
                                            MachineBasicBlock* done) {
@@ -1462,47 +1484,232 @@ void HeavyOptimizerFrontend::FinishIdcCheck(x86_64::Assembler::Condition cond,
   ir->AddEdge(builder_.bb(), done);
   builder_.Gen<CondBranch>(cond, set, done, flags);
   builder_.StartBasicBlock(set);
-  AccumulateFpExceptions(GetImm(1 << 7));
+  AccumulateFpExceptions(std::get<0>(Gen<x86_64::MovlRegImm>(1 << 7)));
   ir->AddEdge(set, done);
   builder_.Gen<berberis::Branch>(done);
 }
 
-// Keep IDC out of the NZCV computation, which the compare fuser can
-// move or repeat. Only the FZ path inspects source bits and reads FPSR.
-void HeavyOptimizerFrontend::RecordFpInputDenormals(uint8_t rn,
-                                                    uint8_t rm,
-                                                    bool is_double,
-                                                    int lanes) {
+// Between decoding and ResolveJumps a direct entry may still appear in
+// the middle of a run. Leave a block for the mode check at each guest PC.
+// For a widening this block also produces the result. For an input check
+// the arithmetic follows in its own normal code.
+void HeavyOptimizerFrontend::DeferFpCheck(FpCheckKind kind,
+                                          std::optional<uint8_t> rd,
+                                          uint8_t rn,
+                                          uint8_t rm,
+                                          int lanes) {
   auto* ir = builder_.ir();
-  auto* check = ir->NewBasicBlock();
+  auto* entry = ir->NewBasicBlock();
   auto* next = ir->NewBasicBlock();
+  ir->AddEdge(builder_.bb(), entry);
+  builder_.Gen<berberis::Branch>(entry);
+  builder_.StartBasicBlock(next);
+  fp_checks_.push_back({GetInsnAddr(), entry, next, kind, rd, rn, rm, lanes});
+  if (!rd && !cond_selects_.empty()) {
+    const auto& select = cond_selects_.back();
+    fp_checks_.back().follows_integer_select =
+        !select.is_fp && select.addr + kInsnSize == GetInsnAddr();
+  }
+}
+
+void HeavyOptimizerFrontend::DeferLaneConversion(uint8_t rd,
+                                                 uint8_t rn,
+                                                 int lanes,
+                                                 bool is_unsigned,
+                                                 FcvtRound mode,
+                                                 int fbits) {
+  DeferFpCheck(FpCheckKind::kConvert, rd, rn, rn, lanes);
+  auto& op = fp_checks_.back();
+  op.is_unsigned = is_unsigned;
+  op.rounding = mode;
+  op.fbits = fbits;
+}
+
+// After resolving jumps, the original fallthrough must still be the only
+// way to enter the next check. Each conversion emits its reads and writes
+// in guest order. Other runs inspect all sources before the first write.
+bool HeavyOptimizerFrontend::CanShareFpCheck(const FpCheck& prev,
+                                              const FpCheck& op,
+                                              uint32_t written) {
+  auto* before = op.entry->in_edges().front()->src();
+  auto& insns = before->insn_list();
+  if (prev.IsWidening() || prev.kind == FpCheckKind::kConvert) {
+    return op.pc == prev.pc + kInsnSize && before == prev.next && before->in_edges().empty() &&
+           insns.size() == 1 && (prev.IsWidening() ? op.IsWidening() : op.kind == prev.kind);
+  }
+  if (op.kind != prev.kind || op.lanes != prev.lanes ||
+      op.rd.has_value() != prev.rd.has_value() || (written & ((1u << op.rn) | (1u << op.rm)))) {
+    return false;
+  }
+  auto boundary = std::prev(insns.end());  // Branch to op.entry.
+  if (op.pc != prev.pc + kInsnSize) {
+    // FCMP, integer CSEL (including CSET), FCMP. The select consumes
+    // NZCV without touching the FP inputs. Reject entry at either gap.
+    if (op.rd || !op.follows_integer_select || op.pc != prev.pc + 2 * kInsnSize ||
+        before != prev.next || !before->in_edges().empty()) {
+      return false;
+    }
+    auto* select = FindInsnPosition(prev.pc + kInsnSize);
+    if (!select || select->first != before || !select->second) return false;
+    boundary = *select->second;
+  }
+  // A jump to the next guest instruction splits off the preceding store.
+  if (boundary == insns.begin()) return false;
+  const auto* store = *std::prev(boundary);
+  auto dest = prev.StoreOffset();
+  return dest && builder_.ir()->IsCPUStatePut(store) &&
+         x86_64::AsMachineInsnX86_64(store)->disp() == *dest;
+}
+
+void HeavyOptimizerFrontend::EmitFpChecks() {
+  auto* ir = builder_.ir();
+  auto pending = std::span<const FpCheck>(fp_checks_);
+  while (!pending.empty()) {
+    const auto& head = pending.front();
+    uint32_t written = head.WrittenVReg();
+    size_t n = 1;
+    while (n < pending.size() && n < 8 && CanShareFpCheck(pending[n - 1], pending[n], written)) {
+      written |= pending[n++].WrittenVReg();
+    }
+    auto run = pending.first(n);
+    builder_.StartBasicBlock(head.entry);
+    if (head.IsWidening()) {
+      EmitHalfWidening(run);
+    } else if (head.kind == FpCheckKind::kConvert) {
+      EmitLaneConversions(run);
+    } else {
+      EmitInputCheck(run, TestFpcr(1 << 24));
+    }
+    // Preserve the original fallthroughs. MergeBasicBlocks removes the
+    // empty checks without changing any direct branch target.
+    for (const auto& op : run.subspan(1)) {
+      builder_.StartBasicBlock(op.entry);
+      ir->AddEdge(op.entry, op.next);
+      builder_.Gen<berberis::Branch>(op.next);
+    }
+    pending = pending.subspan(n);
+  }
+}
+
+// Keep IDC out of the NZCV computation, which the compare fuser can
+// move or repeat. FCCMP needs the check only on the taken path.
+void HeavyOptimizerFrontend::CheckConditionalFpInputs(uint8_t rn, uint8_t rm, bool is_double) {
+  auto* next = builder_.ir()->NewBasicBlock();
+  const auto kind = is_double ? FpCheckKind::kInputD : FpCheckKind::kInputS;
+  const FpCheck op{GetInsnAddr(), builder_.bb(), next, kind, std::nullopt, rn, rm, 1};
+  // Test in memory on the taken path. Neither the condition nor the
+  // register holding FPCR has to stay live across the other path.
+  Register flags = std::get<0>(Gen<x86_64::TestlOpImm>(
+      {.base = x86_64::kMachineRegRBP, .disp = offsetof(ThreadState, cpu.cached_fpcr)}, 1 << 24));
+  EmitInputCheck({&op, 1}, flags);
+  builder_.StartBasicBlock(next);
+}
+
+// Read and commit one conversion at a time in both paths. Holding all
+// inputs live across the FZ branch forces spills even for ordinary values.
+void HeavyOptimizerFrontend::EmitLaneConversions(std::span<const FpCheck> ops) {
+  auto* ir = builder_.ir();
+  auto* done = ops.front().next;
+  auto* normal = ir->NewBasicBlock();
+  auto* flush = ir->NewBasicBlock();
+  flush->MarkAsCold();
+  auto flags = TestFpcr(1 << 24);
+  ir->AddEdge(builder_.bb(), flush);
+  ir->AddEdge(builder_.bb(), normal);
+  builder_.Gen<CondBranch>(x86_64::Assembler::Condition::kNotZero, flush, normal, flags);
+
+  auto convert = [&](bool fz) {
+    auto bias = fz ? LoadFpSubnormalBias(false) : no_register;
+    auto any = no_register;
+    for (const auto& op : ops) {
+      auto input = GetVRegVector(op.rn, true);
+      if (op.lanes != 4) {
+        auto clean = AllocTempSimdReg();
+        EmitScalarToSimd(clean, input, op.lanes == 2);
+        input = clean;
+      }
+      if (fz) {
+        // An already sticky IDC cannot suppress flushing a later operand.
+        auto tiny = FpSubnormalMask(input, false, bias);
+        if (any == no_register) {
+          any = CopySimd(FpRegister{tiny}).machine_reg();
+        } else {
+          GenRaw<x86_64::PorXRegXReg>(any, tiny);
+        }
+        GenRaw<x86_64::PandnXRegXReg>(tiny, input.machine_reg());
+        input = FpRegister{tiny};
+      }
+      auto result = EmitFcvtIntegerLanes(input, op.is_unsigned, op.rounding, op.fbits);
+      builder_.GenSetSimd<16>(GetVRegOffset(*op.rd), result.machine_reg());
+    }
+    return any;
+  };
+
+  builder_.StartBasicBlock(normal);
+  convert(false);
+  ir->AddEdge(normal, done);
+  builder_.Gen<berberis::Branch>(done);
+
+  builder_.StartBasicBlock(flush);
+  auto any = convert(true);
+  Register mask = std::get<0>(Gen<x86_64::MovmskpsRegXReg>(any));
+  Register active = std::get<0>(Gen<x86_64::TestlRegReg>(mask, mask));
+  FinishIdcCheck(x86_64::Assembler::Condition::kNotZero, active, done);
+}
+
+void HeavyOptimizerFrontend::EmitInputCheck(std::span<const FpCheck> ops, Register fz_test) {
+  auto* ir = builder_.ir();
+  auto* next = ops.front().next;
+  auto* check = ir->NewBasicBlock();
   check->MarkAsCold();
-  Register flags = TestFpcr(1 << 24);
   ir->AddEdge(builder_.bb(), check);
   ir->AddEdge(builder_.bb(), next);
-  builder_.Gen<CondBranch>(x86_64::Assembler::Condition::kNotZero, check, next, flags);
+  builder_.Gen<CondBranch>(x86_64::Assembler::Condition::kNotZero, check, next, fz_test);
   builder_.StartBasicBlock(check);
   SkipIfIdcSet(next);
-  auto a = GetVRegVector(rn, true);
-  // Two narrow operands fit in one test. MOVMSK ignores unused bits.
-  const bool pack = rn != rm && lanes * (is_double ? 8 : 4) <= 8;
-  if (pack) {
-    auto b = GetVRegVector(rm, true);
-    if (!is_double && lanes == 1) {
-      GenRaw<x86_64::PunpckldqXRegXReg>(a.machine_reg(), b.machine_reg());
-    } else {
-      GenRaw<x86_64::PunpcklqdqXRegXReg>(a.machine_reg(), b.machine_reg());
+  const bool is_double = ops.front().kind == FpCheckKind::kInputD ||
+                         ops.front().kind == FpCheckKind::kToGprD;
+  const int lanes = ops.front().lanes;
+  uint32_t sources = 0;
+  for (const auto& op : ops) sources |= (1u << op.rn) | (1u << op.rm);
+  auto take = [&] {
+    auto reg = std::countr_zero(sources);
+    sources &= sources - 1;
+    return GetVRegVector(reg, true);
+  };
+  // Combine only already classified masks. Narrow inputs may share an XMM
+  // register. Duplicate the last input to keep unused lanes out of the test.
+  const bool pack = lanes * (is_double ? 8 : 4) <= 8 && !std::has_single_bit(sources);
+  auto read = [&] {
+    auto a = take();
+    if (pack) {
+      auto b = sources ? take() : a;
+      if (!is_double && lanes == 1) {
+        GenRaw<x86_64::PunpckldqXRegXReg>(a.machine_reg(), b.machine_reg());
+      } else {
+        GenRaw<x86_64::PunpcklqdqXRegXReg>(a.machine_reg(), b.machine_reg());
+      }
     }
-    lanes *= 2;
+    return a;
+  };
+  auto bias = LoadFpSubnormalBias(is_double);
+  MachineReg any = no_register;
+  while (sources) {
+    auto a = read();
+    std::optional<FpRegister> b;
+    if (sources) b = read();
+    auto tiny = FpSubnormalMask(a, is_double, bias, b);
+    if (any == no_register) {
+      any = tiny;
+    } else {
+      GenRaw<x86_64::PorXRegXReg>(any, tiny);
+    }
   }
-  std::optional<FpRegister> other;
-  if (rn != rm && !pack) other = GetVRegVector(rm, true);
-  auto any = FpSubnormalMask(a, is_double, other);
   Register mask = is_double ? std::get<0>(Gen<x86_64::MovmskpdRegXReg>(any))
                             : std::get<0>(Gen<x86_64::MovmskpsRegXReg>(any));
-  Register active = std::get<0>(Gen<x86_64::TestlRegImm>(mask, (1 << lanes) - 1));
+  const int count = pack ? 2 * lanes : lanes;
+  Register active = std::get<0>(Gen<x86_64::TestlRegImm>(mask, (1 << count) - 1));
   FinishIdcCheck(x86_64::Assembler::Condition::kNotZero, active, next);
-  builder_.StartBasicBlock(next);
 }
 
 void HeavyOptimizerFrontend::EmitFpCompare(FpRegister n,
@@ -2069,7 +2276,11 @@ void HeavyOptimizerFrontend::FpCompare(const Decoder::FpCompareArgs& args) {
   }
   const bool is_double = (args.ftype == 0b01);
 
-  RecordFpInputDenormals(args.rn, args.with_zero ? args.rn : args.rm, is_double, 1);
+  DeferFpCheck(is_double ? FpCheckKind::kInputD : FpCheckKind::kInputS,
+               std::nullopt,
+               args.rn,
+               args.with_zero ? args.rn : args.rm,
+               1);
   FpRegister n = GetVRegScalar(args.rn, is_double);
   FpRegister m = args.with_zero ? no_fp_register : GetVRegScalar(args.rm, is_double);
   EmitFpCompare(n, m, is_double, args.signal_nans);
@@ -2113,7 +2324,7 @@ void HeavyOptimizerFrontend::FpConditionalCompare(
 
   auto emit_compare_path = [&]() {
     if (is_half) return EmitHalfCompare(args.rn, args.rm, /*with_zero=*/false, args.signal_nans);
-    RecordFpInputDenormals(args.rn, args.rm, is_double, 1);
+    CheckConditionalFpInputs(args.rn, args.rm, is_double);
     FpRegister xmm_n = GetVRegScalar(args.rn, is_double);
     FpRegister xmm_m = GetVRegScalar(args.rm, is_double);
     EmitFpCompare(xmm_n, xmm_m, is_double, args.signal_nans);
@@ -2322,23 +2533,28 @@ void HeavyOptimizerFrontend::EmitFcvtInteger(const Decoder::FpIntConvArgs& args,
     builder_.Gen<CondBranch>(cond, taken, other, flags);
   };
 
-  FpRegister src = GetVRegScalar(args.rn, is_double);
-  auto bits = [&] {
-    return is_double ? std::get<0>(Gen<x86_64::MovqRegXReg>(src.machine_reg()))
-                     : std::get<0>(Gen<x86_64::MovdRegXReg>(src.machine_reg()));
-  };
   // CVTT handles signed truncation directly. For other rounding modes
   // only D -> W can still have a fraction at overflow. Test that case
   // first, or ROUND would set IXC for an invalid conversion.
   const bool use_sentinel = !is_unsigned && !fbits &&
                             (mode == FcvtRound::kZero || !is_double || wide);
-  auto* special = ir->NewBasicBlock();
-  auto* direct = ir->NewBasicBlock();
-  special->MarkAsCold();
-  Register raw = no_register;
   if (use_sentinel) {
-    branch(Cond::kNotZero, TestFpcr(1 << 24), special, direct);
-  } else {
+    // DAZ supplies signed zero to ROUND and CVTT. Check the original
+    // bits for IDC before any scalar operation can change the input.
+    auto kind = dest_to_simd ? (is_double ? FpCheckKind::kInputD : FpCheckKind::kInputS)
+                             : (is_double ? FpCheckKind::kToGprD : FpCheckKind::kToGprS);
+    DeferFpCheck(kind, args.rd, args.rn, args.rn, 1);
+  }
+  FpRegister src = GetVRegScalar(args.rn, is_double);
+  auto bits = [&] {
+    return is_double ? std::get<0>(Gen<x86_64::MovqRegXReg>(src.machine_reg()))
+                     : std::get<0>(Gen<x86_64::MovdRegXReg>(src.machine_reg()));
+  };
+  Register raw = no_register;
+  if (!use_sentinel) {
+    auto* special = ir->NewBasicBlock();
+    auto* direct = ir->NewBasicBlock();
+    special->MarkAsCold();
     raw = bits();
     Register top = Copy(raw);
     if (is_double) top = std::get<0>(GenInPlace<x86_64::ShrqRegImm>(top, int8_t{32}));
@@ -2348,33 +2564,18 @@ void HeavyOptimizerFrontend::EmitFcvtInteger(const Decoder::FpIntConvArgs& args,
     Register range = std::get<0>(GenInPlace<x86_64::SublRegImm>(top, first));
     branch(Cond::kAboveEqual, std::get<0>(Gen<x86_64::CmplRegImm>(range, end - first)),
            special, direct);
-  }
 
-  builder_.StartBasicBlock(special);
-  if (use_sentinel) {
-    SkipIfIdcSet(direct);
-    raw = bits();
-  }
-  // Adding the encoding to itself puts the sign in CF and leaves twice
-  // the magnitude, so a single unsigned comparison covers both bounds.
-  Register limit = no_register;
-  Register negative = no_register;
-  if (!use_sentinel) {
-    limit = twice(limits.positive);
-    negative = twice(limits.negative);
-  }
-  auto [magnitude, sign] = is_double ? GenInPlace<x86_64::AddqRegReg>(Copy(raw), raw)
-                                     : GenInPlace<x86_64::AddlRegReg>(Copy(raw), raw);
-  if (!use_sentinel) GenRaw<x86_64::CmovqRegReg>(Cond::kBelow, limit, negative, sign);
-
-  // DAZ consumes a subnormal but does not set the guest IDC bit.
-  Register adjusted = std::get<0>(GenInPlace<x86_64::SubqRegImm>(Copy(magnitude), 1));
-  Register subnormal = std::get<0>(
-      Gen<x86_64::CmpqRegReg>(adjusted, GetImm((uint64_t{2} << fraction) - 1)));
-  if (use_sentinel) {
-    // DAZ already supplies signed zero to ROUND and CVTT.
-    FinishIdcCheck(Cond::kBelow, subnormal, direct);
-  } else {
+    builder_.StartBasicBlock(special);
+    // Adding the encoding to itself puts the sign in CF and leaves twice
+    // the magnitude, so a single unsigned comparison covers both bounds.
+    Register limit = twice(limits.positive);
+    Register negative = twice(limits.negative);
+    auto [magnitude, sign] = is_double ? GenInPlace<x86_64::AddqRegReg>(Copy(raw), raw)
+                                       : GenInPlace<x86_64::AddlRegReg>(Copy(raw), raw);
+    GenRaw<x86_64::CmovqRegReg>(Cond::kBelow, limit, negative, sign);
+    Register adjusted = std::get<0>(GenInPlace<x86_64::SubqRegImm>(Copy(magnitude), 1));
+    Register subnormal = std::get<0>(
+        Gen<x86_64::CmpqRegReg>(adjusted, GetImm((uint64_t{2} << fraction) - 1)));
     auto* flush = ir->NewBasicBlock();
     flush->MarkAsCold();
     auto* tiny = ir->NewBasicBlock();
@@ -2423,9 +2624,9 @@ void HeavyOptimizerFrontend::EmitFcvtInteger(const Decoder::FpIntConvArgs& args,
     builder_.StartBasicBlock(flush);
     AccumulateFpExceptions(GetImm(1 << 7));
     finish(GetImm(0));
+    builder_.StartBasicBlock(direct);
   }
 
-  builder_.StartBasicBlock(direct);
   const auto x = src.machine_reg();
   if (fbits) {
     Register scale = GetImm(uint64_t{bias + fbits} << fraction);
@@ -3962,6 +4163,7 @@ void HeavyOptimizerFrontend::Finalize(GuestAddr stop_pc) {
   }
 
   ResolveJumps();
+  EmitFpChecks();
   CombineExactQc();
   ReuseShaStates();
   if (!fp_compares_.empty()) {
@@ -6112,19 +6314,17 @@ void HeavyOptimizerFrontend::EmitBfcvt(uint32_t args) {
   builder_.GenSetSimd<16>(GetVRegOffset(rd), result[0]);
 }
 
-// Only explicit half widening uses AHP. Arithmetic follows its own
-// rules for FP16 operands. The caller has selected the active halves.
-HeavyOptimizerFrontend::FpRegister HeavyOptimizerFrontend::EmitFcvtFromHalf(FpRegister src) {
+// The control bits cannot change during consecutive FCVT or FCVTL
+// instructions. Keep the reads and writes in guest order inside each path
+// so an in-place result can be the next source, including its upper half.
+void HeavyOptimizerFrontend::EmitHalfWidening(std::span<const FpCheck> ops) {
   using Cond = x86_64::Assembler::Condition;
-  // F16C accepts a distinct source. Only AHP needs to change the input bits.
-  FpRegister result = AllocTempSimdReg();
-  const auto x = result.machine_reg();
   auto* ir = builder_.ir();
   auto* standard = ir->NewBasicBlock();
   auto* special = ir->NewBasicBlock();
   auto* alternative = ir->NewBasicBlock();
   auto* canonical = ir->NewBasicBlock();
-  auto* done = ir->NewBasicBlock();
+  auto* done = ops.front().next;
   special->MarkAsCold();
   alternative->MarkAsCold();
   canonical->MarkAsCold();
@@ -6134,58 +6334,82 @@ HeavyOptimizerFrontend::FpRegister HeavyOptimizerFrontend::EmitFcvtFromHalf(FpRe
     ir->AddEdge(builder_.bb(), other);
     builder_.Gen<CondBranch>(cond, taken, other, flags);
   };
-  auto finish = [&] {
+  auto emit = [&](auto convert) {
+    MachineReg low_half = no_register;
+    for (const auto& op : ops) {
+      auto src = GetVRegVector(op.rn, true).machine_reg();
+      if (op.kind == FpCheckKind::kHalfHigh) {
+        GenRaw<x86_64::PsrldqXRegImm>(src, int8_t{8});
+      } else if (op.kind != FpCheckKind::kHalfLow) {
+        // F16C always examines four halfwords. Clear all but lane zero
+        // even when a preceding full-width write has been forwarded.
+        if (low_half == no_register) {
+          low_half = AllocTempSimdReg().machine_reg();
+          auto mask = std::get<0>(Gen<x86_64::MovlRegImm>(0xffff));
+          GenRaw<x86_64::MovdXRegReg>(low_half, mask);
+        }
+        GenRaw<x86_64::PandXRegXReg>(src, low_half);
+      }
+      auto x = AllocTempSimdReg().machine_reg();
+      convert(x, src);
+      if (op.kind == FpCheckKind::kHalfToD) {
+        // Lane 1 is +0 on all three paths. Convert both lanes so the high
+        // 64 bits are defined regardless of the previous destination.
+        x = std::get<0>(Gen<x86_64::Cvtps2pdXRegXReg>(x));
+      }
+      builder_.GenSetSimd<16>(GetVRegOffset(*op.rd), x);
+    }
     ir->AddEdge(builder_.bb(), done);
     builder_.Gen<berberis::Branch>(done);
   };
   test(half_convert::kAhp | half_convert::kDn, Cond::kNotZero, special, standard);
   builder_.StartBasicBlock(standard);
-  GenRaw<x86_64::Vcvtph2psXRegXReg>(x, src.machine_reg())->set_has_side_effects();
-  finish();
+  emit([&](MachineReg x, MachineReg src) {
+    GenRaw<x86_64::Vcvtph2psXRegXReg>(x, src)->set_has_side_effects();
+  });
 
   builder_.StartBasicBlock(special);
   using Masks = half_convert::WidenMasks;
-  Register base = GetImm(reinterpret_cast<uintptr_t>(&half_convert::kWidenMasks));
+  auto base = std::get<0>(Gen<x86_64::MovqRegImm>(
+      reinterpret_cast<uintptr_t>(&half_convert::kWidenMasks)));
   auto load = [&](int32_t offset) {
     return std::get<0>(Gen<x86_64::MovdqaXRegOp>({.base = base, .disp = offset}));
   };
   test(half_convert::kAhp, Cond::kZero, canonical, alternative);
 
-  // Exponent 31 denotes a finite number under AHP, including with DN
-  // set. Adjust it before F16C, then restore one binary32 exponent unit.
   builder_.StartBasicBlock(alternative);
-  auto mask = CopySimd(src).machine_reg();
-  auto exponent = load(offsetof(Masks, exponent));
-  GenRaw<x86_64::PandXRegXReg>(mask, exponent);
-  GenRaw<x86_64::PcmpeqwXRegXReg>(mask, exponent);
-  GenRaw<x86_64::PandXRegOp>(mask, {.base = base, .disp = offsetof(Masks, step)});
-  GenRaw<x86_64::MovdqaXRegXReg>(x, src.machine_reg());
-  GenRaw<x86_64::PxorXRegXReg>(x, mask);
-  GenRaw<x86_64::Vcvtph2psXRegXReg>(x, x);
-  // Bit 10 becomes bit 23. Its duplicate in bit 26 shifts out.
-  GenRaw<x86_64::PunpcklwdXRegXReg>(mask, mask);
-  GenRaw<x86_64::PslldXRegImm>(mask, int8_t{13});
-  GenRaw<x86_64::PadddXRegXReg>(x, mask);
-  finish();
+  auto high_bit = load(offsetof(Masks, high_bit));
+  emit([&](MachineReg x, MachineReg src) {
+    // AHP treats exponent 31 as finite. Subtract 8 from exponents 16..31
+    // so F16C sees only finite inputs, leaving zeros and subnormals alone.
+    auto delta = CopySimd(FpRegister{src}).machine_reg();
+    GenRaw<x86_64::PandXRegXReg>(delta, high_bit);
+    GenRaw<x86_64::PsrlwXRegImm>(delta, int8_t{1});
+    GenRaw<x86_64::MovdqaXRegXReg>(x, src);
+    GenRaw<x86_64::PsubwXRegXReg>(x, delta);
+    GenRaw<x86_64::Vcvtph2psXRegXReg>(x, x);
+    // Restore the exponent in the single. Bit 13 moves to bit 26.
+    GenRaw<x86_64::PunpcklwdXRegXReg>(delta, delta);
+    GenRaw<x86_64::PslldXRegImm>(delta, int8_t{13});
+    GenRaw<x86_64::PadddXRegXReg>(x, delta);
+  });
 
   builder_.StartBasicBlock(canonical);
-  // Quiet signaling NaNs with F16C before replacing the payload.
-  GenRaw<x86_64::Vcvtph2psXRegXReg>(x, src.machine_reg())->set_has_side_effects();
-  auto nan = CopySimd(result).machine_reg();
   auto positive = load(offsetof(Masks, nan));
-  GenRaw<x86_64::CmpunordpsXRegXReg>(nan, x);
-  if (host_platform::kHasAVX) {
-    GenRaw<x86_64::VblendvpsXRegXRegXRegXReg>(x, x, positive, nan);
-  } else {
-    GenRaw<x86_64::PxorXRegXReg>(x, positive);
-    GenRaw<x86_64::PandnXRegXReg>(nan, x);
-    GenRaw<x86_64::PxorXRegXReg>(nan, positive);
-    GenRaw<x86_64::MovdqaXRegXReg>(x, nan);
-  }
-  finish();
-
-  builder_.StartBasicBlock(done);
-  return result;
+  emit([&](MachineReg x, MachineReg src) {
+    // Quiet signaling NaNs with F16C before replacing the payload.
+    GenRaw<x86_64::Vcvtph2psXRegXReg>(x, src)->set_has_side_effects();
+    auto nan = CopySimd(FpRegister{x}).machine_reg();
+    GenRaw<x86_64::CmpunordpsXRegXReg>(nan, x);
+    if (host_platform::kHasAVX) {
+      GenRaw<x86_64::VblendvpsXRegXRegXRegXReg>(x, x, positive, nan);
+    } else {
+      GenRaw<x86_64::PxorXRegXReg>(x, positive);
+      GenRaw<x86_64::PandnXRegXReg>(nan, x);
+      GenRaw<x86_64::PxorXRegXReg>(nan, positive);
+      GenRaw<x86_64::MovdqaXRegXReg>(x, nan);
+    }
+  });
 }
 
 // FMOV(reg) / FABS / FNEG for FP32 (ftype=00) and FP64 (ftype=01). These are
@@ -6235,14 +6459,9 @@ void HeavyOptimizerFrontend::FpDataProc1(const Decoder::FpDataProc1Args& args) {
     }
     if (args.opcode == 0b000100 || args.opcode == 0b000101) {
       // FCVT Sd,Hn (widen half->single) / FCVT Dd,Hn (->double).
-      FpRegister w = EmitFcvtFromHalf(GetScalarHalf(args.rn));
-      if (args.opcode == 0b000101) {
-        FpRegister d = AllocZeroedSimdReg();
-        GenRaw<x86_64::Cvtss2sdXRegXReg>(d.machine_reg(), w.machine_reg());
-        SetVRegScalar(args.rd, d, /*is_double=*/true);
-      } else {
-        SetVRegScalar(args.rd, w, /*is_double=*/false);
-      }
+      DeferFpCheck(args.opcode == 0b000101 ? FpCheckKind::kHalfToD : FpCheckKind::kHalfToS,
+                   args.rd,
+                   args.rn);
       return;
     }
     // FRINT{N,P,M,Z,A,X,I} Hd,Hn.
@@ -8690,7 +8909,11 @@ void HeavyOptimizerFrontend::AdvSimdThreeSameLowering(const Decoder::AdvSimdThre
     const bool is_eq = (args.opcode == Op::kFcmeqV);
     const bool is_ge = (args.opcode == Op::kFcmgeV || args.opcode == Op::kFacgeV);
     const bool is_abs = (args.opcode == Op::kFacgeV || args.opcode == Op::kFacgtV);
-    RecordFpInputDenormals(args.rn, args.rm, is_double, is_double || !args.q ? 2 : 4);
+    DeferFpCheck(is_double ? FpCheckKind::kInputD : FpCheckKind::kInputS,
+                 args.rd,
+                 args.rn,
+                 args.rm,
+                 is_double || !args.q ? 2 : 4);
     // Ignore both unused source halves before a packed comparison.
     FpRegister xn = GetVRegVector(args.rn, args.q);
     FpRegister xm = GetVRegVector(args.rm, args.q);
@@ -8731,8 +8954,9 @@ void HeavyOptimizerFrontend::AdvSimdThreeSameLowering(const Decoder::AdvSimdThre
       }
       result = xm;
     }
-    // Q=0 (.2S) zeroes Vd[127:64] via SetVRegFull's D-form merge.
-    SetVRegFull(args.rd, result, args.q);
+    // Both .2S operands have zero upper lanes. Strict comparisons already
+    // produce zero there; equality and greater-or-equal still need MOVQ.
+    SetVRegFull(args.rd, result, args.q || (!is_eq && !is_ge));
     return;
   }
 
@@ -9003,6 +9227,13 @@ void HeavyOptimizerFrontend::AdvSimdThreeSameLowering(const Decoder::AdvSimdThre
     if (args.is_fp16 || !host_platform::kHasFMA || (is_double && !args.q)) {  // .1D is reserved.
       UndefinedReturningVoid();
       return;
+    }
+    if (args.opcode == Decoder::AdvSimdThreeSameOpcode::kFrecpsV) {
+      DeferFpCheck(is_double ? FpCheckKind::kInputD : FpCheckKind::kInputS,
+                   args.rd,
+                   args.rn,
+                   args.rm,
+                   is_double || !args.q ? 2 : 4);
     }
     FpRegister result = EmitFpStep(args.rn,
                                    args.rm,
@@ -11135,7 +11366,8 @@ HeavyOptimizerFrontend::FpRegister HeavyOptimizerFrontend::EmitFcvtzsLanes(FpReg
 HeavyOptimizerFrontend::FpRegister HeavyOptimizerFrontend::EmitFcvtzuLanes(
     FpRegister input, FcvtRound mode, unsigned fbits) {
   using Table = FcvtLaneFactors;
-  Register base = GetImm(reinterpret_cast<uintptr_t>(&GetFcvtLaneFactors(fbits, mode)));
+  auto base = std::get<0>(Gen<x86_64::MovqRegImm>(
+      reinterpret_cast<uintptr_t>(&GetFcvtLaneFactors(fbits, mode))));
   auto load = [&](int32_t disp) {
     return std::get<0>(Gen<x86_64::MovdqaXRegOp>({.base = base, .disp = disp}));
   };
@@ -11169,40 +11401,18 @@ HeavyOptimizerFrontend::FpRegister HeavyOptimizerFrontend::EmitFcvtzuLanes(
   return FpRegister{zero};
 }
 
-// The caller has cleared inactive lanes. Detect subnormal inputs from
-// their original bits before DAZ hides them, including negative fractions
-// below the unsigned floor boundary.
+// The caller clears inactive lanes and flushes subnormals before checking
+// the unsigned lower bound, including negative inputs rounded toward -inf.
 HeavyOptimizerFrontend::FpRegister HeavyOptimizerFrontend::EmitFcvtIntegerLanes(
     FpRegister input, bool is_unsigned, FcvtRound mode, unsigned fbits) {
-  using Cond = x86_64::Assembler::Condition;
-  auto* ir = builder_.ir();
-  auto* check = ir->NewBasicBlock();
-  auto* normal = ir->NewBasicBlock();
-  check->MarkAsCold();
-  Register flags = TestFpcr(1 << 24);
-  ir->AddEdge(builder_.bb(), check);
-  ir->AddEdge(builder_.bb(), normal);
-  builder_.Gen<CondBranch>(Cond::kNotZero, check, normal, flags);
-  builder_.StartBasicBlock(check);
-  const auto x = input.machine_reg();
-  auto tiny = FpSubnormalMask(input, false);
-  // Raw-bit conversions still need signed subnormals cleared even when
-  // IDC was already set. Only a nonempty mask carries into IDC.
-  Register mask = std::get<0>(Gen<x86_64::MovmskpsRegXReg>(tiny));
-  Register carry = std::get<0>(GenInPlace<x86_64::AddlRegImm>(mask, 127));
-  AccumulateFpExceptions(std::get<0>(GenInPlace<x86_64::AndlRegImm>(carry, 1 << 7)));
-  GenRaw<x86_64::PandnXRegXReg>(tiny, x);
-  GenRaw<x86_64::MovdqaXRegXReg>(x, tiny);
-  ir->AddEdge(builder_.bb(), normal);
-  builder_.Gen<berberis::Branch>(normal);
-
-  builder_.StartBasicBlock(normal);
   if (is_unsigned) return EmitFcvtzuLanes(input, mode, fbits);
+  const auto x = input.machine_reg();
   if (fbits) {
     // Mark positive overflow before scaling and keep the negative
     // product within -2^32. CVTT handles [-2^32, -2^31) directly.
     using Table = FcvtLaneFactors;
-    Register base = GetImm(reinterpret_cast<uintptr_t>(&GetFcvtLaneFactors(fbits, mode)));
+    auto base = std::get<0>(Gen<x86_64::MovqRegImm>(
+        reinterpret_cast<uintptr_t>(&GetFcvtLaneFactors(fbits, mode))));
     auto load = [&](int32_t disp) {
       return std::get<0>(Gen<x86_64::MovdqaXRegOp>({.base = base, .disp = disp}));
     };
@@ -11703,7 +11913,11 @@ void HeavyOptimizerFrontend::AdvSimdTwoRegMiscLowering(const Decoder::AdvSimdTwo
         UndefinedReturningVoid();
         return;
       }
-      RecordFpInputDenormals(args.rn, args.rn, is_double, is_double || !args.q ? 2 : 4);
+      DeferFpCheck(is_double ? FpCheckKind::kInputD : FpCheckKind::kInputS,
+                   args.rd,
+                   args.rn,
+                   args.rn,
+                   is_double || !args.q ? 2 : 4);
       FpRegister xn = GetVRegVector(args.rn, args.q);
       FpRegister xz = AllocZeroedSimdReg();
       using Op = Decoder::AdvSimdTwoRegMiscOpcode;
@@ -11747,7 +11961,9 @@ void HeavyOptimizerFrontend::AdvSimdTwoRegMiscLowering(const Decoder::AdvSimdTwo
           UndefinedReturningVoid();
           return;
       }
-      SetVRegFull(args.rd, res, args.q);
+      // The inactive lanes compare zero with zero.
+      const bool strict = args.opcode == Op::kFcmgtZero || args.opcode == Op::kFcmltZero;
+      SetVRegFull(args.rd, res, args.q || strict);
       return;
     }
 
@@ -12593,9 +12809,7 @@ void HeavyOptimizerFrontend::AdvSimdTwoRegMiscLowering(const Decoder::AdvSimdTwo
         UndefinedReturningVoid();
         return;
       }
-      auto x = GetVRegVector(args.rn, args.q);
-      SetVRegFull(args.rd, EmitFcvtIntegerLanes(x, args.u, FcvtVectorRound(args.opcode)),
-                  /*q=*/true);
+      DeferLaneConversion(args.rd, args.rn, args.q ? 4 : 2, args.u, FcvtVectorRound(args.opcode));
       return;
     }
 
@@ -12989,19 +13203,18 @@ void HeavyOptimizerFrontend::AdvSimdTwoRegMiscLowering(const Decoder::AdvSimdTwo
         UndefinedReturningVoid();
         return;
       }
+      if (from_half) {
+        DeferFpCheck(args.q ? FpCheckKind::kHalfHigh : FpCheckKind::kHalfLow, args.rd, args.rn);
+        return;
+      }
       FpRegister xn = AllocTempSimdReg();
       builder_.GenGetSimd<16>(xn.machine_reg(), vn_off);
       if (args.q) {
         GenRaw<x86_64::PsrldqXRegImm>(xn.machine_reg(), int8_t{8});
       }
-      if (from_half) {
-        auto widened = EmitFcvtFromHalf(xn);
-        builder_.GenSetSimd<16>(GetVRegOffset(args.rd), widened.machine_reg());
-      } else {
-        FpRegister res = AllocTempSimdReg();
-        GenRaw<x86_64::Cvtps2pdXRegXReg>(res.machine_reg(), xn.machine_reg());
-        builder_.GenSetSimd<16>(GetVRegOffset(args.rd), res.machine_reg());
-      }
+      FpRegister res = AllocTempSimdReg();
+      GenRaw<x86_64::Cvtps2pdXRegXReg>(res.machine_reg(), xn.machine_reg());
+      builder_.GenSetSimd<16>(GetVRegOffset(args.rd), res.machine_reg());
       return;
     }
 
@@ -13815,6 +14028,13 @@ void HeavyOptimizerFrontend::AdvSimdScalarThreeSame(const Decoder::AdvSimdScalar
     }
     const bool is_double = (args.size != 0);
     if (args.opcode == ScOp::kFrecps || args.opcode == ScOp::kFrsqrts) {
+      if (args.opcode == ScOp::kFrecps) {
+        DeferFpCheck(is_double ? FpCheckKind::kInputD : FpCheckKind::kInputS,
+                     args.rd,
+                     args.rn,
+                     args.rm,
+                     1);
+      }
       FpRegister result = EmitFpStep(
           args.rn, args.rm, is_double, /*is_scalar=*/true, args.opcode == ScOp::kFrsqrts);
       if (args.opcode == ScOp::kFrecps) {
@@ -14284,6 +14504,12 @@ void HeavyOptimizerFrontend::AdvSimdShiftByImm(const Decoder::AdvSimdShiftImmArg
       }
       using Op = Decoder::AdvSimdShiftImmOpcode;
       const uint32_t fbits = 64 - immh_immb;
+      if (args.opcode == Op::kFcvtzsFixed || args.opcode == Op::kFcvtzuFixed) {
+        const int lanes = args.scalar ? 1 : (args.q ? 4 : 2);
+        DeferLaneConversion(args.rd, args.rn, lanes,
+                            args.opcode == Op::kFcvtzuFixed, FcvtRound::kZero, fbits);
+        return;
+      }
       FpRegister x;
       if (args.scalar) {
         x = AllocTempSimdReg();
@@ -14292,19 +14518,14 @@ void HeavyOptimizerFrontend::AdvSimdShiftByImm(const Decoder::AdvSimdShiftImmArg
         x = GetVRegVector(args.rn, args.q);
       }
       FpRegister result;
-      if (args.opcode == Op::kFcvtzsFixed || args.opcode == Op::kFcvtzuFixed) {
-        result = EmitFcvtIntegerLanes(
-            x, args.opcode == Op::kFcvtzuFixed, FcvtRound::kZero, fbits);
+      if (args.opcode == Op::kUcvtfFixed) {
+        result = EmitUcvtfLanes(x);
       } else {
-        if (args.opcode == Op::kUcvtfFixed) {
-          result = EmitUcvtfLanes(x);
-        } else {
-          result = AllocTempSimdReg();
-          GenRaw<x86_64::Cvtdq2psXRegXReg>(result.machine_reg(), x.machine_reg());
-        }
-        GenRaw<x86_64::MulpsXRegXReg>(result.machine_reg(),
-                                      EmitSplat32((127 - fbits) << 23).machine_reg());
+        result = AllocTempSimdReg();
+        GenRaw<x86_64::Cvtdq2psXRegXReg>(result.machine_reg(), x.machine_reg());
       }
+      GenRaw<x86_64::MulpsXRegXReg>(result.machine_reg(),
+                                    EmitSplat32((127 - fbits) << 23).machine_reg());
       SetVRegFull(args.rd, result, /*q=*/true);
       return;
     }
@@ -17696,7 +17917,6 @@ HeavyOptimizerFrontend::FpRegister HeavyOptimizerFrontend::EmitFpStep(uint8_t rn
                                                                       bool is_rsqrt,
                                                                       bool q) {
   const int active = is_scalar ? 1 : (is_double || !q ? 2 : 4);
-  if (!is_rsqrt) RecordFpInputDenormals(rn, rm, is_double, active);
   const void* table = is_double ? (is_rsqrt ? static_cast<const void*>(&kFrsqrtsTable<double>)
                                             : &kFrecpsTable<double>)
                                 : (is_rsqrt ? static_cast<const void*>(&kFrsqrtsTable<float>)
@@ -17825,17 +18045,25 @@ HeavyOptimizerFrontend::FpRegister HeavyOptimizerFrontend::EmitFpStep(uint8_t rn
     if (is_scalar && !is_double) GenRaw<x86_64::PunpckldqXRegXReg>(suspect, m);
     else GenRaw<x86_64::PunpcklqdqXRegXReg>(suspect, m);
   }
-  auto exponent = constant(offsetof(Table, infinity), /*packed=*/true);
-  GenRaw<x86_64::PandXRegXReg>(suspect, exponent);
-  if (rn != rm && !pack) {
-    // Both binary32 and binary64 exponents fit in one nonnegative
-    // halfword after masking. Either input can supply the maximum.
+  // MOVMSK reads only the top halfword of each lane. Shift out its sign:
+  // non-finites start at 0xff00 (S) or 0xffe0 (D). Subtracting the bias
+  // with unsigned saturation leaves bit 15 set exactly for these values.
+  // Combine full vectors before loading the bias to save a live register.
+  GenRaw<x86_64::PsllwXRegImm>(suspect, int8_t{1});
+  const bool full_pair = rn != rm && !pack;
+  if (full_pair && host_platform::kHasSSE4_1) {
     auto second = CopySimd(FpRegister{m}).machine_reg();
-    GenRaw<x86_64::PandXRegXReg>(second, exponent);
-    GenRaw<x86_64::PmaxswXRegXReg>(suspect, second);
+    GenRaw<x86_64::PsllwXRegImm>(second, int8_t{1});
+    GenRaw<x86_64::PmaxuwXRegXReg>(suspect, second);
   }
-  // MOVMSKPD observes only the high dword of each double.
-  GenRaw<x86_64::PcmpeqdXRegXReg>(suspect, exponent);
+  auto bias = constant(offsetof(Table, nonfinite_bias), /*packed=*/true);
+  GenRaw<x86_64::PsubuswXRegXReg>(suspect, bias);
+  if (full_pair && !host_platform::kHasSSE4_1) {
+    auto second = CopySimd(FpRegister{m}).machine_reg();
+    GenRaw<x86_64::PsllwXRegImm>(second, int8_t{1});
+    GenRaw<x86_64::PsubuswXRegXReg>(second, bias);
+    GenRaw<x86_64::PorXRegXReg>(suspect, second);
+  }
   Register mask = is_double ? std::get<0>(Gen<x86_64::MovmskpdRegXReg>(suspect))
                             : std::get<0>(Gen<x86_64::MovmskpsRegXReg>(suspect));
   // Load the minuend after the exponent temporaries die, before either FMA.

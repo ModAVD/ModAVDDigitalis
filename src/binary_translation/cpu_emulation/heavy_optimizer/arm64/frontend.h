@@ -125,6 +125,7 @@ class HeavyOptimizerFrontend {
         is_uncond_branch_(false),
         insn_positions_(machine_ir->arena()),
         exact_qc_(machine_ir->arena()),
+        fp_checks_(machine_ir->arena()),
         forward_targets_(machine_ir->arena()),
         fused_cond_branches_(machine_ir->arena()),
         cond_selects_(machine_ir->arena()),
@@ -1000,7 +1001,53 @@ class HeavyOptimizerFrontend {
     return raw;
   }
 
-  [[nodiscard]] FpRegister EmitFcvtFromHalf(FpRegister src);
+  enum class FpCheckKind {
+    kInputS, kInputD, kToGprS, kToGprD, kConvert, kHalfToS, kHalfToD, kHalfLow, kHalfHigh
+  };
+  struct FpCheck {
+    GuestAddr pc;
+    MachineBasicBlock* entry;
+    MachineBasicBlock* next;
+    FpCheckKind kind;
+    std::optional<uint8_t> rd;  // No destination register for FCMP and FCMPE.
+    uint8_t rn, rm;
+    int lanes;
+    bool follows_integer_select = false;
+    bool is_unsigned = false;
+    FcvtRound rounding = FcvtRound::kZero;
+    int fbits = 0;
+
+    bool ToGpr() const { return kind == FpCheckKind::kToGprS || kind == FpCheckKind::kToGprD; }
+    uint32_t WrittenVReg() const { return rd && !ToGpr() ? 1u << *rd : 0; }
+
+    std::optional<uint32_t> StoreOffset() const {
+      if (!rd) return offsetof(ThreadState, cpu.flags);
+      if (!ToGpr()) return GetVRegOffset(*rd);
+      if (*rd == 31) return std::nullopt;  // WZR/XZR has no store.
+      return GetThreadStateRegOffset(*rd);
+    }
+
+    bool IsWidening() const {
+      return kind == FpCheckKind::kHalfToS || kind == FpCheckKind::kHalfToD ||
+             kind == FpCheckKind::kHalfLow || kind == FpCheckKind::kHalfHigh;
+    }
+  };
+  void DeferFpCheck(FpCheckKind kind,
+                    std::optional<uint8_t> rd,
+                    uint8_t rn,
+                    uint8_t rm = 0,
+                    int lanes = 0);
+  void EmitFpChecks();
+  bool CanShareFpCheck(const FpCheck& prev, const FpCheck& op, uint32_t written);
+  void EmitHalfWidening(std::span<const FpCheck> ops);
+  void EmitInputCheck(std::span<const FpCheck> ops, Register fz_test);
+  void DeferLaneConversion(uint8_t rd,
+                           uint8_t rn,
+                           int lanes,
+                           bool is_unsigned,
+                           FcvtRound mode,
+                           int fbits = 0);
+  void EmitLaneConversions(std::span<const FpCheck> ops);
 
   [[nodiscard]] FpRegister EmitWidenHalfToF32(uint8_t reg) {
     FpRegister raw = GetScalarHalf(reg);
@@ -1293,12 +1340,14 @@ class HeavyOptimizerFrontend {
   void EmitFpNZCV(const ScalarCompare& compare);
   [[nodiscard]] Register TestFpcr(int32_t bits);
   void SkipIfIdcSet(MachineBasicBlock* done);
+  [[nodiscard]] MachineReg LoadFpSubnormalBias(bool is_double);
   [[nodiscard]] MachineReg FpSubnormalMask(FpRegister input,
                                            bool is_double,
+                                           MachineReg bias,
                                            std::optional<FpRegister> other = std::nullopt);
   void FinishIdcCheck(x86_64::Assembler::Condition cond, Register flags, MachineBasicBlock* done);
   void AccumulateFpExceptions(Register bits);
-  void RecordFpInputDenormals(uint8_t rn, uint8_t rm, bool is_double, int lanes);
+  void CheckConditionalFpInputs(uint8_t rn, uint8_t rm, bool is_double);
   void EmitFpCompare(FpRegister n, FpRegister m, bool is_double, bool signal_nans);
   // Lets B.cond, CSEL and FCSEL compare FP operands themselves, and leaves the
   // NZCV store to the places that read cpu.flags (defined in the .cc).
@@ -1450,6 +1499,7 @@ class HeavyOptimizerFrontend {
     MachineInsnList::iterator last;
   };
   ArenaVector<ExactQc> exact_qc_;
+  ArenaVector<FpCheck> fp_checks_;
   // The jump targets that were behind the end of the region at that time.
   ArenaVector<GuestAddr> forward_targets_;
   // Every B.cond of the region that BranchCond fused with its setter.

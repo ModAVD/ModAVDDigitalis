@@ -33,8 +33,7 @@ constexpr uint16_t kSign = 0x8000;
 // Vector constants shared by the two x86 widening paths. Each dword
 // contains two half encodings before conversion and one single after it.
 struct alignas(16) WidenMasks {
-  uint32_t exponent[4] = {0x7c007c00, 0x7c007c00, 0x7c007c00, 0x7c007c00};
-  uint32_t step[4] = {0x04000400, 0x04000400, 0x04000400, 0x04000400};
+  uint32_t high_bit[4] = {0x40004000, 0x40004000, 0x40004000, 0x40004000};
   uint32_t nan[4] = {0x7fc00000, 0x7fc00000, 0x7fc00000, 0x7fc00000};
 };
 
