@@ -6294,21 +6294,20 @@ void HeavyOptimizerFrontend::EmitHalfWidening(std::span<const FpCheck> ops) {
   test(half_convert::kAhp, Cond::kZero, canonical, alternative);
 
   builder_.StartBasicBlock(alternative);
-  auto exponent = load(offsetof(Masks, exponent));
-  auto step = load(offsetof(Masks, step));
+  auto high_bit = load(offsetof(Masks, high_bit));
   emit([&](MachineReg x, MachineReg src) {
-    // Exponent 31 is finite with AHP, including AHP + DN. Lower it by
-    // one before F16C, then restore that exponent unit in the single.
-    auto mask = CopySimd(FpRegister{src}).machine_reg();
-    GenRaw<x86_64::PandXRegXReg>(mask, exponent);
-    GenRaw<x86_64::PcmpeqwXRegXReg>(mask, exponent);
-    GenRaw<x86_64::PandXRegXReg>(mask, step);
+    // AHP treats exponent 31 as finite. Subtract 8 from exponents 16..31
+    // so F16C sees only finite inputs, leaving zeros and subnormals alone.
+    auto delta = CopySimd(FpRegister{src}).machine_reg();
+    GenRaw<x86_64::PandXRegXReg>(delta, high_bit);
+    GenRaw<x86_64::PsrlwXRegImm>(delta, int8_t{1});
     GenRaw<x86_64::MovdqaXRegXReg>(x, src);
-    GenRaw<x86_64::PxorXRegXReg>(x, mask);
+    GenRaw<x86_64::PsubwXRegXReg>(x, delta);
     GenRaw<x86_64::Vcvtph2psXRegXReg>(x, x);
-    GenRaw<x86_64::PunpcklwdXRegXReg>(mask, mask);
-    GenRaw<x86_64::PslldXRegImm>(mask, int8_t{13});
-    GenRaw<x86_64::PadddXRegXReg>(x, mask);
+    // Restore the exponent in the single. Bit 13 moves to bit 26.
+    GenRaw<x86_64::PunpcklwdXRegXReg>(delta, delta);
+    GenRaw<x86_64::PslldXRegImm>(delta, int8_t{13});
+    GenRaw<x86_64::PadddXRegXReg>(x, delta);
   });
 
   builder_.StartBasicBlock(canonical);

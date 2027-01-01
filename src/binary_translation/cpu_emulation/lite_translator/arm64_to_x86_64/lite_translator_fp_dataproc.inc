@@ -193,7 +193,7 @@
   void EmitFcvtFromHalf(SimdRegister x) {
     Register scratch = AllocTempReg();
     SimdRegister mask = AllocTempSimdReg();
-    SimdRegister constant = AllocTempSimdReg();
+    SimdRegister constant = host_platform::kHasAVX ? no_simd_register : AllocTempSimdReg();
     if (!success()) return;
     using Masks = half_convert::WidenMasks;
     auto* standard = as_.MakeLabel();
@@ -211,24 +211,27 @@
     as_.Vcvtph2ps(x, x);
     as_.Movdqa(mask, x);
     as_.Cmpunordps(mask, x);
-    as_.Movdqa(constant, {.base = scratch, .disp = offsetof(Masks, nan)});
-    as_.Pxor(x, constant);
-    as_.Pandn(mask, x);
-    as_.Pxor(mask, constant);
-    as_.Movdqa(x, mask);
+    const Assembler::Operand nan{.base = scratch, .disp = offsetof(Masks, nan)};
+    if (host_platform::kHasAVX) {
+      as_.Vblendvps(x, x, nan, mask);
+    } else {
+      as_.Movdqa(constant, nan);
+      as_.Pxor(x, constant);
+      as_.Pandn(mask, x);
+      as_.Pxor(mask, constant);
+      as_.Movdqa(x, mask);
+    }
     as_.Jmp(*done);
 
     as_.Bind(alternative);
-    // Exponent 31 is finite in AHP. Widen it as exponent 30 to
-    // avoid an invalid exception, then restore one exponent unit.
+    // Keep the upper half of the AHP exponent range finite for F16C.
+    // Shift 16..31 down to 8..23 and restore those 8 units after widening.
     as_.Movdqa(mask, x);
-    as_.Movdqa(constant, {.base = scratch, .disp = offsetof(Masks, exponent)});
-    as_.Pand(mask, constant);
-    as_.Pcmpeqw(mask, constant);
-    as_.Pand(mask, {.base = scratch, .disp = offsetof(Masks, step)});
-    as_.Pxor(x, mask);
+    as_.Pand(mask, {.base = scratch, .disp = offsetof(Masks, high_bit)});
+    as_.Psrlw(mask, int8_t{1});
+    as_.Psubw(x, mask);
     as_.Vcvtph2ps(x, x);
-    as_.Punpcklwd(mask, mask);  // The high copy of bit 10 shifts out.
+    as_.Punpcklwd(mask, mask);  // The high copy of bit 13 shifts out.
     as_.Pslld(mask, int8_t{13});
     as_.Paddd(x, mask);
     as_.Jmp(*done);
