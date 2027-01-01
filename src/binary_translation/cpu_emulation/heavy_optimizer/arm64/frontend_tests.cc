@@ -25,6 +25,7 @@
 #include <iterator>
 #include <limits>
 #include <memory>
+#include <span>
 #include <tuple>
 #include <utility>
 
@@ -11364,16 +11365,19 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, FmovImmHTwo) {
 
 // Exercise the same blocks in the interpreter and in both translators.
 // The full Q write ahead of an S or .2S use deliberately leaves dirty lanes.
-static bool RunFpFlagBlock(ThreadState* state, const uint32_t (&code)[3], int tier, uint32_t* fpsr) {
-  const auto pc = ToGuestAddr(code);
-  const auto end = pc + sizeof(code);
+static bool RunFpFlagBlock(ThreadState* state,
+                           std::span<const uint32_t> code,
+                           int tier,
+                           uint32_t* fpsr) {
+  const auto pc = ToGuestAddr(code.data());
+  const auto end = pc + code.size_bytes();
   state->cpu.insn_addr = pc;
   state->cpu.x[3] = 3;  // A missed CSEL must not reuse the previous result.
   const auto saved = _mm_getcsr();
   _mm_setcsr(HostMxcsrWithGuestFpcr(0x1f80, state->cpu.cached_fpcr));
   bool ok = true;
   if (tier == 0) {
-    for (int i = 0; i < 3; ++i) InterpretInsn(state);
+    for (size_t i = 0; i < code.size() && state->cpu.insn_addr != end; ++i) InterpretInsn(state);
   } else if (tier == 1) {
     MachineCode mc;
     auto [success, stop] = TryLiteTranslateRegion(pc, &mc, {.end_pc = end, .allow_dispatch = false});
@@ -11384,11 +11388,47 @@ static bool RunFpFlagBlock(ThreadState* state, const uint32_t (&code)[3], int ti
       TestingRunGeneratedCode(state, exec.get(), end);
     }
   } else {
-    ok = RunRegion(state, code, end) == end;
+    ok = RunRegion(state, code.data(), end) == end;
   }
   *fpsr = state->cpu.emulated_fpsr | GetHostFpsrFlags();
   _mm_setcsr(saved);
   return ok && state->cpu.insn_addr == end;
+}
+
+TEST_F(Arm64HeavyOptimizerFrontendTest, FpComparesSeparatedByIntegerSelectRespectEntryPoints) {
+  for (int skip = 0; skip <= 2; ++skip) {
+    static uint32_t code[] = {
+        0, FcmpS(1, 2), 0x9a9f17e6,  // CSET X6, EQ
+        FcmpeS(3, 4), CselX(3, 4, 5, kCondEq),
+        FcmpZeroS(5), 0x9a9f07e7,    // CSET X7, NE
+    };
+    code[0] = CbzX(8, skip == 1 ? 8 : 12);
+    auto block = std::span(code).subspan(skip ? 0 : 1);
+    for (int tier = 0; tier < 3; ++tier) {
+      if (skip && tier == 1) continue;  // Lite exits at the forward branch.
+      for (bool tiny_first : {false, true}) {
+        state_.cpu.cached_fpcr = 1u << 24;
+        state_.cpu.emulated_fpsr = 2;
+        state_.cpu.flags = kFlagsFpEqual;
+        state_.cpu.x[4] = 4;
+        state_.cpu.x[5] = 5;
+        state_.cpu.x[6] = state_.cpu.x[7] = 42;
+        state_.cpu.x[8] = 0;
+        SetV128(&state_, 1, tiny_first ? 1 : 0x7f800001, 1);
+        SetV128(&state_, 2, 0, 1);
+        SetV128(&state_, 3, tiny_first ? 0x7fc00001 : 1, 1);
+        SetV128(&state_, 4, 0, 1);
+        SetV128(&state_, 5, 0x3f800000, 1);
+        uint32_t flags;
+        ASSERT_TRUE(RunFpFlagBlock(&state_, block, tier, &flags));
+        EXPECT_EQ(flags, !skip ? 0x83u : tiny_first ? 3u : 0x82u);
+        EXPECT_EQ(state_.cpu.flags, kFlagsFpGreater);
+        EXPECT_EQ(state_.cpu.x[3], tiny_first ? 5u : 4u);
+        EXPECT_EQ(state_.cpu.x[6], skip == 2 ? 42u : (skip || tiny_first ? 1u : 0u));
+        EXPECT_EQ(state_.cpu.x[7], 1u);
+      }
+    }
+  }
 }
 
 TEST_F(Arm64HeavyOptimizerFrontendTest, FpMasksAndReciprocalStepUseOnlyActiveLanes) {
@@ -11523,14 +11563,16 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, FinalizeFpChecksAfterPartialTranslation)
       0x4e217842,  // FCVTL2 V2.4S, V2.8H
       FcmpD(3, 4),
       FcmpD(5, 6),
+      0x2e21b900,  // FCVTMU V0.2S, V8.2S
+      0x0f20fd42,  // FCVTZS V2.2S, V10.2S, #32
       MrsMidrEl1(2),  // Ends translation before Finalize emits the checks.
   };
   MachineCode mc;
   auto [stop, ok, n] = HeavyOptimizeRegion(
       ToGuestAddr(code), &mc, HeavyOptimizeParams{.end_pc = ToGuestAddr(code) + sizeof(code)});
   EXPECT_FALSE(ok);
-  EXPECT_EQ(n, 4u);
-  EXPECT_EQ(stop, ToGuestAddr(code) + 16);
+  EXPECT_EQ(n, 6u);
+  EXPECT_EQ(stop, ToGuestAddr(code) + 24);
   EXPECT_NE(mc.install_size(), 0u);
 }
 

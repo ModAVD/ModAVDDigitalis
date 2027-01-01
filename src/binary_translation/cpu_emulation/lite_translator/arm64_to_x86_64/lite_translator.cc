@@ -607,6 +607,7 @@ void LiteTranslator::CheckFpCompareInputs(uint8_t rn,
     path = &compare_idc_paths_.back();
   }
   path->next_pc = pc_ + 4;
+  path->crossed_select = false;
   ++path->count;
   path->sources |= inputs;
   if (rd) path->written |= 1u << *rd;

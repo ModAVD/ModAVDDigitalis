@@ -1376,6 +1376,7 @@ class LiteTranslator {
     unsigned count = 0;
     uint32_t sources = 0;
     uint32_t written = 0;
+    bool crossed_select = false;
   };
   ArenaVector<CompareIdcPath> compare_idc_paths_;
   void CheckFpCompareInputs(uint8_t rn,

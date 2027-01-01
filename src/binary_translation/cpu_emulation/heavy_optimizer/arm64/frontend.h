@@ -1012,7 +1012,10 @@ class HeavyOptimizerFrontend {
     std::optional<uint8_t> rd;  // No destination register for FCMP and FCMPE.
     uint8_t rn, rm;
     int lanes;
-    MachineReg input = no_register;  // Prepared on both paths for a vector conversion.
+    bool follows_integer_select = false;
+    bool is_unsigned = false;
+    FcvtRound rounding = FcvtRound::kZero;
+    int fbits = 0;
 
     bool ToGpr() const { return kind == FpCheckKind::kToGprS || kind == FpCheckKind::kToGprD; }
     uint32_t WrittenVReg() const { return rd && !ToGpr() ? 1u << *rd : 0; }
@@ -1035,10 +1038,16 @@ class HeavyOptimizerFrontend {
                     uint8_t rm = 0,
                     int lanes = 0);
   void EmitFpChecks();
+  bool CanShareFpCheck(const FpCheck& prev, const FpCheck& op, uint32_t written);
   void EmitHalfWidening(std::span<const FpCheck> ops);
   void EmitInputCheck(std::span<const FpCheck> ops, Register fz_test);
-  [[nodiscard]] FpRegister DeferConversionInput(uint8_t rd, uint8_t rn, int lanes);
-  void FlushConversionInputs(std::span<const FpCheck> ops);
+  void DeferLaneConversion(uint8_t rd,
+                           uint8_t rn,
+                           int lanes,
+                           bool is_unsigned,
+                           FcvtRound mode,
+                           int fbits = 0);
+  void EmitLaneConversions(std::span<const FpCheck> ops);
 
   [[nodiscard]] FpRegister EmitWidenHalfToF32(uint8_t reg) {
     FpRegister raw = GetScalarHalf(reg);
