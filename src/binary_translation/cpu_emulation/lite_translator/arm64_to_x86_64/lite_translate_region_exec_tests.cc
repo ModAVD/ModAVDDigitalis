@@ -19630,6 +19630,44 @@ TEST_F(Arm64LiteTranslateRegionTest, FcvtxnVectorMatchesInterpreter) {
   EXPECT_NE(nan_bits & 0x00400000u, 0u);            // quiet bit set
 }
 
+TEST_F(Arm64LiteTranslateRegionTest, AdjacentFpMasksIgnoreOverwrittenAndInactiveInputs) {
+  static constexpr uint32_t code[] = {
+      0xf100051f,  // CMP X8, #1
+      0x0e22e420,  // FCMEQ V0.2S, V1.2S, V2.2S
+      0x0ea0c883,  // FCMGT V3.2S, V4.2S, #0
+      0x0e22e4e6,  // FCMEQ V6.2S, V7.2S, V2.2S
+      0x0e24e465,  // FCMEQ V5.2S, V3.2S, V4.2S
+      0x9a850083,  // CSEL X3, X4, X5, EQ
+  };
+  constexpr __uint128_t kHigh = __uint128_t{0x7f80000100000001} << 64;
+  for (uint32_t fz : {0u, 1u << 24}) {
+    for (bool tiny : {false, true}) {
+      state_.cpu.cached_fpcr = fz;
+      state_.cpu.emulated_fpsr = 2;
+      state_.cpu.x[3] = 3;
+      state_.cpu.x[4] = 4;
+      state_.cpu.x[5] = 5;
+      state_.cpu.x[8] = tiny ? 1 : 2;
+      for (int reg = 0; reg < 8; ++reg) state_.cpu.v[reg] = kHigh;
+      state_.cpu.v[3] |= 1;  // This subnormal is overwritten before it is read.
+      state_.cpu.v[4] |= 0xbf800000u;
+      if (tiny) state_.cpu.v[7] |= 0x8000000100000000;
+      auto saved = _mm_getcsr();
+      _mm_setcsr(HostMxcsrWithGuestFpcr(0x1f80, fz));
+      auto ok = Run(code, ToGuestAddr(code) + sizeof(code));
+      uint32_t flags = state_.cpu.emulated_fpsr | GetHostFpsrFlags();
+      _mm_setcsr(saved);
+      ASSERT_TRUE(ok);
+      EXPECT_EQ(state_.cpu.x[3], tiny ? 4u : 5u);
+      EXPECT_EQ(flags, fz && tiny ? 0x82u : 2u);
+      EXPECT_EQ(state_.cpu.v[0], UINT64_MAX);
+      EXPECT_EQ(state_.cpu.v[3], 0u);
+      EXPECT_EQ(state_.cpu.v[5], 0xffffffff00000000u);
+      EXPECT_EQ(state_.cpu.v[6], tiny && !fz ? UINT32_MAX : UINT64_MAX);
+    }
+  }
+}
+
 TEST_F(Arm64LiteTranslateRegionTest, HalfWideningsKeepAliasesAndFlagsAcrossRuns) {
   if (!host_platform::kHasF16C) GTEST_SKIP() << "no F16C";
   static constexpr uint32_t code[] = {

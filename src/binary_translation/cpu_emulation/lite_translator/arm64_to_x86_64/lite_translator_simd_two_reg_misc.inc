@@ -494,7 +494,8 @@
         if (!success()) { return; }
         if (args.q) LoadVReg(xn, args.rn);
         else as_.Movq(xn, {.base = Assembler::rbp, .disp = vn_off});
-        RecordFpInputDenormals(xn, xn, is_double, is_double || !args.q ? 2 : 4);
+        CheckFpCompareInputs(args.rn, args.rn, args.rd, xn, xn,
+                             is_double, is_double || !args.q ? 2 : 4);
         if (!success()) return;
         as_.Pxor(xz, xz);
         using Op = Decoder::AdvSimdTwoRegMiscOpcode;
@@ -525,7 +526,9 @@
             break;
           default: Undefined(); return;
         }
-        if (!args.q) MaskLow64(xn);
+        if (!args.q && args.opcode != Op::kFcmgtZero && args.opcode != Op::kFcmltZero) {
+          MaskLow64(xn);
+        }
         as_.Movdqu({.base = Assembler::rbp, .disp = vd_off}, xn);
         return;
       }

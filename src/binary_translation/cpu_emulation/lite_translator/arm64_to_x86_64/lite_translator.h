@@ -85,6 +85,7 @@ class LiteTranslator {
         nan_sign_fixes_(machine_code->arena()),
         fma_slow_paths_(machine_code->arena()),
         half_widen_paths_(machine_code->arena()),
+        compare_idc_paths_(machine_code->arena()),
         ccmp_cold_paths_(machine_code->arena()),
         recovery_exits_(machine_code->arena()) {
     recovery_exits_.reserve(16);
@@ -1363,6 +1364,28 @@ class LiteTranslator {
   void EmitFcvtFromHalf(HalfDest kind, uint8_t rd, uint8_t rn);
   void EmitHalfWiden(const HalfWidenPath& path, HalfWiden op, HalfMode mode);
   void EmitHalfWidenSlowPath(const HalfWidenPath& path);
+
+  struct CompareIdcPath {
+    AssemblerBase::Label* entry;
+    AssemblerBase::Label* resume;
+    Register mask;
+    SimdRegister x, bias, any;
+    bool is_double;
+    int lanes;
+    GuestAddr next_pc = 0;
+    unsigned count = 0;
+    uint32_t sources = 0;
+    uint32_t written = 0;
+  };
+  ArenaVector<CompareIdcPath> compare_idc_paths_;
+  void CheckFpCompareInputs(uint8_t rn,
+                            uint8_t rm,
+                            std::optional<uint8_t> rd,
+                            SimdRegister n,
+                            SimdRegister m,
+                            bool is_double,
+                            int lanes);
+  void EmitCompareIdcPath(const CompareIdcPath& path);
 
   // Cold NZCV=0 result of 64-bit CCMP ..., #0, EQ with a backward B.EQ.
   struct CcmpColdPath {

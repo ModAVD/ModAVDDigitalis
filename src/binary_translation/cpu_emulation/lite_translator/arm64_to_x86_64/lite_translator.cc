@@ -573,6 +573,83 @@ void LiteTranslator::EmitHalfWidenSlowPath(const HalfWidenPath& path) {
   emit(HalfMode::kAlternative, offsetof(Masks, high_bit));
 }
 
+// The Lite region has no interior entries. Only unconditional, adjacent
+// comparisons of the same shape can share the first check. Vector writes
+// are committed to ThreadState, so their original inputs are available at
+// that point until a later comparison needs one of the written registers.
+void LiteTranslator::CheckFpCompareInputs(uint8_t rn,
+                                           uint8_t rm,
+                                           std::optional<uint8_t> rd,
+                                           SimdRegister n,
+                                           SimdRegister m,
+                                           bool is_double,
+                                           int lanes) {
+  // The SSE2 double check allocates another temporary during emission.
+  if (is_double && !host_platform::kHasSSE4_2) {
+    RecordFpInputDenormals(n, rn == rm ? n : m, true, lanes);
+    return;
+  }
+  uint32_t inputs = (1u << rn) | (1u << rm);
+  auto* path = compare_idc_paths_.empty() ? nullptr : &compare_idc_paths_.back();
+  if (!path || path->next_pc != pc_ || path->count == 8 ||
+      path->is_double != is_double || path->lanes != lanes || (path->written & inputs)) {
+    auto mask = AllocTempReg();
+    auto x = AllocTempSimdReg();
+    auto bias = AllocTempSimdReg();
+    auto any = AllocTempSimdReg();
+    if (!success()) return;
+    auto* entry = as_.MakeLabel();
+    auto* resume = as_.MakeLabel();
+    as_.Testb({.base = as_.rbp, .disp = offsetof(ThreadState, cpu.cached_fpcr) + 3}, int8_t{1});
+    as_.Jcc(Condition::kNotZero, *entry);
+    as_.Bind(resume);
+    compare_idc_paths_.push_back({entry, resume, mask, x, bias, any, is_double, lanes});
+    path = &compare_idc_paths_.back();
+  }
+  path->next_pc = pc_ + 4;
+  ++path->count;
+  path->sources |= inputs;
+  if (rd) path->written |= 1u << *rd;
+}
+
+void LiteTranslator::EmitCompareIdcPath(const CompareIdcPath& path) {
+  as_.Bind(path.entry);
+  const Assembler::Operand fpsr{.base = as_.rbp, .disp = offsetof(ThreadState, cpu.emulated_fpsr)};
+  as_.Testb(fpsr, int8_t{-128});
+  as_.Jcc(Condition::kNotZero, *path.resume);
+  LoadFpSubnormalBias(path.bias, path.mask, path.is_double);
+  auto sources = path.sources;
+  auto take = [&] {
+    int reg = std::countr_zero(sources);
+    sources &= sources - 1;
+    return reg;
+  };
+  const bool pack = path.lanes * (path.is_double ? 8 : 4) <= 8 && !std::has_single_bit(sources);
+  bool first = true;
+  while (sources) {
+    int rn = take();
+    LoadVReg(path.x, rn);
+    if (pack) {
+      // For an odd count, repeat the last active source.
+      int rm = sources ? take() : rn;
+      const Assembler::Operand other{.base = as_.rbp, .disp = VRegOffset(rm)};
+      if (!path.is_double && path.lanes == 1) as_.Punpckldq(path.x, other);
+      else as_.Punpcklqdq(path.x, other);
+    }
+    FpSubnormalMask(path.x, path.bias, path.mask, path.is_double);
+    if (first) as_.Movdqa(path.any, path.x);
+    else as_.Por(path.any, path.x);
+    first = false;
+  }
+  if (path.is_double) as_.Movmskpd(path.mask, path.any);
+  else as_.Movmskps(path.mask, path.any);
+  const int lanes = pack ? 2 * path.lanes : path.lanes;
+  as_.Testl(path.mask, (1 << lanes) - 1);
+  as_.Jcc(Condition::kZero, *path.resume);
+  as_.Orl(fpsr, int32_t{1 << 7});
+  as_.Jmp(*path.resume);
+}
+
 void LiteTranslator::EmitRecoveryExits() {
   // Later instructions can rename guest registers.
   // Emit each exit using the mappings captured at that instruction.
@@ -619,6 +696,9 @@ void LiteTranslator::EmitRecoveryExits() {
 
   for (const auto& path : half_widen_paths_) EmitHalfWidenSlowPath(path);
   half_widen_paths_.clear();
+
+  for (const auto& path : compare_idc_paths_) EmitCompareIdcPath(path);
+  compare_idc_paths_.clear();
 
   for (const auto& path : ccmp_cold_paths_) {
     as_.Bind(path.entry);

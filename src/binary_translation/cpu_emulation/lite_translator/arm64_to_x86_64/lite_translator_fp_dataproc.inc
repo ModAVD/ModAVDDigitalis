@@ -915,7 +915,8 @@
       }
     }
     if (!is_half) {
-      RecordFpInputDenormals(xmm_n, args.with_zero ? xmm_n : xmm_m, is_double, 1);
+      CheckFpCompareInputs(args.rn, args.with_zero ? args.rn : args.rm,
+                           std::nullopt, xmm_n, xmm_m, is_double, 1);
       if (!success()) return;
     }
     if (swapped) std::swap(xmm_n, xmm_m);

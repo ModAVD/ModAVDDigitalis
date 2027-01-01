@@ -1488,8 +1488,8 @@
             as_.Movq(xn, {.base = Assembler::rbp, .disp = vn_off});
             as_.Movq(xm, {.base = Assembler::rbp, .disp = vm_off});
           }
-          RecordFpInputDenormals(xn, args.rn == args.rm ? xn : xm,
-                                 is_double, is_double || !args.q ? 2 : 4);
+          CheckFpCompareInputs(args.rn, args.rm, args.rd, xn, xm,
+                               is_double, is_double || !args.q ? 2 : 4);
           if (!success()) return;
           if (is_abs) {
             // Sign-clear mask: 0x7FFFFFFF per dword (FP32) or
@@ -1521,7 +1521,7 @@
             else           as_.Cmpltps(xm, xn);
             as_.Movdqa(xn, xm);
           }
-          if (!args.q) MaskLow64(xn);
+          if (!args.q && (is_eq || is_ge)) MaskLow64(xn);  // 0 < 0 is false in unused lanes.
           as_.Movdqu({.base = Assembler::rbp, .disp = vd_off}, xn);
           return;
         }
