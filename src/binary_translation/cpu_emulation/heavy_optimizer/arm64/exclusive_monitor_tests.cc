@@ -592,8 +592,8 @@ TEST(Arm64ExclusiveMonitor, JumpBetweenLoadAndStoreLeavesTheRegion) {
   }
 }
 
-// If nothing else can happen between the two, the heavy tier does not store the reservation.
-TEST(Arm64ExclusiveMonitor, StraightPairKeepsTheReservationInRegisters) {
+// If nothing else can happen between the two, the heavy tier does not store the version.
+TEST(Arm64ExclusiveMonitor, StraightPairKeepsTheVersionInARegister) {
   constexpr uint32_t kAddX4X0 = 0x91000404;  // add x4, x0, #1
   constexpr uint32_t kStlxrW2X3X10 = 0xc802fd43;
   constexpr uint64_t kUntouched = 0x5aa55aa55aa55aa5;
@@ -611,7 +611,7 @@ TEST(Arm64ExclusiveMonitor, StraightPairKeepsTheReservationInRegisters) {
       {"mov x1, x10", {kLdaxrX0X1, 0xaa0a03e1, kStlxrW2X3X1}, false, kIfX10IsX1},
       {"another register", {kLdaxrX0X1, kAddX4X0, kStlxrW2X3X10}, false, kIfX10IsX1},
       {"ldaxr x1, [x1]", {0xc85ffc21, kAddX4X0, kStlxrW2X3X1}, false, kNever},
-      {"ldaxr xzr, [x1]", {0xc85ffc3f, kAddX4X0, kStlxrW2X3X1}, false, kAlways},
+      {"ldaxr xzr, [x1]", {0xc85ffc3f, kAddX4X0, kStlxrW2X3X1}, true, kAlways},
   };
   alignas(16) static uint64_t cell[2], other[2];
   for (const auto& c : kCases) {
@@ -669,7 +669,7 @@ TEST(Arm64ExclusiveMonitor, RegionEndsBetweenLoadAndStore) {
   }
 }
 
-// A pair in between for another address ends an older reservation, wherever it keeps its own.
+// A pair in between for another address ends an older reservation, wherever it keeps its version.
 TEST(Arm64ExclusiveMonitor, StraightPairClearsAnOlderReservation) {
   alignas(16) static uint64_t cell[2], other[2];
   GuestCode pair(kHeavy, {kLdaxrX0X1, 0x91000404, kStlxrW2X3X1});

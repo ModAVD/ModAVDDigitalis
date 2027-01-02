@@ -2879,7 +2879,8 @@ Register HeavyOptimizerFrontend::GetMonitorVersion(Register base,
 
 HeavyOptimizerFrontend::TakenReservation HeavyOptimizerFrontend::TakeReservation(
     Register base,
-    const StoreExclusiveBlocks& blocks) {
+    const StoreExclusiveBlocks& blocks,
+    const LoadExclusive* load) {
   constexpr int32_t kAddress = offsetof(ThreadState, cpu.reservation_address);
   constexpr int32_t kValue = offsetof(ThreadState, cpu.reservation_value);
   Register address =
@@ -2896,10 +2897,10 @@ HeavyOptimizerFrontend::TakenReservation HeavyOptimizerFrontend::TakeReservation
                            std::get<0>(Gen<x86_64::CmpqRegReg>(address, base)));
 
   builder_.StartBasicBlock(match_bb);
-  Register index = GetMonitorIndex(base);
+  Register index = load ? load->index : GetMonitorIndex(base);
   Register value =
       std::get<0>(Gen<x86_64::MovqRegOp>({.base = x86_64::kMachineRegRBP, .disp = kValue}));
-  return {index, no_register, value};
+  return {index, load ? load->version : no_register, value};
 }
 
 void HeavyOptimizerFrontend::TryLockMonitor(const TakenReservation& reservation,
@@ -3097,23 +3098,20 @@ void HeavyOptimizerFrontend::EmitLoadStoreExclusive(const Decoder::LoadStoreExcl
       }
       GenRaw<x86_64::MovqOpReg>({.base = x86_64::kMachineRegRBP, .disp = resv_version_off},
                                 version);
-      const auto first_store = std::prev(builder_.bb()->insn_list().end());
+      if (is_simple) {
+        load_exclusive_ = {GetInsnAddr(),
+                           builder_.bb(),
+                           std::prev(builder_.bb()->insn_list().end()),
+                           index,
+                           version};
+      }
       // reservation_address = base.
       GenRaw<x86_64::MovqOpReg>({.base = x86_64::kMachineRegRBP, .disp = resv_addr_off}, base);
       // reservation_value = res (low 64 bits of the 128-bit slot, as the lite
       // tier does; the single-register forms only ever use 64 bits).
       GenRaw<x86_64::MovqOpReg>({.base = x86_64::kMachineRegRBP, .disp = resv_val_off}, res);
       if (args.rt != 31) {
-        const auto last_store = std::prev(builder_.bb()->insn_list().end());
         SetReg(args.rt, res);
-        // The last instruction stays: it marks where the next guest instruction begins.
-        if (is_simple) {
-          load_exclusive_ = {GetInsnAddr(),
-                             builder_.bb(),
-                             first_store,
-                             std::next(last_store),
-                             {index, version, res}};
-        }
       }
       return;
     }
@@ -3133,18 +3131,14 @@ void HeavyOptimizerFrontend::EmitLoadStoreExclusive(const Decoder::LoadStoreExcl
                                         .unlock_and_fail = ir->NewBasicBlock(),
                                         .fail = ir->NewBasicBlock()};
       const unsigned distance = FindSimpleExclusive();
-      TakenReservation reservation;
+      const LoadExclusive* load = nullptr;
       if (distance && load_exclusive_ &&
           load_exclusive_->pc == GetInsnAddr() - distance * kInsnSize &&
           IsStraightExclusive(distance)) {
-        const auto& load = *load_exclusive_;
-        load.bb->insn_list().erase(load.first_store, load.after_stores);
-        reservation = load.reservation;
-        // It may be an older one, for another address.
-        builder_.GenPutImm(resv_addr_off, 0);
-      } else {
-        reservation = TakeReservation(base, blocks);
+        load = &*load_exclusive_;
+        load->bb->insn_list().erase(load->version_store);
       }
+      const TakenReservation reservation = TakeReservation(base, blocks, load);
       load_exclusive_.reset();
       const auto swap = [&]() -> Register {
         // The expected value (saved reservation) goes into the CMPXCHG accumulator.

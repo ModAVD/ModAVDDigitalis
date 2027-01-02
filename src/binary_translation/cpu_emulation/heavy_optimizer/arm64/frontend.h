@@ -1487,15 +1487,17 @@ class HeavyOptimizerFrontend {
     Register value;
   };
 
-  // The last load-exclusive of the region that is one of a pair as in FindSimpleExclusive. Between
-  // the two nothing else can look at the reservation, so the store-exclusive takes it from the
-  // registers and removes the stores to ThreadState: a locked instruction waits for every store
-  // before it. Until then they are there, as the region may end before the store-exclusive.
+  // The last load-exclusive of the region that is one of a pair as in FindSimpleExclusive. Nothing
+  // else can need the version between the two, so the store-exclusive takes it and the entry from
+  // the registers and removes the store of the version. Until then it is there, as the region may
+  // end before the store-exclusive. The address and the value stay in ThreadState: keeping them in
+  // registers, too, made a tight loop of such a pair 9% faster on Zen 5, but 8% to 11% slower on
+  // Zen 3 and Zen 4.
   struct LoadExclusive {
     GuestAddr pc;
     MachineBasicBlock* bb;
-    MachineInsnList::iterator first_store, after_stores;
-    TakenReservation reservation;
+    MachineInsnList::iterator version_store;
+    Register index, version;
   };
   std::optional<LoadExclusive> load_exclusive_;
   // Whether every way from the load-exclusive that many instructions back to the store-exclusive
@@ -1509,7 +1511,9 @@ class HeavyOptimizerFrontend {
     MachineBasicBlock* fail;
   };
   // Clears the reservation and returns it, or fails if it is for another address.
-  [[nodiscard]] TakenReservation TakeReservation(Register base, const StoreExclusiveBlocks& blocks);
+  [[nodiscard]] TakenReservation TakeReservation(Register base,
+                                                 const StoreExclusiveBlocks& blocks,
+                                                 const LoadExclusive* load = nullptr);
   // Fails if somebody has written since the load-exclusive, or if somebody has the lock.
   void TryLockMonitor(const TakenReservation& reservation, const StoreExclusiveBlocks& blocks);
   void UnlockMonitor(Register index);
