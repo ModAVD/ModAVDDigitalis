@@ -1769,10 +1769,31 @@ jobs:
     with:
       base: ${{ github.event_name == 'pull_request' && 'HEAD^1' || github.event.merge_group.base_sha || '' }}
 
+  # Merged changes are released without another test, so a game has to run before the merge.
+  game-test:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {pull-requests: read}
+    steps:
+      - name: Look for the game test in the description of a pull request that changes the component
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+        # Read now, not from the event: after editing the description, running this job again is enough.
+        run: |
+          files=$(gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PR/files" --jq '.[].filename')
+          if ! grep -qE '^(src/|upstream\.json$|component-files\.txt$)' <<< "$files"; then exit 0; fi
+          body=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR" --jq '.body // ""' | tr -d '\r')
+          if ! grep -qE '^(游戏实测：|Game test:) *[^ ]' <<< "$body"; then
+            echo "::error::This changes the component. Add a line to the description that starts with 游戏实测： or Game test: and says which game you ran on which build and how it went, or why none is needed. Then run this job again."
+            exit 1
+          fi
+
   # The only check the merge queue requires. Matrix job names change with the
   # test lists, and most jobs are skipped when nothing in the component changed.
   all-checks:
-    needs: [perf, scripts, insn-memory-fixture, insn-protocol, approve-full, component, insn-reference, insn, insn-summary, android-app-build, android-upstream-build, android-smoke, android-forwarding-build, android-forwarding, android-c9-build, android-c9-run, android-c9-summary, android-c10-build, android-c10-run, android-c10-summary, android-summary, signal-stress, signal-stress-summary, programs-reference, programs, programs-whole-build, programs-whole, programs-coverage]
+    needs: [perf, game-test, scripts, insn-memory-fixture, insn-protocol, approve-full, component, insn-reference, insn, insn-summary, android-app-build, android-upstream-build, android-smoke, android-forwarding-build, android-forwarding, android-c9-build, android-c9-run, android-c9-summary, android-c10-build, android-c10-run, android-c10-summary, android-summary, signal-stress, signal-stress-summary, programs-reference, programs, programs-whole-build, programs-whole, programs-coverage]
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 5

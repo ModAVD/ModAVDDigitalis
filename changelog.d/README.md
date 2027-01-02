@@ -7,7 +7,7 @@
 - 要指向 issue，在第一行行尾写全称：`(ModAVD/ModAVD#210)`。
 - 已经发过版的文件不改中文那一行，也不重复用它的名字。
 
-这个仓库的 CI 不检查这些文件，超过字数要到 ModAVD 整包发版时才报错，提交前请自己数一下。条目写进本组件的 Release，也写进 ModAVD 整包公告末尾的「组件更新」。完整写法见 [ModAVD 的 changelog.d/README.md](https://github.com/ModAVD/ModAVD/blob/main/changelog.d/README.md)。
+CI 会检查格式和字数，行尾的 issue 编号不算字数。条目写进本组件的 Release，也写进 ModAVD 整包公告末尾的「组件更新」。完整写法见 [ModAVD 的 changelog.d/README.md](https://github.com/ModAVD/ModAVD/blob/main/changelog.d/README.md)。
 
 ---
 
@@ -18,4 +18,4 @@ A change that users can see adds one file here, in the same pull request. Pull r
 - To point at an issue, end the first line with its full name: `(ModAVD/ModAVD#210)`.
 - Do not change the Chinese line of a file that has been released, and do not reuse its name.
 
-The CI of this repository does not check these files. A line that is too long only fails when the ModAVD package is released, so count before you commit. The lines go into this component's Release and into "Component updates" at the end of the ModAVD package announcement. The complete rules are in [ModAVD's changelog.d/README.md](https://github.com/ModAVD/ModAVD/blob/main/changelog.d/README.md).
+CI checks the format and the length. The issue number at the end of a line does not count. The lines go into this component's Release and into "Component updates" at the end of the ModAVD package announcement. The complete rules are in [ModAVD's changelog.d/README.md](https://github.com/ModAVD/ModAVD/blob/main/changelog.d/README.md).

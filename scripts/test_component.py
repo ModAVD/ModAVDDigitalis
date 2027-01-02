@@ -120,7 +120,7 @@ class BundleTest(unittest.TestCase):
 
     def test_same_input_gives_the_same_zip(self):
         names = component.check_bundle(self.bundle)
-        version = (ROOT / "VERSION").read_text(encoding="ascii").strip()
+        version = "1.2.3"
         for target in ("1.zip", "2.zip"):
             component.pack(self.bundle, names, self.dir / target, version)
         self.assertEqual((self.dir / "1.zip").read_bytes(), (self.dir / "2.zip").read_bytes())
@@ -142,10 +142,9 @@ class BundleTest(unittest.TestCase):
     def test_packs_any_complete_build(self):
         root, out = self.dir / "root", self.dir / "out"
         root.mkdir()
-        (root / "VERSION").write_text("1.2.3\n", encoding="ascii")
         (root / "NOTICE").write_bytes(b"x")
         names = ["system/bin/runner", "system/lib64/a.so"]
-        argv = ["component.py", "pack", str(self.bundle), str(out)]
+        argv = ["component.py", "pack", str(self.bundle), str(out), "--version", "1.2.3"]
         with mock.patch.object(component, "ROOT", root), mock.patch.object(sys, "argv", argv):
             for missing in (names[:1], [*names, "system/lib64/b.so"]):
                 (root / "component-files.txt").write_bytes("".join(n + "\n" for n in missing).encode())
