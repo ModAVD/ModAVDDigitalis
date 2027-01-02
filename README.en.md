@@ -13,7 +13,7 @@ The ModAVD package for Windows includes this component, and Google Play instance
 | `upstream.json` | The pinned commits of the upstream packaging tools and translator |
 | `src/binary_translation/`, `src/native_bridge_support/` | Complete modified source trees; [pre-migration changes](docs/changes.md) |
 | `component-files.txt` | The files the component must have under `system/`. A build with a missing or extra file fails |
-| `VERSION`, `changelog.d/` | The component version and release notes |
+| `changelog.d/` | Release notes |
 | [`bench/`](bench/README.en.md) | Tools that measure translation speed and check floating-point results. Not part of the component |
 
 ## Changing the source or updating upstream
@@ -31,7 +31,15 @@ Resolve conflicts, review the result and update the translator pin in `upstream.
 
 ## Releasing
 
-The maintainer releases. Update `VERSION`, merge, then push a `vX.Y.Z` tag on that commit of main. CI builds again, runs the tests, checks the hashes and publishes. Something added or removed raises the second number; fixes and changes alone raise the third. A pushed tag cannot be changed or deleted, so first make sure that every new file in `changelog.d/` has exactly two lines.
+CI releases by itself ([auto-release.yml](.github/workflows/auto-release.yml)). It looks when the checks of main have finished and once an hour after that, and releases when all of these hold:
+
+- The merge queue is empty and every check of the newest commit on main has passed.
+- The built component differs from the last release. Changes to tests, CI or documentation alone release nothing.
+- No workload in the [speed check](bench/README.en.md#speed-check-in-ci) is more than 5% slower than in the last release.
+
+The version follows from the last tag: something added (`feat`) or removed (`remove`) in `changelog.d/` raises the second number, anything else the third. CI then creates the tag, builds again, runs the tests, checks the hashes and publishes. A tag cannot be changed or deleted once it exists.
+
+The summary of each run says why nothing was released. The run fails when a check failed or something is more than 5% slower; once a fix is merged, it looks again by itself. To pause automatic releases, disable Auto release on the Actions page. A maintainer can also release by pushing a `vX.Y.Z` tag on a commit of main.
 
 ## The component
 
@@ -43,7 +51,7 @@ To use a component you built yourself:
 2. Choose Digitalis under "ARM64 translator" in the instance settings, or run `modavd set <index> --next-translator digitalis`. On automatic, the manager only uses the version from the package and otherwise falls back to Google's translator.
 3. Cold boot. If the instance already has an older version, the first cold boot still uses it and the second one switches to the new version.
 
-In the ZIP's `MANIFEST.txt`, `modavd-version` comes from the repository's `VERSION` file. Compare `SHA256SUMS` to tell builds of the same version apart.
+In the ZIP's `MANIFEST.txt`, `modavd-version` is the released version, or `0.0.0` in any other build. Compare `SHA256SUMS` to tell builds of the same version apart.
 
 ## Troubleshooting logs
 

@@ -1,0 +1,56 @@
+name: Auto release
+# Releases main when its checks have passed and the merge queue is empty. See README.md.
+on:
+  workflow_run:
+    workflows: [Checks]
+    types: [completed]
+    branches: [main]
+  # For when a pull request was still queued at that time and then left the queue without being merged.
+  schedule:
+    - cron: '23 * * * *'
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: modavd-digitalis-auto-release
+  cancel-in-progress: false
+
+jobs:
+  tag:
+    # A pull request from a branch called main in a fork matches the filter above too.
+    if: >-
+      github.repository == 'ModAVD/ModAVDDigitalis' && github.ref == 'refs/heads/main' &&
+      (github.event_name != 'workflow_run' ||
+       (github.event.workflow_run.event != 'pull_request' && github.event.workflow_run.conclusion == 'success'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      actions: read
+    outputs:
+      tag: ${{ steps.decide.outputs.tag }}
+    steps:
+      - name: Checkout main with its history and tags
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Create the next tag if there is something to release
+        id: decide
+        # The run after the checks of main already failed for the same reason, so the hourly one only shows it.
+        continue-on-error: ${{ github.event_name == 'schedule' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -I -B -X utf8 scripts/auto_release.py "$GITHUB_REPOSITORY" --output "$GITHUB_OUTPUT" --summary "$GITHUB_STEP_SUMMARY"
+
+  # A tag created with the workflow token starts no other workflow, so call it.
+  release:
+    needs: tag
+    if: needs.tag.outputs.tag != ''
+    permissions:
+      contents: write
+    uses: ./.github/workflows/release.yml
+    with:
+      tag: ${{ needs.tag.outputs.tag }}

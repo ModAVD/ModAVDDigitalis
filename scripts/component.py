@@ -124,6 +124,7 @@ def main():
     packing = sub.add_parser("pack", help="check the built files and pack them")
     packing.add_argument("bundle", type=Path)
     packing.add_argument("out", type=Path)
+    packing.add_argument("--version", default="0.0.0", help="the release, 0.0.0 for any other build")
     args = parser.parse_args()
     try:
         if args.command == "env":
@@ -135,14 +136,13 @@ def main():
         if args.command == "apply":
             install_sources(args.top)
             return
-        version = (ROOT / "VERSION").read_text(encoding="ascii").strip()
         names = check_bundle(args.bundle)
         changed = sorted(set(names) ^ set(read_files(ROOT / "component-files.txt")))
         if changed:
             raise ValueError("The built files differ from component-files.txt: " + ", ".join(changed))
         args.out.mkdir(parents=True, exist_ok=True)
-        target = args.out / f"modavd-digitalis-{version}.zip"
-        pack(args.bundle, names, target, version)
+        target = args.out / f"modavd-digitalis-{args.version}.zip"
+        pack(args.bundle, names, target, args.version)
         print(f"{target.name}: {len(names)} files, {sha256(target)}")
     except (ValueError, OSError, KeyError, TypeError) as error:
         sys.exit(f"component: {error}")

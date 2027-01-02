@@ -13,7 +13,7 @@ ModAVD 的 Windows 整包自带这个组件，新引擎的 Google Play 实例默
 | `upstream.json` | 钉住的上游打包工具和转译器提交 |
 | `src/binary_translation/`、`src/native_bridge_support/` | 改过的完整源码树；迁移前的改动见[历史清单](docs/changes.md) |
 | `component-files.txt` | 组件 `system/` 目录下该有的文件，构建结果多一个、少一个都不行 |
-| `VERSION`、`changelog.d/` | 组件版本和更新说明 |
+| `changelog.d/` | 更新说明 |
 | [`bench/`](bench/README.md) | 测转译速度、核对浮点结果的工具，不进组件 |
 
 ## 改源码和更新上游
@@ -31,7 +31,15 @@ git apply --3way --directory=src/binary_translation upstream.diff
 
 ## 发版
 
-由维护者发版。更新 `VERSION`，合并后在 main 的提交上推 `vX.Y.Z` tag。CI 重新编译、跑测试、核对哈希，再发布。有新增或移除进第二位，只有修复或变更进第三位。tag 推上去就不能改也不能删，推之前确认 `changelog.d/` 里新加的文件都正好两行。
+CI 自动发版（[auto-release.yml](.github/workflows/auto-release.yml)）。main 的检查跑完后看一次，之后每小时再看一次，下面几条都满足就发：
+
+- 合并队列是空的，main 最新提交的检查全部通过。
+- 编出的组件和上一版不一样。只改测试、CI、文档不会发版。
+- CI 的[速度检查](bench/README.md#ci-里的速度检查)里，没有一项比上一版慢过 5%。
+
+版本号从上一个 tag 往后推：`changelog.d/` 里有新增（`feat`）或移除（`remove`）进第二位，其他进第三位。然后建 tag，重新编译、跑测试、核对哈希，再发布。tag 建好就不能改也不能删。
+
+不发的原因写在那次运行的摘要里。检查没过或慢过 5% 时，运行会失败；修好合入后会自动再判断。要暂停自动发版，在 Actions 页停用 Auto release。维护者也可以自己在 main 的提交上推 `vX.Y.Z` tag 来发。
 
 ## 组件
 
@@ -43,7 +51,7 @@ Release 里的 `modavd-digitalis-<版本>.zip` 解开就是 ModAVD 整包里 `sd
 2. 在实例设置的「ARM64 转译层」里选 Digitalis，或运行 `modavd set <编号> --next-translator digitalis`。留在自动时，管理器只用随包的版本，对不上就改用 Google 的转译层。
 3. 冷启动。实例里已有旧版时，第一次冷启动沿用旧版，再冷启动一次换成新的。
 
-压缩包里 `MANIFEST.txt` 的 `modavd-version` 是仓库 `VERSION` 里的版本号。同版本的不同构建用 `SHA256SUMS` 区分。
+压缩包里 `MANIFEST.txt` 的 `modavd-version` 是发布的版本号，不是发版时编的组件写 `0.0.0`。同版本的不同构建用 `SHA256SUMS` 区分。
 
 ## 排障日志
 

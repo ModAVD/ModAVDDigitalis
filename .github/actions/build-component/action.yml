@@ -1,6 +1,9 @@
 name: Build the Digitalis component
 description: Build the ModAVD Digitalis sources, run the host tests and pack the component
 inputs:
+  version:
+    description: Version to write into the component, empty for a build that is not a release
+    default: ''
   host-runner:
     description: Include the Linux ARM64 guest runner in this build for downstream CI checks
     default: 'false'
@@ -281,6 +284,8 @@ runs:
     - name: Pack
       if: inputs.android-mocks-only != 'true'
       shell: bash
+      env:
+        VERSION: ${{ inputs.version }}
       run: |
         python3 -I -B scripts/component.py pack "$DIGITALIS_WORK/dist/digitalis-prebuilts" \
-          "$RUNNER_TEMP/component"
+          "$RUNNER_TEMP/component" --version "${VERSION:-0.0.0}"

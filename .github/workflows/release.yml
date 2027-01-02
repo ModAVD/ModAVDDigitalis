@@ -3,6 +3,9 @@ name: Release
 on:
   push:
     tags: ['v*']
+  workflow_call:
+    inputs:
+      tag: {description: 'Existing tag to release, from auto-release.yml', type: string, required: true}
 
 permissions: {}
 
@@ -19,7 +22,7 @@ concurrency:
 
 jobs:
   validate:
-    if: github.repository == 'ModAVD/ModAVDDigitalis' && github.event.created && !github.event.deleted
+    if: github.repository == 'ModAVD/ModAVDDigitalis' && (inputs.tag != '' || (github.event.created && !github.event.deleted))
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -35,15 +38,15 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - name: Verify the tag, source commit, version file and numeric release order
+      - name: Verify the tag, source commit and numeric release order
         id: tag
         shell: bash
         env:
-          TAG: ${{ github.ref_name }}
+          CALLED: ${{ inputs.tag }}
         run: |
           set -euo pipefail
-          test "v$(cat VERSION)" = "$TAG" || { echo "::error::VERSION is not $TAG"; exit 1; }
-          python3 -B -I -X utf8 scripts/tag_release.py check "$TAG" "$GITHUB_REF" "$GITHUB_SHA" --output "$GITHUB_OUTPUT"
+          if [[ -n "$CALLED" ]]; then set -- "$CALLED" --dispatch; else set -- "$GITHUB_REF_NAME"; fi
+          python3 -B -I -X utf8 scripts/tag_release.py check "$1" "$GITHUB_REF" "$GITHUB_SHA" "${@:2}" --output "$GITHUB_OUTPUT"
 
   build:
     if: github.repository == 'ModAVD/ModAVDDigitalis'
@@ -60,6 +63,8 @@ jobs:
           persist-credentials: false
       - name: Build the component
         uses: ./.github/actions/build-component
+        with:
+          version: ${{ needs.validate.outputs.version }}
       - name: Transfer the component to the release job
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

@@ -16,7 +16,7 @@ Building needs Linux x86-64. Run all commands from the repository root. These to
 
 ## Speed check in CI
 
-Once CI has built the component, the `perf` job compares its speed with a baseline: main before the merge for pull requests and the merge queue, the last release for main. It is skipped when the translator is byte for byte the same. For now it only reports: it does not block merging, and `all-checks` ignores its result. Before a release, read the report of the run on main. To make it block later, add `enforce: true` to `perf` in `ci.yml` and remove `del(.perf)` from `all-checks`.
+Once CI has built the component, the `perf` job compares its speed with a baseline: main before the merge for pull requests and the merge queue, the last release for main. It is skipped when the translator is byte for byte the same. It does not block merging, and `all-checks` ignores its result, but main is not [released automatically](../README.en.md#releasing) while a workload is more than 5% slower. To make it block merging later, add `enforce: true` to `perf` in `ci.yml` and remove `del(.perf)` from `all-checks`.
 
 Three GitHub machines run 15 rounds each. A round runs the baseline, a copy of the baseline and the new component in random order and takes the ratio. For each workload, the result is the median of the 15 rounds on each machine, then the median of the three machines. More than 5% slower is reported. If the copy of the baseline is off by more than 3%, the machines were too busy and the check has to run again.
 

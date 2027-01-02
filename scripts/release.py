@@ -52,7 +52,7 @@ def main():
     try:
         name = f"modavd-digitalis-{args.version}.zip"
         if [p.name for p in args.assets.iterdir()] != [name]:
-            raise ValueError(f"Expected only {name}; is VERSION the same as the tag?")
+            raise ValueError(f"Expected only {name}")
         digest = hashlib.sha256((args.assets / name).read_bytes()).hexdigest()
         args.notes.write_text(notes(args.previous), encoding="utf-8", newline="\n")
         (args.assets / "SHA256SUMS.txt").write_bytes(f"{digest}  {name}\n".encode("ascii"))

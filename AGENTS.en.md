@@ -22,11 +22,11 @@ Edit the corresponding project under `src/`. Keep its upstream license notices. 
 **Function first, performance second.** Results have to be right and apps have to run before speed matters.
 
 - **A fix may make things slower, but by no more than 5%.** Compared with main before the merge, no workload in `bench/` and no cold start of a real game may be more than 5% slower.
-  - The `perf` job in CI measures the workloads in `bench/gate/` by itself. On main it compares with the last released component. For now it only reports and does not block merging. How to read the report is in [bench/README.en.md](bench/README.en.md#speed-check-in-ci).
+  - The `perf` job in CI measures the workloads in `bench/gate/` by itself. On main it compares with the last released component. It does not block merging, but main is not released automatically while it is more than 5% slower than the last released component. How to read the report is in [bench/README.en.md](bench/README.en.md#speed-check-in-ci).
   - Only PRs that change generated code or a hot path of the runtime need measuring. Alternate the old and the new component over several rounds and put the results in the PR. If you only changed tests, documentation or a path that is rarely taken, say in one sentence why there is nothing to measure.
   - A small loop of just the fixed instruction may slow down more, but say in the PR by how much and open an issue to follow up.
   - If it is more than 5%, first keep a fast path for ordinary inputs. If that is not enough and the fix cannot wait, a maintainer decides.
-  - Before a release, compare with the last released component as well: the total may not exceed 5% either.
+  - Compared with the last released component, the total may not exceed 5% either. CI checks that before it releases.
   - That is checked here, when this component is released. The ModAVD package takes the latest released version as it is: it does not measure its speed again and does not wait for fixes that are not released yet.
 - **An optimization must not leave anything incomplete.** Do not remove instructions or interfaces that are supported, do not disable tests, and do not trade correct results for speed.
 - Known translation errors and their progress are in ModAVD/ModAVD#1018. When you fix one, delete its entries from the known-error lists under `tests/` in the same PR, based on measured results. Do not change expected values or loosen a comparison.
@@ -42,6 +42,7 @@ Edit the corresponding project under `src/`. Keep its upstream license notices. 
 
 - This needs no build: `python3 -B -I -X utf8 -m unittest discover -s scripts -p 'test_*.py' -v`. It checks pin validation, clean source replacement and bundle hashes. On Windows use `python` instead of `python3`. If you changed `bench/workloads/android.py`, also run `python3 -B -I bench/workloads/test_android.py`.
 - If you changed component code or the upstream version, test the component built by CI on an instance, as described in [bench/README.en.md](bench/README.en.md). That only measures CPU translation speed, so run games as well. Say in the PR what you tested and how it went.
+- Merged changes are released automatically, so finish testing with a real game before the merge. A PR that changes `src/`, `upstream.json` or `component-files.txt` needs a line in its description that starts with `Game test:` and says which game ran on the component of which commit and how it went, or why none is needed. Without it the `game-test` check fails; after adding it, run that job again.
 - CI has no privacy scan. Before you push, scan with the script from ModAVD: `python <ModAVD repository>/scripts/privacy.py .`.
 - PRs are merged through the merge queue, which requires only the summary check `all-checks`; when you add a job to `ci.yml`, add it to the `needs` of `all-checks` too.
 - On a PR, only the quick checks that take a few minutes start on their own. Building the component and everything after it waits until a member of `core-contributors` or `maintainers` in the ModAVD organization approves `full-ci` with "Review deployments" on the run page. `all-checks` does not pass before that, and every push needs a new approval. Get the quick checks green and the PR ready before you ask for one. AI tools do not approve unless a member has clearly told them to. The merge queue, main and the weekly run need no approval.
@@ -49,5 +50,5 @@ Edit the corresponding project under `src/`. Keep its upstream license notices. 
 ## Issues and releases
 
 - Open issues in [ModAVD/ModAVD](https://github.com/ModAVD/ModAVD/issues), not here. Name the issue on a line of its own in the PR description, `Refs ModAVD/ModAVD#<number>`, and do not write `Fixes` or `Closes`.
-- A change users can see comes with `changelog.d/<name>.<feat|fix|change|remove>.md`, exactly two lines: Chinese, then English. CI does not check these files; the length limits are in [changelog.d/README.md](changelog.d/README.md).
-- Only the maintainer pushes `vX.Y.Z` tags, never an AI tool: pushing one publishes a release, and a tag cannot be changed or deleted.
+- A change users can see comes with `changelog.d/<name>.<feat|fix|change|remove>.md`, exactly two lines: Chinese, then English. CI checks the format and the length; the rules are in [changelog.d/README.md](changelog.d/README.md).
+- Once the checks of main have passed and the merge queue is empty, CI creates a `vX.Y.Z` tag and publishes the release, see [Releasing](README.en.md#releasing). There is no version number to change and no tag to push by hand. A tag cannot be changed or deleted once it exists.
