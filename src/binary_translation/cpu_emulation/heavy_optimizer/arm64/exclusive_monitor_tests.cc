@@ -41,18 +41,24 @@ namespace {
 enum Tier { kInterpreter, kLite, kHeavy };
 constexpr Tier kTiers[] = {kInterpreter, kLite, kHeavy};
 
-// Guest code that runs from its first instruction to its end.
+// Guest code that runs from its first instruction to its end, or only the first `length`
+// instructions of it.
 class GuestCode {
  public:
-  GuestCode(Tier tier, std::vector<uint32_t> insns) : tier_(tier), code_(std::move(insns)) {
+  GuestCode(Tier tier, std::vector<uint32_t> insns, size_t length = 0)
+      : tier_(tier), length_(length ? length : insns.size()), code_(std::move(insns)) {
     code_.push_back(0xd503201f);  // nop, not part of it
     if (tier == kInterpreter) return;
     auto* cache = TranslationCache::GetInstance();
     cache->InvalidateGuestRange(pc(), stop_pc() + 4);
     MachineCode machine_code;
     if (tier == kHeavy) {
-      auto [stop, ok, n] =
-          HeavyOptimizeRegion(pc(), &machine_code, HeavyOptimizeParams{.end_pc = stop_pc()});
+      // The translator sees the other instructions even if it does not get to them.
+      auto [stop, ok, n] = HeavyOptimizeRegion(
+          pc(),
+          &machine_code,
+          HeavyOptimizeParams{.max_number_of_instructions = length_,
+                              .end_pc = pc() + (code_.size() - 1) * 4});
       EXPECT_TRUE(ok);
       EXPECT_EQ(stop, stop_pc());
     } else {
@@ -93,11 +99,12 @@ class GuestCode {
   }
 
   [[nodiscard]] GuestAddr pc() const { return ToGuestAddr(code_.data()); }
-  [[nodiscard]] GuestAddr stop_pc() const { return pc() + (code_.size() - 1) * 4; }
+  [[nodiscard]] GuestAddr stop_pc() const { return pc() + length_ * 4; }
   [[nodiscard]] const RecoveryMap& recovery_map() const { return exec_->recovery_map(); }
 
  private:
   Tier tier_;
+  size_t length_;
   std::vector<uint32_t> code_;
   std::unique_ptr<ScopedExecRegion> exec_;
 };
@@ -581,6 +588,110 @@ TEST(Arm64ExclusiveMonitor, JumpBetweenLoadAndStoreLeavesTheRegion) {
       code.Run(&state);
       EXPECT_EQ(state.cpu.x[2], 0u);
       EXPECT_EQ(cell[0], kB0);
+    }
+  }
+}
+
+// If nothing else can happen between the two, the heavy tier does not store the version.
+TEST(Arm64ExclusiveMonitor, StraightPairKeepsTheVersionInARegister) {
+  constexpr uint32_t kAddX4X0 = 0x91000404;  // add x4, x0, #1
+  constexpr uint32_t kStlxrW2X3X10 = 0xc802fd43;
+  constexpr uint64_t kUntouched = 0x5aa55aa55aa55aa5;
+  enum { kAlways, kIfX10IsX1, kNever };
+  static const struct {
+    const char* name;
+    std::vector<uint32_t> insns;
+    bool is_straight;
+    int succeeds;
+  } kCases[] = {
+      {"adjacent", {kLdaxrX0X1, kStlxrW2X3X1}, true, kAlways},
+      {"add", {kLdaxrX0X1, kAddX4X0, kStlxrW2X3X1}, true, kAlways},
+      {"cbz x9, .+8", {kLdaxrX0X1, 0xb4000049, kStlxrW2X3X1}, false, kAlways},
+      {"cmp x0, x4; b.eq .+4", {kLdaxrX0X1, 0xeb04001f, 0x54000020, kStlxrW2X3X1}, false, kAlways},
+      {"mov x1, x10", {kLdaxrX0X1, 0xaa0a03e1, kStlxrW2X3X1}, false, kIfX10IsX1},
+      {"another register", {kLdaxrX0X1, kAddX4X0, kStlxrW2X3X10}, false, kIfX10IsX1},
+      {"ldaxr x1, [x1]", {0xc85ffc21, kAddX4X0, kStlxrW2X3X1}, false, kNever},
+      {"ldaxr xzr, [x1]", {0xc85ffc3f, kAddX4X0, kStlxrW2X3X1}, true, kAlways},
+  };
+  alignas(16) static uint64_t cell[2], other[2];
+  for (const auto& c : kCases) {
+    GuestCode code(kHeavy, c.insns);
+    for (uint64_t watched : {0, int{kExclusiveMonitorWatched}}) {
+      for (bool is_other : {false, true}) {
+        SCOPED_TRACE(testing::Message() << c.name << ", " << watched << ", " << is_other);
+        for (uint64_t* address : {cell, other}) {
+          GetExclusiveMonitorEntry(ToGuestAddr(address))->store(watched);
+        }
+        // The value is an address, too: one case reads its own base register.
+        const uint64_t value = ToGuestAddr(other);
+        cell[0] = other[0] = value;
+        ThreadState state{};
+        state.cpu.x[1] = ToGuestAddr(cell);
+        state.cpu.x[3] = kB0;
+        state.cpu.x[9] = 1;  // and x4 is 0: neither branch is taken
+        state.cpu.x[10] = ToGuestAddr(is_other ? other : cell);
+        state.reservation_version = kUntouched;
+        code.Run(&state);
+        const bool succeeds = c.succeeds == kAlways || (c.succeeds == kIfX10IsX1 && !is_other);
+        EXPECT_EQ(state.cpu.x[2], succeeds ? 0u : 1u);
+        EXPECT_EQ(cell[0], succeeds ? kB0 : value);
+        EXPECT_EQ(other[0], value);
+        EXPECT_EQ(state.cpu.reservation_address, 0u);
+        EXPECT_EQ(state.reservation_version == kUntouched, c.is_straight);
+      }
+    }
+  }
+}
+
+// The translator looks ahead to the store-exclusive, but the region may end before it. Then the
+// store-exclusive needs the reservation. It may fail once, see StoreFailsOnceIfNobodyHadToTell.
+TEST(Arm64ExclusiveMonitor, RegionEndsBetweenLoadAndStore) {
+  alignas(16) static uint64_t cell[2];
+  const std::vector<uint32_t> insns{kLdaxrX0X1, 0x91000404, 0x91000404, kStlxrW2X3X1};
+  for (size_t length : {1, 2, 3}) {
+    GuestCode load(kHeavy, insns, length);
+    for (Tier tier : kTiers) {
+      SCOPED_TRACE(testing::Message() << length << ", " << tier);
+      GuestCode store(tier, {kStlxrW2X3X1});
+      GetExclusiveMonitorEntry(ToGuestAddr(cell))->store(0);
+      cell[0] = kA0;
+      ThreadState state{};
+      state.cpu.x[1] = ToGuestAddr(cell);
+      state.cpu.x[3] = kB0;
+      for (int attempt = 0; attempt < 2; attempt++) {
+        load.Run(&state);
+        EXPECT_EQ(state.cpu.reservation_address, ToGuestAddr(cell));
+        store.Run(&state);
+      }
+      EXPECT_EQ(state.cpu.x[2], 0u);
+      EXPECT_EQ(cell[0], kB0);
+    }
+  }
+}
+
+// A pair in between for another address ends an older reservation, wherever it keeps its version.
+TEST(Arm64ExclusiveMonitor, StraightPairClearsAnOlderReservation) {
+  alignas(16) static uint64_t cell[2], other[2];
+  GuestCode pair(kHeavy, {kLdaxrX0X1, 0x91000404, kStlxrW2X3X1});
+  for (Tier load_tier : kTiers) {
+    for (Tier store_tier : kTiers) {
+      SCOPED_TRACE(testing::Message() << load_tier << " " << store_tier);
+      GuestCode load(load_tier, {kLdaxrX0X1});
+      GuestCode store(store_tier, {kStlxrW2X3X1});
+      cell[0] = other[0] = kA0;
+      ThreadState state{};
+      state.cpu.x[3] = kB0;
+      state.cpu.x[1] = ToGuestAddr(cell);
+      load.Run(&state);
+      ASSERT_EQ(state.cpu.reservation_address, ToGuestAddr(cell));
+      state.cpu.x[1] = ToGuestAddr(other);
+      pair.Run(&state);
+      EXPECT_EQ(state.cpu.x[2], 0u);
+      EXPECT_EQ(other[0], kB0);
+      state.cpu.x[1] = ToGuestAddr(cell);
+      store.Run(&state);
+      EXPECT_EQ(state.cpu.x[2], 1u);
+      EXPECT_EQ(cell[0], kA0);
     }
   }
 }

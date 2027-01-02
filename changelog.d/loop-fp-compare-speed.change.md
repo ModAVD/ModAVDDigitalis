@@ -1,2 +1,2 @@
-循环里反复比较浮点数、把浮点数转成整数的应用和游戏，运行快了一点。
-Apps and games that compare floating-point numbers or convert them to integers inside loops run slightly faster.
+缩短 ARM64 循环里浮点比较和浮点转整数的转译，减少检查控制位的开销。
+Shorten ARM64 translations of floating-point comparisons and conversions to integers in loops: checking the control bits costs less.

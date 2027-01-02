@@ -1476,7 +1476,33 @@ class HeavyOptimizerFrontend {
   // For a load-exclusive. It goes before the load of the value, but only a load that did not fault
   // may replace the reservation. Unless is_simple, others have to tell about their writes from now
   // on.
-  [[nodiscard]] Register GetMonitorVersion(Register base, bool is_simple = false);
+  [[nodiscard]] Register GetMonitorVersion(Register base,
+                                           bool is_simple = false,
+                                           Register* index = nullptr);
+
+  // What a store-exclusive needs to know about its load-exclusive.
+  struct TakenReservation {
+    Register index;    // the entry of the monitor
+    Register version;  // what the entry was; no_register: still in ThreadState
+    Register value;
+  };
+
+  // The last load-exclusive of the region that is one of a pair as in FindSimpleExclusive. Nothing
+  // else can need the version between the two, so the store-exclusive takes it and the entry from
+  // the registers and removes the store of the version. Until then it is there, as the region may
+  // end before the store-exclusive. The address and the value stay in ThreadState: keeping them in
+  // registers, too, made a tight loop of such a pair 9% faster on Zen 5, but 8% to 11% slower on
+  // Zen 3 and Zen 4.
+  struct LoadExclusive {
+    GuestAddr pc;
+    MachineBasicBlock* bb;
+    MachineInsnList::iterator version_store;
+    Register index, version;
+  };
+  std::optional<LoadExclusive> load_exclusive_;
+  // Whether every way from the load-exclusive that many instructions back to the store-exclusive
+  // at pc_ is the straight one, with the same address.
+  [[nodiscard]] bool IsStraightExclusive(unsigned distance) const;
 
   // Where the parts of a store-exclusive go on.
   struct StoreExclusiveBlocks {
@@ -1484,11 +1510,12 @@ class HeavyOptimizerFrontend {
     MachineBasicBlock* unlock_and_fail;
     MachineBasicBlock* fail;
   };
-  // Clears the reservation. Returns the index of the entry, or fails if the reservation is for
-  // another address.
-  [[nodiscard]] Register TakeReservation(Register base, const StoreExclusiveBlocks& blocks);
+  // Clears the reservation and returns it, or fails if it is for another address.
+  [[nodiscard]] TakenReservation TakeReservation(Register base,
+                                                 const StoreExclusiveBlocks& blocks,
+                                                 const LoadExclusive* load = nullptr);
   // Fails if somebody has written since the load-exclusive, or if somebody has the lock.
-  void TryLockMonitor(Register index, const StoreExclusiveBlocks& blocks);
+  void TryLockMonitor(const TakenReservation& reservation, const StoreExclusiveBlocks& blocks);
   void UnlockMonitor(Register index);
   // The CMPXCHG after TryLockMonitor has just been emitted.
   void FinishStoreExclusive(uint8_t rs,

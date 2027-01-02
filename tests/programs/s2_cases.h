@@ -426,7 +426,9 @@ static void check_s2_altered_signature(void) {
     r.pointer = (uintptr_t)&s2_signed_object;
     r.with_signature = s2_pacia(r.pointer, modifier);
     s2_signature_step = 1;
-    REC(rt_sigaction, 820, s2_autia(r.with_signature ^ (d13_negative ? bit : 0), modifier) == r.pointer);
+    const uint64_t first = s2_autia(r.with_signature ^ (d13_negative ? bit : 0), modifier);
+    /* A trap leaves the operand. That is the pointer itself if this bit was the whole signature. */
+    REC(rt_sigaction, 820, first == r.pointer && !(s2_signature_traps & 2));
     s2_signature_step = 2;
     r.altered = r.with_signature ^ (d13_negative ? 0 : bit);
     r.result = s2_autia(r.altered, modifier);
