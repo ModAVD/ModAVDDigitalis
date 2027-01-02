@@ -4,6 +4,8 @@
 
 After changing the source or its upstream version, use these tools to compare translation speed and to check the results of single-precision fused multiply-add. Building, packing and releasing the component do not use this directory.
 
+See the [ARM64 CPU v1 benchmark](arm64-v1/README.en.md) to compare the two latest releases on different hosts or test a local build against the latest release. Each host reruns Google's translator and native x86_64 controls. The report covers 19 workloads, CoreMark and instruction agreement, with an archive for [#105](https://github.com/ModAVD/ModAVDDigitalis/issues/105). Measure game cold starts and frame rates separately.
+
 | File | Purpose |
 |---|---|
 | `workloads/mix.c`, `workloads/build-android.sh`, `workloads/android.py` | Time five CPU workloads in an Android instance |

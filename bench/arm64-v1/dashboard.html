@@ -1,0 +1,461 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'">
+<title>Digitalis · ARM64 转译性能</title>
+<style>
+:root{color-scheme:light;--base:#f4f6f8;--ink:#182636;--sub:#566473;--mute:#647383;--border:#e0e5ea;--green:#007466;--green2:#0e8f7c;--teal-bg:#e0f4ef;--navy:#152d40;--blue:#456a9c;--orange:#a34319;--card:white;--light:#f7f9fb;--highlight:#effaf6;--left:#e9eef2;--focus:#0a7769;font-family:"Inter","Inter Variable","PingFang SC","Microsoft YaHei UI","Noto Sans CJK SC",Arial,sans-serif}
+*{box-sizing:border-box}
+body{margin:0;background:var(--base);color:var(--ink);font-size:14px;font-variant-numeric:tabular-nums;line-height:1.55}
+h1,h2,h3,p{margin:0}h1{font-size:clamp(25px,2.5vw,34px);letter-spacing:-.8px;font-weight:740;line-height:1.3}
+h2{font-size:18px;letter-spacing:-.2px;line-height:1.4}h3{font-size:15px}
+button,select,input{font:inherit;color:inherit}button,select,.button{border-radius:7px;background:var(--card);border:1px solid #cfd8de;padding:8px 13px;cursor:pointer;font-size:13px;font-weight:560;line-height:1.4}
+button:focus-visible,select:focus-visible,a:focus-visible,summary:focus-visible,input:focus-visible{outline:3px solid #0cb4a0;outline-offset:3px}
+button:hover,select:hover,.button:hover{border-color:var(--green);color:var(--green)}
+button:disabled{opacity:.5;cursor:default}
+button svg,.button svg{width:15px;height:15px;vertical-align:-3px;margin-right:6px;stroke:currentColor;stroke-width:1.7;fill:none}
+.wrap{width:min(1376px,calc(100% - 80px));margin:auto}
+nav{background:#fff;border-bottom:1px solid var(--border)}
+nav .wrap,.flex,.heading,.tabs,.words,.chooser,.actions,.pair{display:flex;align-items:center}
+nav .wrap,.flex,.heading{justify-content:space-between;gap:20px}
+nav .wrap{height:62px}
+.brand{display:flex;align-items:center;gap:9px;letter-spacing:-.45px;font-size:17px;font-weight:710}
+.brand svg{width:27px;height:27px}
+.brand .slash{color:#adbac3;font-weight:420;font-size:18px}
+.version{font-size:11px;letter-spacing:.25px;font-weight:550;border:1px solid var(--border);padding:2px 7px;background:var(--light);color:var(--sub);border-radius:5px;margin-left:5px}
+.actions{gap:8px}
+.strongBtn{color:#fff;background:var(--green);border-color:var(--green)}
+.strongBtn:hover{background:#045e55;color:#fff}
+.heading{padding:29px 0 22px;align-items:flex-end;flex-wrap:wrap}
+.words{gap:9px;flex-wrap:wrap;font-size:13px;color:var(--sub);margin-top:8px}
+.words span+span:before{content:"·";padding-right:9px;color:#89939b}
+.chooser{gap:12px;color:var(--sub);font-size:13px;flex-wrap:wrap}
+.chooser select{max-width:290px;color:var(--ink);padding:8px 28px 8px 11px}
+.chooser label{display:flex;gap:8px;align-items:center}
+.kpis{display:grid;grid-template-columns:1.16fr 1fr 1fr 1fr;overflow:hidden;border:1px solid var(--border);border-radius:13px;background:var(--card);box-shadow:0 1px 2px #1a384005}
+.stat{padding:20px 24px 18px;position:relative;display:flex;flex-direction:column;gap:3px;align-items:flex-start}
+.stat+.stat:before{content:"";position:absolute;left:0;top:20%;height:60%;width:1px;background:var(--border)}
+.stat .number{font-size:clamp(24px,2.3vw,33px);font-weight:690;line-height:1.35;letter-spacing:-1.1px}
+.stat .name{font-size:13px;color:var(--sub);font-weight:540}
+.stat small{font-size:12px;color:var(--sub)}.stat .pct{font-size:.65em;margin-left:2px;letter-spacing:0}
+.stat.lead{background:var(--navy);color:white}
+.stat.lead .name,.stat.lead small{color:#d7e6ee}
+.stat.lead .number{color:#89ecd5}
+.stat.lead+.stat:before{display:none}
+.tabs{gap:30px;margin-top:16px;overflow:auto;white-space:nowrap;scrollbar-width:thin;border-bottom:1px solid #d6dee3}
+.tabs button{border:none;background:transparent;position:relative;font-size:14px;padding:12px 1px 14px;color:var(--sub);border-radius:0}
+.tabs button.active{color:var(--green);font-weight:680}
+.tabs button.active:after{content:"";position:absolute;height:3px;bottom:0;left:0;right:0;background:var(--green);border-radius:3px 3px 0 0}
+.tabs button:hover{color:var(--green)}
+.panel{border:1px solid var(--border);border-radius:12px;background:var(--card);margin-top:18px;overflow:hidden;box-shadow:0 1px 2px #1a384003}
+.panelHead{padding:20px 22px 17px;flex-wrap:wrap;align-items:center;gap:14px}
+.caption{font-size:13px;color:var(--sub);margin-top:5px}
+.tiny,.muted,.note,.foot{color:var(--sub);font-size:12px}
+.note{padding:13px 22px;line-height:1.8;border-top:1px solid var(--border)}
+.note p+p{margin-top:4px}
+.note b{font-weight:640;color:var(--ink)}
+.scroll{overflow:auto;position:relative;scrollbar-width:thin}
+table{border-collapse:separate;border-spacing:0;width:100%;font-size:13px;white-space:nowrap;text-align:right}
+th,td{padding:11px 15px;vertical-align:middle;line-height:1.45;border-bottom:1px solid #edf0f2}
+th{background:var(--light);border-top:1px solid #eef1f3;border-bottom:1px solid var(--border);color:var(--sub);font-size:12px;font-weight:570}
+th:first-child,td:first-child{text-align:left;padding-left:22px;position:sticky;left:0;background:var(--rowbg,white);z-index:2}
+th:first-child{background:var(--light)}td:last-child,th:last-child{padding-right:22px}
+tr{--rowbg:#ffffff}
+tr:nth-child(even){--rowbg:#fcfdfd}
+td{background:var(--rowbg)}
+tbody tr:last-child td{border-bottom:none}
+tbody tr.picked{--rowbg:var(--highlight)}
+tbody tr.picked td:first-child{box-shadow:inset 3px 0 var(--green)}
+tbody tr.base{--rowbg:#f1f5fb;color:#324f73}
+tbody tr:hover{--rowbg:#f1f7f7}
+tbody tr.ref{--rowbg:var(--light);color:var(--sub)}
+td.rowName{font-weight:600;min-width:164px}
+.rowlink,th button,.link{border:0;border-radius:0;background:transparent;padding:0;color:inherit;font:inherit;text-align:inherit}
+.rowlink{text-decoration:underline;text-underline-offset:4px;text-decoration-color:transparent}
+.rowlink:hover{text-decoration-color:currentColor}
+.pickMark{white-space:nowrap;display:inline-block;font-size:10px;letter-spacing:.05em;margin-left:7px;border-radius:4px;padding:2px 6px;color:var(--green);background:#d3eee6;font-weight:620}
+.base .pickMark{color:#355a86;background:#dbe8fa}
+.sub{font-size:11px;line-height:1.3;color:var(--mute);padding-top:3px}
+.good{color:var(--green)}.slower{color:var(--orange)}.normal{color:var(--sub)}
+.num{font-weight:610}
+.bargroup{display:flex;align-items:center;gap:13px;justify-content:space-between}
+.bargroup strong{min-width:70px;text-align:right;font-weight:650}
+.track{background:#e7edef;position:relative;flex:1;height:9px;border-radius:3px;min-width:126px;overflow:hidden}
+.fill{height:100%;background:var(--green2);position:absolute;left:0;top:0;border-radius:3px}
+.fill.slow{background:#c5774a}.fill.stock{background:var(--blue)}
+.cut{position:absolute;width:1.5px;height:100%;background:#142e42;opacity:.8;top:0}
+th.barcol{min-width:238px;width:26%;text-align:right}
+.sort{margin-left:5px;color:#8b9ca5;font-size:11px}.sort.on{color:var(--green)}
+.legend{display:flex;gap:15px;align-items:center;flex-wrap:wrap;font-size:12px;color:var(--sub)}
+.dot{display:inline-block;width:9px;height:9px;border-radius:2px;margin-right:5px;background:var(--green2)}
+.dot.stock{background:var(--blue)}.dot.slow{background:#c5774a}
+.dash{display:inline-block;height:11px;vertical-align:-1px;margin-right:6px;border-left:2px solid var(--navy)}
+.flexRow{display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+.foot{margin:20px 0 35px;line-height:1.7}
+.tip{line-height:1.7;font-size:13px;border-radius:9px;padding:14px 18px;background:#e8f0f4;color:#3b5264;margin-top:16px}
+.err{background:#fff0e3;color:#92400e}
+.link{color:var(--green);font-weight:610}
+.link:hover{text-decoration:underline}
+.heat td{padding:7px 12px}
+.heat span{display:block;border-radius:5px;padding:5px 8px}
+td.cell{padding:6px 5px}
+.heat th:not(:first-child){max-width:135px;white-space:normal;}
+.badge{font-size:11px;border-radius:5px;padding:3px 7px;background:var(--teal-bg);color:var(--green)}
+.badge.gray{background:#e8edf0;color:#566473}
+.env{display:grid;grid-template-columns:1fr 1fr;gap:0 32px;padding:0 22px 16px}
+.env div{display:grid;grid-template-columns:130px 1fr;padding:12px 0;gap:8px;border-bottom:1px solid var(--border);font-size:13px;overflow-wrap:anywhere}
+.env b{font-weight:520;color:var(--sub)}
+.env em{font-style:normal}
+.methods{margin:0 22px 22px;line-height:1.8;font-size:13px}
+.methods ol{padding-left:20px}.methods li+li{margin-top:7px}
+pre{background:#152d40;color:#f0f6fb;border-radius:7px;padding:15px;overflow:auto;line-height:1.7;font-size:12px}
+code,pre{font-family:ui-monospace,"Cascadia Code","Noto Sans Mono",monospace}
+.hash{font:11px ui-monospace,monospace;max-width:420px;min-width:210px;overflow-wrap:anywhere;white-space:normal;text-align:left}
+.matrix{padding:0 14px 5px}
+.matrix .scroll{border-radius:6px}
+.overview td{padding-top:10px;padding-bottom:10px}
+.pair{gap:7px}
+.center{text-align:center}
+.spark{display:inline-flex;align-items:center;gap:3px;vertical-align:middle;height:20px}
+.spark span{width:6px;display:inline-block;background:#8aafa8;align-self:end;border-radius:2px 2px 0 0}
+.empty{padding:36px 24px 44px;text-align:center;color:var(--sub)}
+.empty h2{color:var(--ink);margin-bottom:10px}
+.empty p{max-width:600px;margin:0 auto 18px}
+#alert:empty{display:none}
+#alert{overflow-wrap:anywhere}
+.controls{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+.mobile{display:none}
+@media(max-width:1000px){.wrap{width:calc(100% - 36px)}.stat{padding:16px}.stat small{font-size:11px}.heading{gap:14px}.env{grid-template-columns:1fr}.tabs{gap:22px}.desktop{display:none}.mobile{display:inline}.panelHead{padding:16px}.note{padding:12px 16px}td,th{padding:10px 11px}th:first-child,td:first-child{padding-left:16px;box-shadow:1px 0 #dfe6eb}.bargroup{gap:8px}.track{min-width:100px}.overview th.barcol{min-width:179px}.legend{gap:12px}.caption{font-size:12px}}
+@media(max-width:740px){.wrap{width:calc(100% - 24px)}nav .wrap{height:53px;gap:7px}.brand{font-size:14px;gap:6px}.brand svg{width:22px}.actions{gap:6px}.actions button{font-size:12px;padding:7px 9px}.actions button svg{margin:0}.version{display:none}.kpis{grid-template-columns:1fr 1fr}.stat{padding:13px 14px;gap:2px}.stat .number{font-size:25px}.stat:nth-child(n+3){border-top:1px solid var(--border)}.stat:nth-child(3):before{display:none}.stat .name{font-size:12px}.heading{padding:20px 0 14px;align-items:start;display:block}.heading .chooser{margin-top:12px}.words{font-size:12px;gap:4px 8px}.words span+span:before{display:none}.words span:first-child{width:100%}.tabs{gap:21px;margin-top:9px}.tabs button{font-size:13px;outline-offset:-3px}.panel{margin-top:12px}.panelHead{padding:14px;gap:10px}.flex{gap:10px;flex-wrap:wrap}.chooser select{font-size:12px;max-width:220px;padding:7px 9px}.chooser{gap:8px;font-size:12px}.note{padding:12px 14px}.track{min-width:68px}.bargroup strong{min-width:60px}.bargroup{gap:6px}table{font-size:12px}th,td{padding:10px 8px}.overview th.barcol{min-width:156px}th:first-child,td:first-child{padding-left:12px;max-width:135px;white-space:normal}td.rowName{min-width:118px}.pickMark{font-size:9px;padding:2px 4px;margin-left:5px}.env{padding:0 14px 14px}.env div{grid-template-columns:90px 1fr;font-size:12px}.methods{margin:0 14px 14px}.matrix{padding:0 8px 8px}.foot{font-size:11px}.controlWide{display:none}h2{font-size:16px}.tip{padding:12px 14px;font-size:12px}.sub{font-size:10px}.hash{min-width:220px}}
+@media print{body{background:white;font-size:10px;print-color-adjust:exact;-webkit-print-color-adjust:exact}.wrap{width:100%}nav .wrap{height:40px}.chooser,.tabs,.actions,.link,#alert,.foot{display:none}.heading{padding:12px 0}.panel,.kpis{box-shadow:none}.panel{overflow:visible}th,td,.overview td{padding:6px;font-size:10px}.scroll{overflow:visible}td.rowName{min-width:100px}.track{min-width:50px}.overview th.barcol{min-width:138px}.stat{padding:10px}.stat .number{font-size:22px}tr{break-inside:avoid}.panelHead,.note{padding:12px}.stat .name,.stat small,.caption,.note{font-size:10px}th:first-child,td:first-child{position:static;padding-left:7px}td:last-child,th:last-child{padding-right:7px}.bargroup strong{min-width:47px}.legend{font-size:10px}.panelHead{break-after:avoid}h1{font-size:24px}.tip{font-size:10px} .heat td{padding:4px}.heat span{padding:2px}.heat th:not(:first-child){max-width:88px}}
+@media screen and (max-width:550px){
+ .tabs{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:0 4px;overflow:visible}
+ .tabs button{padding:9px 0 11px;justify-content:center}
+ .tabs button.active{background:#e4f4f0;border-radius:6px 6px 0 0}
+ .heading .chooser label{white-space:nowrap}
+ .heading .chooser select{max-width:calc(100vw - 106px)}
+}
+</style>
+</head>
+<body>
+<nav><div class="wrap">
+<div class="brand"><svg viewBox="0 0 32 32" aria-hidden="true"><rect width="32" height="32" rx="8" fill="#142e43"/><path d="M8 24V8h7a8 8 0 1 1 0 16h-2" fill="none" stroke="#90ecce" stroke-width="3.4"/><path d="M13 16h8" stroke="#fff" stroke-width="3.4"/></svg>ModAVD<span class="slash">/</span>Digitalis<span class="version" id="version"></span></div>
+<div class="actions"><input id="upload" type="file" accept=".json" hidden multiple>
+<button id="import" aria-label="导入其他机器的 summary.json" title="导入其他机器的 summary.json"><svg viewBox="0 0 20 20"><path d="M4 10v6h12v-6M10 12V2m-4 4 4-4 4 4"/></svg><span class="controlWide">导入对照</span></button>
+<button id="export" class="strongBtn" title="导出当前表格 CSV" aria-label="导出当前表格 CSV"><svg viewBox="0 0 20 20"><path d="M4 12v5h12v-5M10 2v10m-4-4 4 4 4-4"/></svg><span class="controlWide">导出 CSV</span></button></div>
+</div></nav>
+<main class="wrap">
+<section class="heading"><div><h1>ARM64 转译性能</h1><div class="words" id="words"></div></div><div id="choices" class="chooser"></div></section>
+<div id="alert" role="status"></div>
+<section id="kpis" class="kpis" aria-label="选中版本的结果"></section>
+<div id="tabs" class="tabs" aria-label="查看不同测试数据"></div>
+<section id="body"></section>
+<div class="foot">每台机器单独以 Google 官转为 100%。CPU 热循环不包含启动、图形渲染和实际游戏帧率。<br>数据仅在此页面本地处理。点击列名可排序，窄屏可横向滚动表格。</div>
+</main>
+<script id="payload" type="application/json">@@REPORT_DATA@@</script>
+<script>
+'use strict';
+const models=JSON.parse(document.getElementById('payload').textContent);
+const $=s=>document.getElementById(s);
+const esc=s=>String(s??'').replace(/[&<>"']/g,x=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[x]));
+const fmt=(v,n=2)=>Number.isFinite(v)?v.toLocaleString('en-US',{minimumFractionDigits:n,maximumFractionDigits:n}):'—';
+const per=(v,n=2)=>v==null?'—':fmt(v,n)+'%';
+const signed=v=>(v>0?'+':'')+fmt(v)+'%';
+const tone=x=>x==null||Math.abs(x-100)<0.005?'normal':x>100?'good':'slower';
+const rate=(r,t='suite',k='exact')=>r[t]?r[t][k]*100/r[t].total:null;
+const gm=a=>Math.exp(a.reduce((s,v)=>s+Math.log(v),0)/a.length);
+const gname=k=>({physics:'游戏计算',intloop:'标量与浮点',hdr:'像素处理',deflate:'通用负载',reverse:'链表与状态机'})[k]||'';
+const names=['版本总览','19 项负载','指令一致率','轮次与波动','跨机对比','测试环境'];
+let crossVersion='', page=0, machine=0, selected='', compare='google', sorting='', descending=true, expanded=false, showMs=false;
+const model=()=>models[machine];
+const byid=id=>model().rows.find(r=>r.id===id);
+const chosen=()=>byid(selected);
+const opt=(v,title,on)=>'<option value="'+esc(v)+'"'+(on?' selected':'')+'>'+esc(title)+'</option>';
+const rowsOpt=(v,inc=true)=>model().rows.filter(r=>inc||r.id!=='native').map(r=>opt(r.id,r.name,r.id===v)).join('');
+const shortCPU=m=>m.env.cpu.replace(' Processor','').replace(/ \d+-Core$/,'').replaceAll('(R)','').replaceAll('(TM)','');
+const cacheText=e=>e.l3_mib?.length?e.l3_mib.join(' + ')+' MiB L3':'';
+const machineName=i=>['M'+(i+1),shortCPU(models[i]),cacheText(models[i].env)].filter(Boolean).join(' · ');
+const batchLabel=(d,i)=>{
+ const cpu=shortCPU(d).replace(/^(?:AMD Ryzen [3579]|Intel Core) /i,'').replace(/\s+CPU\b.*/i,'');
+ const label=cpu.length>17?cpu.slice(0,15)+'…':cpu;
+ const cache=d.env.l3_mib?.length?d.env.l3_mib.join('+')+' MiB':'';
+ return ['M'+(i+1),label,cache,(d.rows.length-1)+' 组'].filter(Boolean).join(' · ');
+};
+const compact=e=>String(e.affinity||'').split(',').reduce((arr,c)=>{
+ const end=arr.at(-1);if(end&&Number(c)===Number(end[1])+1)end[1]=c;else arr.push([c,c]);return arr
+},[]).map(([a,b])=>a===b?a:a+'–'+b).join(', ');
+function setMachine(i){
+  machine=i;
+  if(!byid(selected)) selected=model().rows.at(-2).id;
+  if(!byid(compare)) compare='google';
+}
+function switchPage(p){page=p; sorting=''; descending=true; expanded=false; render()}
+function legend(){return '<div class="legend"><span><i class="dot stock"></i>Google 官转</span><span><i class="dot"></i>高于基准</span><span><i class="dot slow"></i>低于基准</span><span><i class="dash"></i>100%</span></div>'}
+function stat(k,v,sub,lead=false){return '<div class="stat'+(lead?' lead':'')+'"><div class="name">'+k+'</div><div class="number">'+v.replace('%','<span class="pct">%</span>')+'</div><small>'+sub+'</small></div>'}
+function panel(title,desc,action,contents,foot=''){
+  return '<article class="panel"><div class="flex panelHead"><div><h2>'+title+'</h2><p class="caption">'+desc+'</p></div>'+action+'</div>'+contents+(foot?'<div class="note">'+foot+'</div>':'')+'</article>'
+}
+function th(label,k='',cls=''){
+  const active=sorting===k;
+  return '<th scope="col" class="'+cls+'"'+(k&&active?' aria-sort="'+(descending?'descending':'ascending')+'"':'')+'>'+(k?'<button data-sort="'+k+'">'+esc(label)+'<span aria-hidden="true" class="sort'+(active?' on':'')+'">'+(active?(descending?'↓':'↑'):'↕')+'</span></button>':esc(label))+'</th>'
+}
+function sorted(rows,flds){
+  if(!flds[sorting]) return rows;
+  const sign=descending?-1:1;
+  return [...rows].sort((a,b)=>{
+    let x=flds[sorting](a), y=flds[sorting](b);
+    if(x==null || y==null) return (x==null)-(y==null);
+    return sign*(typeof x==='string'?x.localeCompare(y,'zh-CN',{numeric:true}):x-y)
+  })
+}
+function table(head,body,cls=''){return '<div class="scroll" tabindex="0"><table class="'+cls+'"><thead><tr>'+head+'</tr></thead><tbody>'+body+'</tbody></table></div>'}
+function rowStyle(r){return r.id==='google'?'base':r.id==='native'?'ref':r.id===selected?'picked':''}
+function rowTitle(r){
+ const tag=r.id==='google'?'基准':r.id===selected?'选中':'';
+ return '<td class="rowName">'+(r.id==='native'?esc(r.name):'<button class="rowlink" data-id="'+esc(r.id)+'" title="选择本版本">'+esc(r.name)+'</button>')+(tag?'<span class="pickMark" data-omit>'+tag+'</span>':'')+'</td>'
+}
+function bar(x,cap,stock=false){
+ if(x==null) return '—';
+ const type=stock?'stock':x<100?'slow':'';
+ return '<div class="bargroup"><span class="track" aria-hidden="true"><span class="fill '+type+'" style="width:'+Math.min(100,100*x/cap)+'%"></span><span class="cut" style="left:'+(10000/cap)+'%"></span></span><strong>'+per(x)+'</strong></div>'
+}
+function delta(x){return '<span class="'+tone(x)+'">'+(x==null?'—':signed(x-100))+'</span>'}
+function counts(r,t='suite',k='exact',number=false){
+ if(!r[t])return '—';
+ const a=r.accuracies.map(x=>x[t][k]);
+ const lo=Math.min(...a),hi=Math.max(...a),n=r[t].total;
+ const over=v=>number?fmt(v,0):per(100*v/n);
+ return lo===hi?over(lo):over(lo)+'–'+over(hi)
+}
+function overview(){
+ const d=model(), rows=d.rows.slice(0,-1), nat=d.rows.at(-1);
+ const cap=Math.ceil(Math.max(110,...rows.map(r=>r.speed||0))/10)*10;
+ const head=th('版本','name')+th('相对官转','speed','barcol')+th('转译效率','eff')+th('CoreMark 次/秒','core')+th('CoreMark 比','core_pct')+th('结果位','bits')+th('严格一致','exact')+th('FMA 严格','fma');
+ const vals=sorted(rows,{name:r=>r.name,speed:r=>r.speed,eff:r=>r.eff,core:r=>r.core,core_pct:r=>r.core_pct,bits:r=>rate(r,'suite','value'),exact:r=>rate(r),fma:r=>rate(r,'fma')});
+ const body=vals.map(r=>'<tr class="'+rowStyle(r)+'">'+rowTitle(r)+'<td>'+bar(r.speed,cap,r.id==='google')+'</td><td>'+per(r.eff)+'</td><td class="num">'+fmt(r.core,0)+'</td><td>'+per(r.core_pct)+'</td><td>'+counts(r,'suite','value')+'</td><td>'+counts(r)+'</td><td>'+counts(r,'fma')+'</td></tr>').join('');
+ const native='<tr class="ref">'+rowTitle(nat)+'<td><div class="bargroup"><span class="tiny">同机参考 · '+nat.count+' 项</span><strong>'+per(nat.speed)+'</strong></div></td><td>100.00%</td><td class="num">'+fmt(nat.core,0)+'</td><td>'+per(nat.core_pct)+'</td><td>—</td><td>—</td><td>—</td></tr>';
+ const ok=rows.every(r=>r.checks===r.checks_total);
+ const text=(ok?'各方案的 '+fmt(rows[0].checks_total,0)+' 条负载校验均通过。':'有负载校验差异，涉及版本不显示综合分。')+'严格一致要求结果位与浮点状态标志 FPSR 同时匹配 QEMU。';
+ const hint='<p><b>相对官转</b> 按 19 项吞吐比等权取几何平均。<b>转译效率</b> 与同组原生 x86_64 比较。CoreMark 独立计分。'+(nat.count<19?'本机缺少原生 FMA，原生对照与效率为 18 项。':'')+'</p><p>'+text+'</p>';
+ return panel('各版本实测','选择版本名可查看各项成绩。',legend(),table(head,body+native,'overview'),hint);
+}
+function loads(){
+ const d=model(), a=chosen(), b=byid(compare);
+ const list=Object.keys(d.tests).map(t=>({t,a:a.ns[t]/1e6,b:b.ns[t]/1e6,n:a.paired_ns[t]/1e6,
+    v:a.speed!=null&&b.speed!=null&&b.ns[t]?100*b.ns[t]/a.ns[t]:null, g:a.pct[t], e:a.speed&&a.paired_ns[t]?100*a.paired_ns[t]/a.ns[t]:null}));
+ const cap=Math.ceil(Math.max(110,...list.map(z=>z.v||0))/20)*20;
+ const controls='<div class="chooser"><label>对照版本<select id="compare">'+rowsOpt(b.id)+'</select></label><button id="expand">'+(expanded?'返回双版本':'全版本热力表')+'</button></div>';
+ if(expanded){
+   const cols=d.rows;
+   const head=th('负载','test')+cols.map((r,i)=>th(r.name,'v'+i)).join('');
+   const value=(r,t)=>showMs?r.ns[t]/1e6:r.pct[t];
+   const order=Object.fromEntries(cols.map((r,i)=>['v'+i,z=>value(r,z.t)])); order.test=z=>d.tests[z.t];
+   const body=sorted(list,order).map(z=>'<tr><td>'+esc(d.tests[z.t])+'</td>'+cols.map(r=>{
+     const v=value(r,z.t),p=r.pct[z.t];
+     const bg=!p||r.id==='google'||showMs?'#f1f4f7':(p>=100?'rgba(16,151,119,':'rgba(205,96,51,')+Math.min(.37,.03+Math.abs(Math.log2(p/100))*.29)+')';
+     return '<td class="cell"><span style="background:'+bg+'">'+(showMs?fmt(v,4):per(v,1))+'</span></td>'
+   }).join('')+'</tr>').join('');
+   return panel('全版本负载热力表',showMs?'每项耗时，单位毫秒。数值越低越快。':'每项各取 Google 官转为 100%。绿色更快，橙色更慢。','<div class="controls"><button id="ms">'+(showMs?'显示相对百分比':'显示绝对毫秒')+'</button><button id="expand">返回双版本</button></div>','<div class="matrix">'+table(head,body,'heat')+'</div>');
+ }
+ const fields={test:z=>d.tests[z.t],v:z=>z.v,a:z=>z.a,b:z=>z.b,e:z=>z.e,n:z=>z.n,g:z=>z.g};
+ const head=th('负载','test')+th('相对所选对照','v','barcol')+th(a.name+' · ms','a')+th(b.name+' · ms','b')+th('相对官转','g')+th('原生 · ms','n')+th('转译效率','e');
+ const body=sorted(list,fields).map(z=>'<tr><td class="rowName">'+esc(d.tests[z.t])+'</td><td>'+bar(z.v,cap)+'</td><td class="num">'+fmt(z.a,4)+'</td><td>'+fmt(z.b,4)+'</td><td>'+per(z.g)+'</td><td>'+fmt(z.n,4)+'</td><td>'+per(z.e)+'</td></tr>').join('');
+ const compared=list.map(z=>z.v).filter(Number.isFinite);
+ const overall=compared.length?'等权综合 '+per(gm(compared))+'，其中 '+compared.filter(v=>v>100).length+' / '+compared.length+' 项更快。':'存在校验差异。';
+ return panel(esc(a.name)+' 对比 '+esc(b.name),overall+' 每项按 12 个独立进程的中位耗时计算。',controls,table(head,body),'条形图的 100% 为所选对照版本。相对官转列始终以本机 Google 为分母。原生列按当前版本同轮配对的 x86_64 程序计时。');
+}
+function accuracy(){
+ const rows=model().rows.slice(0,-1);
+ const head=th('版本','name')+th('常规负载')+th('结果位','bits')+th('结果位 + FPSR','strict')+th('FMA 结果位','fvalue')+th('FMA 严格','fexact')+th('三轮输出');
+ const out=sorted(rows,{name:r=>r.name,bits:r=>rate(r,'suite','value'),strict:r=>rate(r),fvalue:r=>rate(r,'fma','value'),fexact:r=>rate(r,'fma')});
+ const cell=(r,k,t)=>'<td class="num">'+counts(r,k,t)+'<div class="sub">'+counts(r,k,t,true)+' / '+fmt(r[k].total,0)+'</div></td>';
+ const body=out.map(r=>'<tr class="'+rowStyle(r)+'">'+rowTitle(r)+'<td>'+fmt(r.checks,0)+' / '+fmt(r.checks_total,0)+'</td>'+cell(r,'suite','value')+cell(r,'suite','exact')+cell(r,'fma','value')+cell(r,'fma','exact')+'<td>'+(r.reproducible?'<span class="badge">完全一致</span>':'<span class="slower">存在波动</span>')+'</td></tr>').join('');
+ const s=chosen(),g=byid('google');
+ const rows2=Object.keys(s.suite.groups).map(k=>{
+  const t=s.suite.groups[k],b=g.suite.groups[k];
+  return '<tr><td>'+({int:'整数',typical:'常规浮点',special:'边界及随机位浮点'})[k]+'</td><td>'+fmt(t.total,0)+'</td><td>'+per(100*b.value/b.total)+'</td><td>'+per(100*t.value/t.total)+'</td><td>'+per(100*b.exact/b.total)+'</td><td>'+per(100*t.exact/t.total)+'</td><td>'+fmt(t.value-t.exact,0)+'</td></tr>'
+ }).join('');
+ return panel('指令一致率','按一致记录数除以样本数。常规负载校验包含预热轮，指令测试分开统计。','<span class="badge gray">QEMU AArch64 11.1.4</span>',table(head,body),
+ '主套件 768,000 组，独立 FMA 套件 65,536 组。三轮使用相同输入，重复运行不扩大样本量。逐组比较 16 字节结果，严格口径额外校验 4 字节浮点状态寄存器 FPSR。')+
+ panel(esc(s.name)+' · 主套件拆分','末列统计结果位相同、仅状态标志与参考不同的记录。'+(!s.reproducible?'此版本有波动，下方为第一轮。':''),'',
+ table(th('输入')+th('样本数')+th('官转结果位')+th('所选结果位')+th('官转严格')+th('所选严格')+th('仅 FPSR 不同'),rows2),
+ (s.missing_qc?'其中 '+fmt(s.missing_qc,0)+' 组整数样本仅缺少 FPSR.QC 饱和标志。':'')+'样本约 59.73% 为边界和随机位浮点输入，包含 NaN 编码和正负零。QEMU 是软件参考，统计描述这些样本，无法据此推断应用错误概率。')+instructionChanges();
+}
+function instructionChanges(){
+ const x=model().changes;
+ if(!x) return '';
+ const a=byid(x.before),b=byid(x.after),t=x.totals;
+ const title=esc(a.name)+' → '+esc(b.name)+' · 逐指令对比';
+ const desc='共 '+fmt(t.changed,0)+' 组输出变化，新增 '+fmt(t.strict_gained,0)+' 组严格匹配，'+fmt(t.strict_lost,0)+' 组从匹配变为不匹配。';
+ const changed=x.opcodes.filter(o=>o.changed);
+ const keys=['total','changed','bits_gained','bits_lost','strict_gained','strict_lost','flags_only_gained'];
+ const header=['指令','总组数','有变化','结果位新增','结果位减少','严格新增','严格减少','仅修正 FPSR'].map(n=>th(n)).join('');
+ const tr=o=>'<tr><td>'+esc(o.opcode)+'</td>'+keys.map(k=>'<td>'+fmt(o[k],0)+'</td>').join('')+'</tr>';
+ const contents=changed.length?table(header,changed.map(tr).join('')):'';
+ return panel(title,desc,'<span class="badge gray">固定新旧版本</span>',contents,
+  '按主套件逐条比较。仅修正 FPSR 的样本计入严格新增。'+esc(b.name)+' 仍有 '+fmt(t.remaining_bits_diff,0)+' 组结果位不符，另有 '+fmt(t.remaining_only_fpsr_diff,0)+' 组只差 FPSR。');
+}
+function variability(){
+ const d=model(),rows=d.rows.slice(0,-1);
+ const span=r=>r.runs.length?Math.max(...r.runs)-Math.min(...r.runs):null;
+ const spread=r=>100*(Math.max(...r.core_runs)-Math.min(...r.core_runs))/r.core;
+ const head=th('版本','name')+[1,2,3].map(i=>th('第 '+i+' 轮','b'+i)).join('')+th('极差 · 百分点','range')+th('原生波动','native')+th('CoreMark 三轮 · 次/秒','core')+th('跑分波动','spread');
+ const body=sorted(rows,{name:r=>r.name,b1:r=>r.runs[0],b2:r=>r.runs[1],b3:r=>r.runs[2],range:span,native:r=>r.native_speed,core:r=>r.core,spread}).map(r=>'<tr class="'+rowStyle(r)+'">'+rowTitle(r)+[0,1,2].map(i=>'<td>'+per(r.runs[i])+'</td>').join('')+'<td>'+fmt(span(r))+'</td><td>'+delta(r.native_speed)+'</td><td>'+r.core_runs.map(v=>fmt(v,0)).join('　')+'</td><td>'+per(spread(r))+'</td></tr>').join('');
+ const schedule=d.order.map((o,i)=>'<p><b>第 '+(i+1)+' 轮</b>　'+o.map(k=>esc(byid(k).name)).join(' → ')+'</p>').join('');
+ return panel('三轮冷启动','各轮分别以该轮官转为 100%。极差为最大值与最小值之差。','',table(head,body),
+ '原生波动比较各组配对的 x86_64 程序与官转组 x86_64 程序。跑分波动是 CoreMark 三轮极差除以中位数。总表从所有进程的原始计时重算。')+
+ panel('实际测试顺序','顺序交错，第二轮反向，第三轮轮换起点。每次测量都核对冷启动标识。','','<div class="note">'+schedule+'</div>');
+}
+function cross(){
+ const button='<button id="add">导入 summary.json</button>';
+ if(models.length===1) return '<div class="panel empty"><h2>对比另一台机器</h2><p>在另一台机器上运行同版脚本，选择生成的 summary.json。按同一组件的绝对耗时计算两台机器的吞吐比，并保留各自的本机官转基线。</p>'+button+'</div>';
+ const base=models[0];
+ const pick=crossVersion||selected;
+ const key=base.rows.some(r=>r.id===pick)?pick:'google';
+ const opts=base.rows.map(r=>opt(r.id,r.name,key===r.id)).join('');
+ const r0=base.rows.find(r=>r.id===key);
+ const sheet=models.map((d,i)=>{
+   const r=d.rows.find(x=>x.id===key);
+   let comp=null;
+   if(r&&r.bridge===r0.bridge&&r.runner===r0.runner&&r.manifest===r0.manifest&&r.count===r0.count&&r.speed&&r0.speed)
+      comp=100*gm(Object.keys(r0.ns).map(t=>r0.ns[t]/r.ns[t]));
+   return {r,i,comp}
+ });
+ const head=th('机器','name')+th('对 M1 绝对吞吐','comp','barcol')+th('本机官转比','speed')+th('转译效率','eff')+th('CoreMark 次/秒','core')+th('严格一致','exact')+th('FMA 严格','fma');
+ const cap=Math.max(120,...sheet.map(x=>x.comp||0))*1.05;
+ const body=sorted(sheet,{name:x=>machineName(x.i),comp:x=>x.comp,speed:x=>x.r?.speed,eff:x=>x.r?.eff,core:x=>x.r?.core,exact:x=>x.r?rate(x.r):null,fma:x=>x.r?rate(x.r,'fma'):null}).map(({r,i,comp})=>{
+   const d=models[i];
+   let pre='<tr><td class="rowName">'+esc(machineName(i))+'<div class="sub">'+esc(d.env.os)+' · '+esc(d.env.date.slice(0,16).replace('T',' '))+'</div></td>';
+   return pre+(!r?'<td colspan="6">未测试该组件</td>':'<td>'+bar(comp,cap,i===0)+'</td><td>'+per(r.speed)+'</td><td>'+per(r.eff)+'</td><td>'+fmt(r.core,0)+'</td><td>'+counts(r)+'</td><td>'+counts(r,'fma')+'</td>')+'</tr>'
+ }).join('');
+ return panel('同一组件跨机对比','M1 为第一份报告。跨机比根据相同版本的绝对耗时重算。','<div class="chooser"><select id="compare" aria-label="选择共同版本">'+opts+'</select>'+button+'</div>',table(head,body),'本机官转比以每台机器自己的 Google 转译器为基准。跨机比较要求测试配置及组件校验值相同，不同镜像、操作系统与 CPU 都可能影响绝对成绩。')+
+ panel('各组测试环境','每一份报告独立编号，允许同一台机器复测。','',table(th('编号')+th('处理器')+th('CPU 亲和性')+th('三级缓存')+th('ModAVD')+th('模拟器')+th('镜像构建')+th('原生像素路径')+th('开始时间'),models.map((d,i)=>'<tr><td>M'+(i+1)+'</td>'+[shortCPU(d),compact(d.env),cacheText(d.env)||'—',d.env.manager,d.env.emulator,d.guest.build,d.guest.pixel,d.env.date.slice(0,16).replace('T',' ')].map(x=>'<td>'+esc(x)+'</td>').join('')+'</tr>').join('')));
+}
+function environment(){
+ const d=model(),e=d.env,g=d.guest;
+ const list=[['宿主 CPU',e.cpu],['操作系统',e.os],['逻辑核 / 内存',e.logical_cpu+' / '+e.ram+' GiB'],['测试开始',e.date],
+ ['宿主 CPU 亲和性',compact(e)],['三级缓存',cacheText(e)||'未记录'],['电源策略',e.power],['微码版本',e.microcode||'未记录'],['虚拟化',e.hypervisor||'未记录'],['宿主 GPU',e.gpu?.join(' / ')||'未记录'],['ModAVD',e.manager],['Next Emulator',[e.emulator,e.next_build].filter(Boolean).join('-')],['SDK Emulator',e.sdk],
+ ['Android 镜像','Google Play x86_64 · API 37 rev.'+e.image+' · build '+g.build],['客体内核',g.kernel],
+ ['实例资源','4 vCPU · 4 GiB · 16 GiB 数据盘'],['显示与渲染','1280 × 720 · 240 dpi · 60 Hz · GPU '+g.config['hw.gpu.mode']],
+ ['客体特性',g.features.filter(x=>['avx2','bmi1','bmi2','fma','sse4_2','avx512f'].includes(x)).join(' · ')],
+ ['转译选项',g.flags||g.ro_flags||'镜像默认'],['启动设置','KernelSU 开启 · 无头 · 无快照 · 无执行桥'],['计时程序编译器','Android Clang 22.0.1 · -O3'],['Python / ADB',e.python+' / '+e.tools],
+ ['配置摘要',d.protocol],['原始清单 SHA-256',d.record_id||'未记录'],['系统镜像 SHA-256',e.image_sha256],['模拟器 SHA-256',e.engine_sha256],['管理器 SHA-256',e.cli_sha256]];
+ const s=panel('测试环境','仅在全新测试实例中运行。启动时逐项核对组件和实际转译库。','','<div class="env">'+list.map(([k,v])=>'<div><b>'+esc(k)+'</b><em>'+esc(v)+'</em></div>').join('')+'</div>');
+ const controls=panel('复现与记录','需要 Python 3.11 或更新版本，以及安装好对应镜像的 ModAVD。','','<div class="methods"><ol><li>先按默认设置测本机 Google 官转和最近两个正式版本。脚本自动创建私有实例并切换组件。</li><li>每组冷启动 3 次，就绪后等待 10 秒。每次运行 4 对进程，每进程 10 次，丢弃前两次计时。先取进程内中位数，再取全部 12 个进程的中位数，按 19 项等权几何平均。</li><li>CoreMark 1.0 单线程、2,000 字节工作集。独立验证种子。性能种子需达 10 秒且通过校验，汇报每秒迭代中位数。</li><li>从输出目录读取 comment.md 追加到 issue。保留 summary.json 供跨机对比，raw 供离线复核。</li></ol><pre>python bench.py run --root "&lt;ModAVD 根目录&gt;"\npython bench.py verify "&lt;结果目录&gt;"</pre></div>');
+ const hashRows=d.rows.slice(0,-1).map(r=>'<tr>'+rowTitle(r)+'<td class="hash">'+esc(r.bridge)+'</td><td class="hash">'+esc(r.runner)+'</td><td class="hash">'+esc(r.manifest||'系统镜像内置')+'</td></tr>').join('');
+ return s+controls+panel('组件校验值','所有校验值均为 SHA-256。','','<div class="matrix">'+table(th('版本')+th('实际转译库')+th('运行器')+th('组件文件清单'),hashRows)+'</div>');
+}
+function render(){
+ const d=model(), r=chosen(), e=d.env;
+ $('version').textContent=d.profile;
+ $('words').innerHTML=[e.cpu,cacheText(e),e.os,'Android 17 · API 37',e.date.slice(0,10)].filter(Boolean).map(t=>'<span>'+esc(t)+'</span>').join('');
+ $('choices').innerHTML=(models.length>1?'<label>批次<select id="machine">'+models.map((x,i)=>opt(i,batchLabel(x,i),i===machine)).join('')+'</select></label>':'')+'<label>查看版本<select id="selected">'+rowsOpt(selected,false)+'</select></label>';
+ const higher=Object.values(r.pct).filter(v=>v>100).length;
+ $('kpis').innerHTML=stat('综合速度 · '+esc(r.name),per(r.speed),r.speed==null?'负载校验有差异':r.id==='google'?'本机相对性能基准':higher+' / 19 项高于 Google 官转',true)+
+ stat('转译效率',per(r.eff),'同轮原生 x86_64 = 100%')+
+ stat('CoreMark · 次/秒',fmt(r.core,0),'相对官转 '+per(r.core_pct))+
+ stat('主套件严格一致率',counts(r),counts(r,'suite','exact',true)+' / 768,000 组');
+ $('tabs').innerHTML=names.map((s,i)=>'<button data-page="'+i+'" class="'+(i===page?'active':'')+'" aria-pressed="'+(i===page)+'">'+s+'</button>').join('');
+ $('body').innerHTML=[overview,loads,accuracy,variability,cross,environment][page]();
+ $('export').disabled=!$('body').querySelector('table');
+ if(page===4&&models.length===1) $('add').textContent='选择对照报告';
+}
+function validImported(x){
+ const ref=models[0], valid=v=>Number.isFinite(v)&&v>0&&v<1e12,close=(a,b)=>Number.isFinite(b)&&Math.abs(a-b)<1e-6;
+ const sha=v=>typeof v==='string'&&/^[a-f0-9]{64}$/.test(v), count=n=>Number.isSafeInteger(n)&&n>=0;
+ if(!x||x.protocol!==ref.protocol||x.profile!==ref.profile||JSON.stringify(x.tests)!==JSON.stringify(ref.tests)||!Array.isArray(x.rows)||x.rows.length<3||x.rows.length>150||x.rows[0].id!=='google'||x.rows.at(-1).id!=='native'||new Set(x.rows.map(r=>r.id)).size!==x.rows.length)return false;
+ if(!x.env||typeof x.env.cpu!=='string'||typeof x.env.date!=='string'||!x.guest?.config||!Array.isArray(x.guest.features)||!x.components)return false;
+ if(!sha(x.record_id)||!['image_sha256','engine_sha256','cli_sha256'].every(k=>sha(x.env[k]))||x.guest.online!=='0-3')return false;
+ if(!['hw.cpu.ncore','hw.ramSize','hw.lcd.width','hw.lcd.height','hw.lcd.density','hw.lcd.vsync'].every(k=>x.guest.config[k]===ref.guest.config[k]))return false;
+ for(const k of ['l3_mib','gpu'])if(x.env[k]!=null&&!Array.isArray(x.env[k]))return false;
+ const ids=x.rows.slice(0,-1).map(r=>r.id);
+ if(!Array.isArray(x.order)||x.order.length!==3||!x.order.every(o=>Array.isArray(o)&&o.length===ids.length&&ids.every(k=>o.includes(k))))return false;
+ if(x.rows[0].speed!==100||x.rows.at(-1).eff!==100)return false;
+ const tests=Object.keys(x.tests), nativeTests=tests.filter(t=>t!=='fma'||x.guest.features.includes('fma'));
+ const values=(a,keys)=>a&&Object.keys(a).length===keys.length&&keys.every(k=>valid(a[k]));
+ const same=(a,b)=>JSON.stringify(a)===JSON.stringify(b);
+ if(x.changes){
+  const z=x.changes;
+  if(!ids.includes(z.before)||!ids.includes(z.after)||!z.totals||!Array.isArray(z.opcodes)||z.opcodes.length>414||!z.opcodes.every(o=>/^[A-Z0-9]+$/.test(o.opcode)&&count(o.total)))return false;
+  if(z.opcodes.reduce((s,r)=>s+r.total,0)!==768000)return false;
+  if(!Object.keys(z.totals).every(k=>z.opcodes.reduce((s,r)=>s+r[k],0)===z.totals[k]))return false;
+  const a=x.rows.find(r=>r.id===z.before),b=x.rows.find(r=>r.id===z.after),t=z.totals;
+  if(!a?.reproducible||!b?.reproducible||t.strict_net!==b.suite.exact-a.suite.exact||t.strict_gained-t.strict_lost!==t.strict_net||t.bits_gained-t.bits_lost!==b.suite.value-a.suite.value||t.remaining_bits_diff!==768000-b.suite.value||t.remaining_only_fpsr_diff!==b.suite.value-b.suite.exact)return false;
+ }
+ return x.rows.every(r=>{
+  const native=r.id==='native', keys=native?nativeTests:tests;
+  if(typeof r.name!=='string'||!/^(google|upstream|pinned|candidate|native|v[0-9]+[.][0-9]+[.][0-9]+)$/.test(r.id)||!r.pct||!values(r.ns,keys)||!values(r.paired_ns,nativeTests)||r.count!==keys.length||r.eff_count!==nativeTests.length)return false;
+  if(!Array.isArray(r.core_runs)||r.core_runs.length!==3||!r.core_runs.every(valid)||r.core!==[...r.core_runs].sort((a,b)=>a-b)[1]||!close(100*r.core/x.rows[0].core,r.core_pct))return false;
+  if(!Array.isArray(r.runs)||!Array.isArray(r.per_boot)||r.per_boot.length!==3||!r.per_boot.every(b=>values(b,keys))||!Array.isArray(r.failures))return false;
+  if(r.speed!=null){
+   if(r.failures.length||!keys.every(t=>close(100*x.rows[0].ns[t]/r.ns[t],r.pct[t]))||!close(gm(keys.map(t=>r.pct[t])),r.speed)||!close(100*gm(nativeTests.map(t=>r.paired_ns[t]/r.ns[t])),r.eff))return false;
+   if(r.runs.length!==3||!r.runs.every((v,i)=>close(100*gm(keys.map(t=>x.rows[0].per_boot[i][t]/r.per_boot[i][t])),v)))return false;
+  }else if(native||!r.failures.length||r.eff!==null||Object.keys(r.pct).length||r.runs.length)return false;
+  if(native)return same(r.ns,r.paired_ns)&&same(r.ns,x.rows[0].paired_ns);
+  if(!close(100*gm(nativeTests.map(t=>x.rows[0].paired_ns[t]/r.paired_ns[t])),r.native_speed))return false;
+  if(r.missing_qc!==undefined&&(!r.reproducible||!count(r.missing_qc)||r.missing_qc>r.suite.groups.int.value-r.suite.groups.int.exact))return false;
+  if(r.checks_total!==2280||r.checks!==2280-r.failures.length||!Array.isArray(r.accuracies)||r.accuracies.length!==3||!sha(r.bridge)||!sha(r.runner))return false;
+  const component=x.components[r.id];
+  if(!component||(r.id==='google'?r.manifest!==null:!['manifest','bridge','runner'].every(k=>sha(r[k])&&r[k]===component[k])))return false;
+  const result=(o,n)=>o&&count(o.exact)&&count(o.value)&&o.exact<=o.value&&o.value<=n&&o.total===n;
+  if(!r.accuracies.every(a=>{
+   const g=a?.suite?.groups;
+   if(!g||!result(g.int,194560)||!result(g.typical,114688)||!result(g.special,458752))return false;
+   if(!['exact','value'].every(k=>g.int[k]+g.typical[k]+g.special[k]===a.suite[k]))return false;
+   return ['suite','fma'].every(k=>result(a[k],k==='suite'?768000:65536)&&sha(a[k].sha256)&&a[k].reference_sha256===ref.rows[0][k].reference_sha256&&a[k].program_sha256===ref.rows[0][k].program_sha256)
+  }))return false;
+  return ['suite','fma'].every(k=>same(r[k],r.accuracies[0][k]))&&r.reproducible===r.accuracies.every(a=>a.suite.sha256===r.suite.sha256&&a.fma.sha256===r.fma.sha256)
+ })
+}
+$('import').onclick=()=>$('upload').click();
+$('upload').onchange=async function(){
+ try{
+  const add=[];
+  for(const f of this.files){
+   if(f.size>5*1024*1024)throw Error('请选择本工具生成的 summary.json。');
+   const x=JSON.parse(await f.text());
+   if(!validImported(x))throw Error('报告格式或配置摘要不一致。请使用同一版测试脚本生成完整的 summary.json。');
+   if([...models,...add].some(m=>m.record_id&&x.record_id?m.record_id===x.record_id:m.env.cpu===x.env.cpu&&m.env.date===x.env.date&&m.protocol===x.protocol))throw Error('这份记录已在列表中。');
+   add.push(x)
+  }
+  models.push(...add); $('alert').textContent=''; crossVersion=selected; switchPage(4)
+ }catch(e){$('alert').innerHTML='<div class="tip err">'+esc(e.message)+'</div>'}
+ this.value=''
+};
+document.addEventListener('click',e=>{
+ const b=e.target.closest('button');
+ if(!b)return;
+ if(b.dataset.page!=null){switchPage(Number(b.dataset.page));return}
+ if(b.dataset.sort){
+  const k=b.dataset.sort;
+  descending=k===sorting?!descending:!['name','test'].includes(k);sorting=k;
+  const t=b.closest('.scroll'),sx=t.scrollLeft,sy=window.scrollY;
+  render(); const found=[...$('body').querySelectorAll('[data-sort]')].find(v=>v.dataset.sort===k);
+  if(found){found.closest('.scroll').scrollLeft=sx;found.focus({preventScroll:true})}window.scrollTo(0,sy);return
+ }
+ if(b.dataset.id){selected=b.dataset.id;render();return}
+ if(b.id==='expand'){expanded=!expanded;sorting='';render()}
+ if(b.id==='ms'){showMs=!showMs;sorting='';render()}
+ if(b.id==='add')$('upload').click()
+});
+document.addEventListener('change',e=>{
+ const t=e.target;
+ if(t.id==='machine')setMachine(Number(t.value));
+ else if(t.id==='selected')selected=t.value;
+ else if(t.id==='compare'){if(page===4)crossVersion=t.value;else compare=t.value}
+ else return;
+ render()
+});
+$('export').onclick=()=>{
+ const quote=text=>{let s=text.trim().replace(/\s*\n\s*/g,' ');if(/^[=+@-]/.test(s))s="'"+s;return '"'+s.replaceAll('"','""')+'"'};
+ const csv=Array.from($('body').querySelectorAll('table')).map(table=>Array.from(table.rows).map(row=>Array.from(row.cells).map(cell=>{const c=cell.cloneNode(true);c.querySelectorAll('.sort,[data-omit],.track').forEach(e=>e.remove());c.querySelectorAll('.sub').forEach(e=>e.prepend(' '));return quote(c.textContent)}).join(',')).join('\r\n')).join('\r\n\r\n');
+ const a=document.createElement('a'),u=URL.createObjectURL(new Blob(['\ufeff',csv],{type:'text/csv;charset=utf-8'}));
+ a.href=u;a.download='Digitalis-'+names[page]+'.csv';a.click();setTimeout(()=>URL.revokeObjectURL(u),1500)
+};
+setMachine(0);
+render();
+</script>
+</body>
+</html>

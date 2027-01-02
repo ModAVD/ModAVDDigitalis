@@ -4,6 +4,8 @@
 
 改源码或换上游版本后，用这里的工具比较转译速度，核对单精度融合乘加的结果。编译、打包和发版都不用这个目录。
 
+要在不同机器上对比最近两个正式版，或把本地组件和最新正式版放在一起测，请看 [ARM64 CPU 基准 v1](arm64-v1/README.md)。它会重测本机 Google 官转和原生 x86_64，生成 19 项负载的相对速度、CoreMark、指令一致率以及可附到 [#105](https://github.com/ModAVD/ModAVDDigitalis/issues/105) 的记录包。游戏冷启动和帧率仍需另测。
+
 | 文件 | 作用 |
 |---|---|
 | `workloads/mix.c`、`workloads/build-android.sh`、`workloads/android.py` | 在安卓实例里测五项 CPU 负载 |

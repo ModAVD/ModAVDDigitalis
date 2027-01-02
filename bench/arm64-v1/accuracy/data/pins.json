@@ -1,0 +1,31 @@
+{
+  "version": "11.1.4",
+  "outputs": {
+    "suite": "94602d085da6f01bd8f681ecbf1f13b9bbfb03ab37009d74c9ed09db22a32fa8",
+    "fma": "4dcbd96d80bb399f2785d8b61e8bdb09f46da9d587289d663f26b9aefa944054"
+  },
+  "reference": {
+    "suite": {
+      "sha256": "94602d085da6f01bd8f681ecbf1f13b9bbfb03ab37009d74c9ed09db22a32fa8",
+      "size": 15360000,
+      "models": {
+        "cortex-a53": "94602d085da6f01bd8f681ecbf1f13b9bbfb03ab37009d74c9ed09db22a32fa8",
+        "cortex-a76": "94602d085da6f01bd8f681ecbf1f13b9bbfb03ab37009d74c9ed09db22a32fa8"
+      },
+      "android": "8929bb5e0e4965fcff680f1d9424351d2412e7782de7dd2bf22515c38fca2e9b",
+      "linux": "09700fb32d61e8ddf514264d5bb18f896575fd3870cb1963130531338cf9dd53",
+      "android_text": "0fcc372bcfcf3189f28af57b992cb858a311e32bc9829dbe470957c0e96a30f1",
+      "linux_text": "0fcc372bcfcf3189f28af57b992cb858a311e32bc9829dbe470957c0e96a30f1"
+    },
+    "fma": {
+      "sha256": "4dcbd96d80bb399f2785d8b61e8bdb09f46da9d587289d663f26b9aefa944054",
+      "size": 1310720,
+      "models": {
+        "cortex-a53": "4dcbd96d80bb399f2785d8b61e8bdb09f46da9d587289d663f26b9aefa944054",
+        "cortex-a76": "4dcbd96d80bb399f2785d8b61e8bdb09f46da9d587289d663f26b9aefa944054"
+      },
+      "android": "209814df9d83fa5ec236c6d16f2c12c22f219e93f36fa90cfc3dd92fce8474ed",
+      "linux": "0533a40b8b589521c5592f5094351ec2400df6062da1d18fb09dc44da425b315"
+    }
+  }
+}

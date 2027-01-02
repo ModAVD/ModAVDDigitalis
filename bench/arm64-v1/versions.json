@@ -1,0 +1,62 @@
+{
+  "upstream": {
+    "tag": "android17-2026-11-23-5d66dd11",
+    "archive": "digitalis-prebuilts-android17-2026-11-23-5d66dd11.tar.gz",
+    "sha256": "682125b347789f65559669d3cfccb6ce84b59900c9923b89d3c092a19b8e7725",
+    "manifest": "90a0af3fa5e03e00362580198c0cf7226870400f4fb4d30512c1a7d89c160964"
+  },
+  "v1.2.5": {
+    "tag": "v1.2.5",
+    "archive": "modavd-digitalis-1.2.5.zip",
+    "sha256": "dc72802931f1f8fc5109034f3362661890774ebe672d5e1f4d83f9c48ed342cd",
+    "manifest": "b083b46670c7671253fb2b1b54881977a534f69ab054910e2eb5e8171e91c8bf"
+  },
+  "v1.2.4": {
+    "tag": "v1.2.4",
+    "archive": "modavd-digitalis-1.2.4.zip",
+    "sha256": "9552396b7d4808f0415fcec0b29e422fd543879c59fe546996fd03c9813ff210",
+    "manifest": "84033bce17fbe69c5304fb59ef0fafde82cd3e731c7adf28ee2d94dc1ae9a797"
+  },
+  "v1.2.3": {
+    "tag": "v1.2.3",
+    "archive": "modavd-digitalis-1.2.3.zip",
+    "sha256": "8777d4fdee2c497efea1946c4a9959c506af9c2891ced1733c949fe3a4c2d34e",
+    "manifest": "5bd803e4dadeefb7fdaa132f0e3e3f44aea0db7d9ff2b489e40a9f5fd0d257dd"
+  },
+  "v1.2.2": {
+    "tag": "v1.2.2",
+    "archive": "modavd-digitalis-1.2.2.zip",
+    "sha256": "9452b422eef2c913ce774d8f34e7eabf2eae640b27b60c453ac25620d4523d4d",
+    "manifest": "f62cf5e99a17ca863bf2cda34b0a157b23938efa4154f0d595549b23f8809dcd"
+  },
+  "v1.2.0": {
+    "tag": "v1.2.0",
+    "archive": "modavd-digitalis-1.2.0.zip",
+    "sha256": "f3d73c0480e2dff75209399c0a5d11569125ae48fb58ae5f3e498711e4d413e3",
+    "manifest": "f62cf5e99a17ca863bf2cda34b0a157b23938efa4154f0d595549b23f8809dcd"
+  },
+  "v1.1.0": {
+    "tag": "v1.1.0",
+    "archive": "modavd-digitalis-1.1.0.zip",
+    "sha256": "34545b71b6511280280e4b10a873ae24ab19664906b95d8d9b1b88b89f62145f",
+    "manifest": "454f27b7eb42aac7f044e9f9f42a80c00867497ec7a5d0fc8d6f191626427523"
+  },
+  "v1.0.2": {
+    "tag": "v1.0.2",
+    "archive": "modavd-digitalis-1.0.2.zip",
+    "sha256": "22fc880bde62d0d65abc367a1e863a760a25b87afe6e8e273fcd75e6c1a24ed1",
+    "manifest": "e2cea45087198144b8b0d3bdd60a2c29dbb7dc4f7729ac72a2c35320daa72fc4"
+  },
+  "v1.0.1": {
+    "tag": "v1.0.1",
+    "archive": "modavd-digitalis-1.0.1.zip",
+    "sha256": "3f92daea0f5fa9f018c6db4e2e780cbb94b777a9712b3a8c131d33743cfa8966",
+    "manifest": "ed9785151f248905ae7f5fe8e169f4f489e144ff30cb92f809340cbdb168ce2f"
+  },
+  "v1.0.0": {
+    "tag": "v1.0.0",
+    "archive": "modavd-digitalis-1.0.0.zip",
+    "sha256": "05a4db398bf3f421af607431aa13aba958e03454ea8219822f9676dee3b9f39c",
+    "manifest": "39caef3285e822be6681b736c2ad24470e4b8516ba85f14e48a82364254f344c"
+  }
+}

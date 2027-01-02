@@ -1,0 +1,9 @@
+# Android executables, software references and local results stay outside the PR.
+/cpu/bin/
+/accuracy/bin/
+/accuracy/data/*-qemu.bin.xz
+/digitalis-*/
+/.private-*/
+/M1-summary.json
+/Digitalis-*.zip
+/.ruff_cache/
