@@ -18,8 +18,14 @@
 
 #include <fcntl.h>
 #include <sys/stat.h>
+// region digitalis
+#include <sys/syscall.h>
+// endregion
 #include <unistd.h>
 
+// region digitalis
+#include <bit>
+// endregion
 #include <cerrno>
 #include <cstdint>
 #include <cstdio>
@@ -40,6 +46,7 @@
 #include "berberis/base/tracing.h"
 #include "berberis/guest_os_primitives/guest_map_shadow.h"
 // region digitalis
+#include "berberis/guest_os_primitives/interruptible_syscall.h"
 #include "berberis/guest_os_primitives/scoped_pending_signals.h"
 // endregion
 #include "berberis/guest_state/guest_addr.h"
@@ -352,7 +359,13 @@ const char* TryRedirectNdkLibcxxLinkerScript(int dirfd, const char* path) {
   if (strcmp(path, kSystemArm64LibcxxPath) == 0) {
     return nullptr;  // already the real system copy
   }
-  int fd = openat(dirfd, path, O_RDONLY | O_CLOEXEC);
+  // Only look into a regular file. To open or read a FIFO or a device may take any time or change
+  // it.
+  struct stat file_stat;
+  if (fstatat(dirfd, path, &file_stat, 0) != 0 || !S_ISREG(file_stat.st_mode)) {
+    return nullptr;
+  }
+  int fd = openat(dirfd, path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
   if (fd < 0) {
     return nullptr;
   }
@@ -400,7 +413,18 @@ const char* TryRedirectGuestLinker64(const char* path) {
 #endif  // NATIVE_BRIDGE_GUEST_ARCH_ARM64
 // endregion
 
-int OpenatForGuest(int dirfd, const char* path, int guest_flags, mode_t mode) {
+// region digitalis
+namespace {
+
+// Opens the file with open_file, which has the arguments of openat(). Everything else here is
+// quick.
+template <typename OpenFile>
+int OpenatForGuestWith(const OpenFile& open_file,
+                       int dirfd,
+                       const char* path,
+                       int guest_flags,
+                       mode_t mode) {
+  // endregion
   int host_flags = ToHostOpenFlags(guest_flags);
 
   // The three procfs checks used to walk the same guest path independently.
@@ -468,8 +492,33 @@ int OpenatForGuest(int dirfd, const char* path, int guest_flags, mode_t mode) {
 #endif
   // endregion
 
-  return openat(dirfd, real_path != nullptr ? real_path : path, host_flags, mode);
+  // region digitalis
+  // return openat(dirfd, real_path != nullptr ? real_path : path, host_flags, mode);
+  return open_file(dirfd, real_path != nullptr ? real_path : path, host_flags, mode);
 }
+
+}  // namespace
+
+#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64) && defined(__x86_64__)
+int OpenatForGuest(InterruptibleSyscall& syscall,
+                   int dirfd,
+                   const char* path,
+                   int flags,
+                   mode_t mode) {
+  auto open_file = [&syscall](int dirfd, const char* path, int flags, mode_t mode) {
+    return static_cast<int>(syscall(__NR_openat, dirfd, std::bit_cast<long>(path), flags, mode));
+  };
+  return OpenatForGuestWith(open_file, dirfd, path, flags, mode);
+}
+#endif
+
+int OpenatForGuest(int dirfd, const char* path, int flags, mode_t mode) {
+  auto open_file = [](int dirfd, const char* path, int flags, mode_t mode) {
+    return openat(dirfd, path, flags, mode);
+  };
+  return OpenatForGuestWith(open_file, dirfd, path, flags, mode);
+}
+// endregion
 
 int OpenForGuest(const char* path, int flags, mode_t mode) {
   return OpenatForGuest(AT_FDCWD, path, flags, mode);

@@ -26,7 +26,7 @@
   "mlockall": ["syscall/mlockall/future-page-and-bad-flags"],
   "openat2": ["syscall/openat2/O_DIRECTORY-regular-file-ENOTDIR","syscall/openat2/O_DIRECTORY-owned-directory","syscall/openat2/O_NOFOLLOW-symlink-ELOOP","syscall/openat2/ordinary-regular-file-content","syscall/openat2/ordinary-owned-directory-fd-relative-file"],
   "personality": ["syscall/personality/query-only-current-mode","syscall/personality/owned-child-mode-inheritance"],
-  "rt_sigsuspend": ["syscall/rt_sigsuspend/temporarily-unblocked-owned-signal","syscall/rt_sigsuspend/own-pending-signal-mask-restored"],
+  "rt_sigsuspend": ["syscall/rt_sigsuspend/temporarily-unblocked-owned-signal","syscall/rt_sigsuspend/own-pending-signal-mask-restored","syscall/rt_sigsuspend/two-signals-together"],
   "futex_waitv": ["syscall/futex_waitv/own-word-already-differs","syscall/futex_waitv/owned-aligned-words-value-mismatch"],
   "setsid": ["syscall/setsid/own-child-session-leader","syscall/setsid/already-session-leader-EPERM"],
   "setpgid": ["syscall/setpgid/own-child-becomes-group-leader","syscall/setpgid/own-child-to-existing-group"],

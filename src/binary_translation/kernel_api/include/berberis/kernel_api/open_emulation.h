@@ -35,6 +35,17 @@ int ToHostOpenFlags(int guest_flags);
 int ToGuestOpenFlags(int host_flags);
 
 int OpenatForGuest(int dirfd, const char* pathname, int flags, mode_t mode);
+// region digitalis
+#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64) && defined(__x86_64__)
+// For the system call of the guest. To open a FIFO or a device may take any time.
+class InterruptibleSyscall;
+int OpenatForGuest(InterruptibleSyscall& syscall,
+                   int dirfd,
+                   const char* pathname,
+                   int flags,
+                   mode_t mode);
+#endif
+// endregion
 int OpenForGuest(const char* pathname, int flags, mode_t mode);
 
 bool IsFileDescriptorEmulatedProcSelfMaps(int fd);

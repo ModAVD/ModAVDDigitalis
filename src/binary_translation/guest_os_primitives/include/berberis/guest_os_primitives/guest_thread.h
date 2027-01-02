@@ -24,6 +24,9 @@
 // endregion
 #include <memory>
 
+// region digitalis
+#include "berberis/base/host_signal.h"
+// endregion
 #include "berberis/guest_state/guest_addr.h"
 #include "berberis/guest_state/guest_state_opaque.h"
 #include "berberis/runtime_primitives/signal_queue.h"
@@ -116,11 +119,23 @@ class GuestThread {
   void ProcessPendingSignals();
   // region digitalis
 #if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
+  // For EnterGuestSignalHandler: the guest state is at the start of a handler now.
+  void NoteSignalHandlerEntered();
   // For ExecuteGuest, once such a handler has returned. Goes back to the state on the guest stack.
   void ReturnFromSignalHandler();
   // For the system call rt_sigreturn. The dispatcher runs it, before any other guest code: whoever
   // runs the SVC goes on with the PC behind it.
   void RequestSigreturn();
+  // In a system call, if a signal has arrived before it had any effect. Like the kernel, the
+  // dispatcher first sets the PC back to the SVC, which then runs after the handler. The registers
+  // must be as they were.
+  void RequestSyscallRestart();
+  // For HandleHostSignal. The signal has interrupted a system call of the guest, which may have
+  // replaced the signal mask while it waited (ppoll, rt_sigsuspend). The first handler that starts
+  // now has to return to mask, and not to the current one.
+  void SetInterruptedMask(const HostSigset& mask);
+  // Returns whether there is such a mask that no handler has got yet.
+  bool TakeInterruptedMask(HostSigset* mask);
 #endif
   // endregion
 
@@ -177,9 +192,15 @@ class GuestThread {
 
   // region digitalis
   // void ProcessPendingSignalsImpl();
-  // Returns whether the guest state now is at the start of a handler. That needs from_dispatcher.
-  // Without it, the host code that called this waits for the handlers, so they run in here.
-  bool ProcessPendingSignalsImpl(bool from_dispatcher);
+  // With from_dispatcher, the guest state may then be at the start of a handler. Without it, the
+  // host code that called this waits for the handlers, so they run in here.
+  void ProcessPendingSignalsImpl(bool from_dispatcher);
+#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
+  // Whether the guest has not run since NoteSignalHandlerEntered.
+  [[nodiscard]] bool IsAtSignalHandlerStart() const;
+  // Whether what is left of the alternate stack, if the guest is on it, is enough for one more.
+  [[nodiscard]] bool HasRoomForSignalHandler() const;
+#endif
   // endregion
 
   // Set the default table for the main process.
@@ -227,6 +248,12 @@ class GuestThread {
   void* last_jni_env_ = nullptr;
   bool is_sigreturn_requested_ = false;
   int sig_alt_stack_flags_ = 0;
+  bool is_syscall_restart_requested_ = false;
+  bool has_interrupted_mask_ = false;
+  GuestAddr syscall_restart_pc_ = {};
+  HostSigset interrupted_mask_ = {};
+  GuestAddr handler_start_pc_ = {};
+  GuestAddr handler_start_sp_ = {};
   // endregion
 };
 

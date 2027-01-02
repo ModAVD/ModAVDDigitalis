@@ -310,6 +310,59 @@ static void last_signal_queue(void) {
     close_fd(fd);
 }
 
+/* SIGUSR1 and SIGUSR2 get through together. The kernel starts both handlers, the
+ * second on top of the first. So that one runs first, unless the first blocks it. */
+static volatile uint64_t last_order, last_order_after_wait;
+static volatile long last_wait_result;
+static enum { LAST_RETURNS, LAST_WAITS, LAST_JUMPS } last_first_handler;
+
+static void last_note_order(int sig) {
+    const uint64_t usr1 = B3_USR1;
+    last_order = last_order * 100 + (uint64_t)sig;
+    if (sig != SIGUSR1) return;
+    if (last_first_handler == LAST_WAITS) {
+        last_wait_result = SYS(rt_sigsuspend, &usr1, 8, 0, 0, 0, 0);
+        last_order_after_wait = last_order;
+    }
+    if (last_first_handler == LAST_JUMPS) s2_jump_to(s2_jump_buffer);
+}
+
+static long last_suspend_for_two(uint64_t blocked_by_first) {
+    const uint64_t none = 0;
+    last_order = 0;
+    install_b3_action(SIGUSR1, (uintptr_t)last_note_order, 0, blocked_by_first);
+    install_b3_action(SIGUSR2, (uintptr_t)last_note_order, 0, 0);
+    last_block(B3_USR1 | B3_USR2);
+    last_raise(SIGUSR1);
+    last_raise(SIGUSR2);
+    return SYS(rt_sigsuspend, &none, 8, 0, 0, 0, 0);
+}
+
+static __attribute__((noinline)) void last_jump_from_two(uint64_t blocked_by_first) {
+    if (s2_jump_save(s2_jump_buffer) == 0) {
+        (void)last_suspend_for_two(blocked_by_first);
+        finish(218);
+    }
+    clear_mask();  /* Lets through what the first handler has blocked. */
+}
+
+static void last_two_signals(void) {
+    last_first_handler = LAST_RETURNS;
+    REC(rt_sigsuspend, 900, last_suspend_for_two(d13_negative ? B3_USR2 : 0));
+    REC(rt_sigsuspend, 901, last_order);
+    REC(rt_sigsuspend, 902, current_mask());
+    /* As the garbage collectors of Boehm and IL2CPP stop a thread and let it go on. */
+    last_first_handler = LAST_WAITS;
+    REC(rt_sigsuspend, 903, last_suspend_for_two(B3_USR2));
+    REC(rt_sigsuspend, 904, last_order_after_wait);
+    REC(rt_sigsuspend, 905, last_wait_result);
+    last_first_handler = LAST_JUMPS;
+    last_jump_from_two(0);
+    REC(rt_sigsuspend, 906, last_order);
+    last_jump_from_two(B3_USR2);
+    REC(rt_sigsuspend, 907, last_order);
+}
+
 static struct b3_stack last_seen_stack;
 static volatile uint64_t last_handler_sp;
 static void last_stack_handler(int sig, siginfo_t *info, void *vp) {

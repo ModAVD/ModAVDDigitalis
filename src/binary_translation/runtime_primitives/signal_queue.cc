@@ -27,7 +27,11 @@ namespace berberis {
 siginfo_t* SignalQueue::AllocSignal() {
   // The pool returns raw storage, including nodes recycled after a fatal
   // signal. Construct the optional before anyone can inspect this node.
-  auto* node = new (ForeverPool<Node>::Alloc()) Node;
+  // region digitalis
+  // And si_code, see IsFault.
+  // auto* node = new (ForeverPool<Node>::Alloc()) Node;
+  auto* node = new (ForeverPool<Node>::Alloc()) Node{};
+  // endregion
   return &node->info;
 }
 
@@ -65,11 +69,17 @@ siginfo_t* SignalQueue::DequeueSignalUnsafe() {
     return nullptr;
   }
 
+  // region digitalis
+  auto priority = [](const Node* node) { return IsFault(node->info) ? 0 : node->info.si_signo; };
+  // endregion
   // Consumed is in reverse order of arrival.
   Node** best_p = &consumed_;
   for (Node** curr_p = &consumed_->next; *curr_p; curr_p = &(*curr_p)->next) {
     // As the list is in reverse order, use '<=' to get last match.
-    if ((*curr_p)->info.si_signo <= (*best_p)->info.si_signo) {
+    // region digitalis
+    // if ((*curr_p)->info.si_signo <= (*best_p)->info.si_signo) {
+    if (priority(*curr_p) <= priority(*best_p)) {
+      // endregion
       best_p = curr_p;
     }
   }
@@ -79,6 +89,22 @@ siginfo_t* SignalQueue::DequeueSignalUnsafe() {
 
   return &best->info;
 }
+
+// region digitalis
+bool SignalQueue::IsFault(const siginfo_t& info) {
+  switch (info.si_signo) {
+    case SIGILL:
+    case SIGTRAP:
+    case SIGBUS:
+    case SIGFPE:
+    case SIGSEGV:
+    case SIGSYS:
+      return info.si_code > SI_USER;
+    default:
+      return false;
+  }
+}
+// endregion
 
 void SignalQueue::FreeSignal(siginfo_t* info) {
   ForeverPool<Node>::Free(std::bit_cast<Node*>(info));

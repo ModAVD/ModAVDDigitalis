@@ -8,7 +8,9 @@ import struct
 EHDR = struct.Struct("<16sHHIQQQIHHHHHH")
 PHDR = struct.Struct("<IIQQQQQQ")
 PT_LOAD, PF_W, ET_DYN, EM_AARCH64 = 1, 2, 3, 183
-PAGE_CASES = ("s2-self-maps-flags", "s2-elf-file-map", "s2-elf-container-map")
+PAGE_CASES = ("s2-self-maps-flags", "s2-elf-file-map", "s2-elf-container-map",
+              "s2-fault-jump-out")
+JUMP_CASES = ("s2-handler-jump-out", "s2-syscall-jump-out", "s2-fault-jump-out")
 # Bytes of the segment in the file, what they are, and what the file has behind.
 SEGMENT, INSIDE, BEHIND = 0x200, 0x5a, 0xe7
 
@@ -80,7 +82,7 @@ def prepare(work, group, oracle, probe, stat_oracle):
     if group == "s2-elf-container-map":
         # Not an ELF itself, like an archive with an uncompressed library.
         (work / "s2-elf").write_bytes(b"container".ljust(4 * page, b"\1") + shared_object(page))
-    if group == "s2-handler-jump-out":
+    if group in JUMP_CASES:
         oracle["host-pid-fixture"] = True
         # The usual size on the hosted runners, so that a leak of the stack ends
         # in the same place even if their default changes.
@@ -97,7 +99,7 @@ def prepare(work, group, oracle, probe, stat_oracle):
 def receipt(work, group):
     """What a case left in its directory, also when it did not finish."""
     try:
-        if group == "s2-handler-jump-out":
+        if group in JUMP_CASES:
             return {"started_jumps": struct.unpack("<Q", (work / "s2-jump-round").read_bytes())[0]}
         if group == "s2-altered-signature":
             words = struct.unpack("<6Q", (work / "s2-signature").read_bytes())

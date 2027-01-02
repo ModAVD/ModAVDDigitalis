@@ -18,6 +18,7 @@
 
 #include <atomic>
 #include <bit>
+#include <cerrno>
 #include <csignal>
 #include <cstddef>
 #include <memory>
@@ -61,6 +62,7 @@
 #include "berberis/guest_os_primitives/guest_thread.h"
 #include "berberis/guest_os_primitives/guest_thread_manager.h"
 // region digitalis
+#include "berberis/guest_os_primitives/interruptible_syscall.h"
 #include "berberis/guest_os_primitives/store_to_guest.h"
 // endregion
 #include "berberis/guest_os_primitives/syscall_numbers.h"
@@ -136,6 +138,75 @@ berberis_LoadWordFromGuest:
    .size berberis_LoadWordFromGuest, .-berberis_LoadWordFromGuest
    .popsection
 )");
+
+// See interruptible_syscall.h. The signal handler looks at where it has interrupted this:
+// - From _check up to the syscall instruction the guest's signal is not in what _check has read,
+//   and the system call has not begun, or the kernel starts it again.
+// - At _done it has ended, with a result or with EINTR.
+// The system call keeps no register that is free here, so the object is in the red zone meanwhile.
+// Like syscall(2), this passes on whatever is in the place of arguments that the caller left out.
+extern "C" __attribute__((__visibility__("hidden"))) const char
+    berberis_InterruptibleSyscall_check[];
+extern "C" __attribute__((__visibility__("hidden"))) const char
+    berberis_InterruptibleSyscall_done[];
+extern "C" __attribute__((__visibility__("hidden"))) const char
+    berberis_InterruptibleSyscall_restart[];
+static_assert(kPendingSignalsPresent == 2);
+static_assert(kErrnoRestartSyscall == 512);
+
+__asm__(
+    R"(
+   .pushsection .text
+   .globl berberis_InterruptibleSyscall
+   .hidden berberis_InterruptibleSyscall
+   .type berberis_InterruptibleSyscall, @function
+   .balign 16
+berberis_InterruptibleSyscall:
+   .cfi_startproc
+   movq %rdi, -8(%rsp)
+   movq (%rdi), %r11
+   movq %rsi, %rax
+   movq %rdx, %rdi
+   movq %rcx, %rsi
+   movq %r8, %rdx
+   movq %r9, %r10
+   movq 8(%rsp), %r8
+   movq 16(%rsp), %r9
+   .globl berberis_InterruptibleSyscall_check
+   .hidden berberis_InterruptibleSyscall_check
+berberis_InterruptibleSyscall_check:
+   cmpb $2, (%r11)
+   je berberis_InterruptibleSyscall_restart
+   syscall
+   .globl berberis_InterruptibleSyscall_done
+   .hidden berberis_InterruptibleSyscall_done
+berberis_InterruptibleSyscall_done:
+   cmpq $-4095, %rax
+   jae 1f
+   ret
+   .globl berberis_InterruptibleSyscall_restart
+   .hidden berberis_InterruptibleSyscall_restart
+berberis_InterruptibleSyscall_restart:
+   movq $-512, %rax
+1:
+   movq -8(%rsp), %rdi
+   movq %rax, %rsi
+   jmp berberis_InterruptibleSyscallFailed
+   .cfi_endproc
+   .size berberis_InterruptibleSyscall, .-berberis_InterruptibleSyscall
+   .popsection
+)");
+
+long berberis_InterruptibleSyscallFailed(InterruptibleSyscall* self, long result) {
+  static_assert(offsetof(InterruptibleSyscall, status_) == 0);
+  if (result == -kErrnoRestartSyscall) {
+    self->needs_restart_ = true;
+    errno = EINTR;
+  } else {
+    errno = static_cast<int>(-result);
+  }
+  return -1;
+}
 #endif
 // endregion
 
@@ -286,6 +357,33 @@ bool RecoverStoreToGuest(int sig, const siginfo_t* info, ucontext_t* ucontext) {
   SetHostRegIP(ucontext, reinterpret_cast<uintptr_t>(berberis_StorePairToGuest_failed));
   return true;
 }
+
+// Call this once the signal sig is in the queue. If it has interrupted
+// berberis_InterruptibleSyscall, makes sure that the thread gets to the dispatcher now, and with
+// the right signal mask.
+void InterruptSyscall(GuestThread* thread, int sig, ucontext_t* ucontext) {
+  const uintptr_t pc = GetHostRegIP(ucontext);
+  const auto done = reinterpret_cast<uintptr_t>(berberis_InterruptibleSyscall_done);
+  if (pc < reinterpret_cast<uintptr_t>(berberis_InterruptibleSyscall_check) || pc > done) {
+    return;
+  }
+  if (pc != done) {
+    SetHostRegIP(ucontext, reinterpret_cast<uintptr_t>(berberis_InterruptibleSyscall_restart));
+  }
+  // The kernel has the mask of before the system call in ucontext, even if that had one of its own.
+  // That one decides which signals get through now, and the handlers run with it. So keep it until
+  // they have started. It is the current mask but for sig, which only this host handler blocks. The
+  // same is true for sa_mask, but the guest's handler of sig is going to block that anyway.
+  constexpr size_t kKernelSigsetSize = _NSIG / 8;  // There is no more in ucontext.
+  HostSigset old_mask{}, syscall_mask{};
+  memcpy(&old_mask, &ucontext->uc_sigmask, kKernelSigsetSize);
+  RTSigprocmaskSyscallOrDie(SIG_BLOCK, nullptr, &syscall_mask);
+  HostSigdelset(&syscall_mask, sig);
+  if (memcmp(&old_mask, &syscall_mask, kKernelSigsetSize) != 0) {
+    memcpy(&ucontext->uc_sigmask, &syscall_mask, kKernelSigsetSize);
+    thread->SetInterruptedMask(old_mask);
+  }
+}
 #endif
 // endregion
 
@@ -366,6 +464,11 @@ void HandleHostSignal(int sig, siginfo_t* info, void* context) {
     // endregion
     // We can't make signals pendings as we need to detach the thread!
     CHECK(!attached);
+    // region digitalis
+#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64) && defined(__x86_64__)
+    InterruptSyscall(thread, sig, ucontext);
+#endif
+    // endregion
 
     // Run recovery code to restore precise context and exit generated code.
     uintptr_t addr = GetHostRegIP(ucontext);
@@ -702,11 +805,77 @@ GuestSignalActionsTable* g_default_signal_actions;
 const GuestAddr kFatalGuestHandlerStub = ToGuestAddr(&kFatalGuestHandlerStub);
 
 #if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
+// Returns the guest's action for a fault of its own, or SIG_DFL if there is none that can run. Then
+// *is_forced is whether the guest ignores or blocks the signal. The kernel does not let it, see
+// force_sig_info_to_task.
+Guest_sigaction TakeFaultHandler(GuestThread* thread, int signo, bool* is_forced) {
+  ScopedSignalBlocker blocked;
+  std::lock_guard<std::mutex> lock(*GetSignalActionsGuardMutex());
+  auto& entry = thread->GetSignalActionsTable()->at(signo - 1);
+  const auto* sa = entry.TryGetGuestAction();
+  *is_forced = sigismember(blocked.old_mask(), signo);
+  if (!sa || sa->guest_sa_sigaction == kFatalGuestHandlerStub || *is_forced) {
+    if (!*is_forced && !sa) {
+      struct sigaction host_action {};
+      *is_forced =
+          sigaction(signo, nullptr, &host_action) == 0 && host_action.sa_handler == SIG_IGN;
+    }
+    return {};
+  }
+  const Guest_sigaction action = *sa;
+  if ((action.sa_flags & SA_RESETHAND) && !ResetHandler(entry, signo)) {
+    return {};
+  }
+  return action;
+}
+
+// Ends the process by a fault that the guest ignores or blocks. Pending signals must be enabled.
+void ForceFatalFault(const Guest_siginfo_t& info) {
+  const int signo = info.si_signo;
+  struct sigaction host_action {};
+  if (sigaction(signo, nullptr, &host_action) == 0 && host_action.sa_handler == SIG_IGN) {
+    host_action = {};
+    host_action.sa_handler = SIG_DFL;
+    sigaction(signo, &host_action, nullptr);
+  }
+  // Unless the guest has set SIG_IGN or SIG_DFL, HandleHostSignal takes it for a fault without
+  // recovery code and reports the crash.
+  HostSigset mask{};
+  HostSigaddset(&mask, signo);
+  RTSigprocmaskSyscallOrDie(SIG_UNBLOCK, &mask, nullptr);
+  syscall(SYS_rt_tgsigqueueinfo, GetpidSyscall(), GettidSyscall(), signo, &info);
+}
+
+// The kernel drops the pending signals of a kind that a process begins to ignore. Not a fault: that
+// cannot be ignored.
+bool IsIgnoredSinceQueued(siginfo_t* info) {
+  struct sigaction host_action {};
+  return !IsPendingSignalWithoutRecoveryCodeFatal(info) &&
+         sigaction(info->si_signo, nullptr, &host_action) == 0 &&
+         host_action.sa_handler == SIG_IGN;
+}
+
+// Whether the guest blocks the signal, which has come from the queue. That happens if it has
+// arrived just before the guest blocked it, or if a handler that starts first blocks it. Then this
+// gives it back to the kernel, where it waits for everything that can let it through or take it:
+// rt_sigprocmask, the mask of ppoll, rt_sigtimedwait and so on.
+bool ReturnSignalIfBlocked(siginfo_t* info) {
+  HostSigset mask{};
+  RTSigprocmaskSyscallOrDie(SIG_BLOCK, nullptr, &mask);
+  if (sigismember(&mask, info->si_signo) != 1) {
+    return false;
+  }
+  ScopedErrno scoped_errno;
+  // It fails only for a real-time signal if there are too many. Better run its handler than lose
+  // it.
+  return syscall(
+             SYS_rt_tgsigqueueinfo, GetpidSyscall(), GettidSyscall(), info->si_signo, info) == 0;
+}
+
 // Only deliver a decoded instruction trap to a guest handler. Keep default
 // dispositions and the crash reporter on the existing host signal path.
 // SIGSEGV is for a damaged signal frame, see arm64_notify_segfault in the kernel.
-// Returns the same as GuestThread::ProcessPendingSignalsImpl.
-bool DeliverInstructionTrap(GuestThread* thread, int signo, bool from_dispatcher) {
+void DeliverInstructionTrap(GuestThread* thread, int signo, bool from_dispatcher) {
   const GuestAddr pc = GetInsnAddr(GetCPUState(*thread->state()));
   Guest_siginfo_t info{};
   info.si_signo = signo;
@@ -717,47 +886,21 @@ bool DeliverInstructionTrap(GuestThread* thread, int signo, bool from_dispatcher
     info.si_code = signo == SIGTRAP ? int{TRAP_BRKPT} : int{ILL_ILLOPC};
     info.si_addr = ToHostAddr<void>(pc);
   }
-  Guest_sigaction action{};
-  {
-    ScopedSignalBlocker blocked;
-    std::lock_guard<std::mutex> lock(*GetSignalActionsGuardMutex());
-    auto& entry = thread->GetSignalActionsTable()->at(signo - 1);
-    const auto* sa = entry.TryGetGuestAction();
-    if (sa && sa->guest_sa_sigaction != kFatalGuestHandlerStub &&
-        !sigismember(blocked.old_mask(), signo)) {
-      action = *sa;
-      if ((action.sa_flags & SA_RESETHAND) && !ResetHandler(entry, signo)) {
-        action = {};
-      }
-    }
-  }
+  bool is_forced;
+  const Guest_sigaction action = TakeFaultHandler(thread, signo, &is_forced);
   if (action.guest_sa_sigaction == Guest_SIG_DFL) {
     if (signo == SIGTRAP) {
       BreakpointInsn(pc);
     } else if (signo == SIGSEGV) {
-      // The kernel does not let the thread ignore or block it, see force_sig_info_to_task.
-      struct sigaction host_action {};
-      if (sigaction(SIGSEGV, nullptr, &host_action) == 0 && host_action.sa_handler == SIG_IGN) {
-        host_action = {};
-        host_action.sa_handler = SIG_DFL;
-        sigaction(SIGSEGV, &host_action, nullptr);
-      }
-      // Unless the guest has set SIG_IGN or SIG_DFL, HandleHostSignal takes it for a fault without
-      // recovery code and reports the crash.
-      HostSigset mask{};
-      HostSigaddset(&mask, SIGSEGV);
-      RTSigprocmaskSyscallOrDie(SIG_UNBLOCK, &mask, nullptr);
-      syscall(SYS_rt_tgsigqueueinfo, GetpidSyscall(), GettidSyscall(), SIGSEGV, &info);
+      ForceFatalFault(info);
     } else {
       UndefinedInsn(pc);
     }
-    return false;
+  } else if (from_dispatcher) {
+    EnterGuestSignalHandler(thread, &action, &info);
+  } else {
+    ProcessGuestSignal(thread, &action, &info);
   }
-  if (from_dispatcher) {
-    return EnterGuestSignalHandler(thread, &action, &info);
-  }
-  ProcessGuestSignal(thread, &action, &info);
-  return false;
 }
 #endif
 
@@ -936,6 +1079,26 @@ bool GuestThread::IsOnSigAltStack() const {
   return ss_curr >= ss_start && ss_curr < ss_start + sig_alt_stack_size_;
 }
 
+// region digitalis
+#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
+void GuestThread::NoteSignalHandlerEntered() {
+  handler_start_pc_ = GetInsnAddr(GetCPUState(*state_));
+  handler_start_sp_ = GetStackRegister(GetCPUState(*state_));
+}
+
+bool GuestThread::IsAtSignalHandlerStart() const {
+  return GetInsnAddr(GetCPUState(*state_)) == handler_start_pc_ &&
+         GetStackRegister(GetCPUState(*state_)) == handler_start_sp_;
+}
+
+bool GuestThread::HasRoomForSignalHandler() const {
+  return !sig_alt_stack_ || !IsOnSigAltStack() ||
+         GetStackRegister(GetCPUState(*state_)) - ToGuestAddr(sig_alt_stack_) >=
+             GetGuest_MINSIGSTKSZ();
+}
+#endif
+// endregion
+
 void GuestThread::ProcessPendingSignals() {
   for (;;) {
     // Process pending signals while present.
@@ -946,9 +1109,7 @@ void GuestThread::ProcessPendingSignals() {
     }
     // region digitalis
     // ProcessPendingSignalsImpl();
-    if (ProcessPendingSignalsImpl(/* from_dispatcher= */ true)) {
-      return;
-    }
+    ProcessPendingSignalsImpl(/* from_dispatcher= */ true);
     // endregion
   }
 }
@@ -964,6 +1125,29 @@ void GuestThread::ReturnFromSignalHandler() {
 void GuestThread::RequestSigreturn() {
   is_sigreturn_requested_ = true;
   GetPendingSignalsStatusAtomic(*state_).store(kPendingSignalsPresent, std::memory_order_relaxed);
+}
+
+void GuestThread::RequestSyscallRestart() {
+  is_syscall_restart_requested_ = true;
+  syscall_restart_pc_ = GetInsnAddr(GetCPUState(*state_));
+  GetPendingSignalsStatusAtomic(*state_).store(kPendingSignalsPresent, std::memory_order_relaxed);
+}
+
+void GuestThread::SetInterruptedMask(const HostSigset& mask) {
+  if (has_interrupted_mask_) {
+    return;  // Another signal right behind the system call: mask is that of the system call.
+  }
+  interrupted_mask_ = mask;
+  has_interrupted_mask_ = true;
+}
+
+bool GuestThread::TakeInterruptedMask(HostSigset* mask) {
+  if (!has_interrupted_mask_) {
+    return false;
+  }
+  has_interrupted_mask_ = false;
+  *mask = interrupted_mask_;
+  return true;
 }
 #endif
 // endregion
@@ -999,7 +1183,7 @@ bool GuestThread::TestAndEnablePendingSignals() {
 // ATTENTION: Can be interrupted by SetSignal!
 // region digitalis
 // void GuestThread::ProcessPendingSignalsImpl() {
-bool GuestThread::ProcessPendingSignalsImpl([[maybe_unused]] bool from_dispatcher) {
+void GuestThread::ProcessPendingSignalsImpl([[maybe_unused]] bool from_dispatcher) {
   // endregion
   // Clear pending signals status and queue.
   // ATTENTION: It is important to change status before the queue!
@@ -1013,19 +1197,42 @@ bool GuestThread::ProcessPendingSignalsImpl([[maybe_unused]] bool from_dispatche
     is_sigreturn_requested_ = false;
     RunGuestSigreturn(this);
   }
+  if (is_syscall_restart_requested_) {
+    is_syscall_restart_requested_ = false;
+    SetInsnAddr(GetCPUState(*state_), syscall_restart_pc_);
+  }
   // Consume before entering the handler, which may itself trap or longjmp.
   if (int signo = state_->instruction_signal) {
     state_->instruction_signal = 0;
-    if (DeliverInstructionTrap(this, signo, from_dispatcher)) {
-      return true;
-    }
+    DeliverInstructionTrap(this, signo, from_dispatcher);
   }
+  // Like the kernel on its way back to the program, the dispatcher starts the handlers of all
+  // signals that are not blocked, each on top of the one before. So the last one runs first. None
+  // may stay in the queue: a handler can wait for it, or never return.
 #endif
 
   siginfo_t* signal_info;
   while ((signal_info = pending_signals_.DequeueSignalUnsafe())) {
     // region digitalis
 #if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
+    if (!SignalQueue::IsFault(*signal_info)) {
+      if (from_dispatcher && IsAtSignalHandlerStart() && !HasRoomForSignalHandler()) {
+        // The kernel would write below the stack. But signals are less likely to meet there, as
+        // here they gather until the dispatcher runs. This one can wait until the last handler
+        // returns.
+        HostSigset mask{};
+        HostSigaddset(&mask, signal_info->si_signo);
+        RTSigprocmaskSyscallOrDie(SIG_BLOCK, &mask, nullptr);
+      }
+      // With a ucontext, it is the one that HandleHostSignal has to deliver at once. Only that host
+      // handler blocks it.
+      const bool is_immediate =
+          !from_dispatcher && pending_signals_.GetUcontext(signal_info)->has_value();
+      if (!is_immediate && ReturnSignalIfBlocked(signal_info)) {
+        pending_signals_.FreeSignal(signal_info);
+        continue;
+      }
+    }
     Guest_sigaction one_shot;
     const Guest_sigaction* sa =
         TakeSignalHandler(*signal_actions_, signal_info->si_signo, &one_shot);
@@ -1042,6 +1249,8 @@ bool GuestThread::ProcessPendingSignalsImpl([[maybe_unused]] bool from_dispatche
     }
     if (sa && sa->guest_sa_sigaction == Guest_SIG_IGN) {
       // Only for SIGABRT. The guest ignores it since it got into the queue.
+      pending_signals_.FreeSignal(signal_info);
+    } else if (!sa && IsIgnoredSinceQueued(signal_info)) {
       pending_signals_.FreeSignal(signal_info);
     } else if (sa && sa->guest_sa_sigaction == kFatalGuestHandlerStub) {
       // InitGuestSignalHandling claims SIGSEGV/SIGILL/SIGBUS/SIGFPE with this
@@ -1079,12 +1288,12 @@ bool GuestThread::ProcessPendingSignalsImpl([[maybe_unused]] bool from_dispatche
       HandleFatalSignal(signal_info->si_signo, signal_info, &host_ucontext->value());
       pending_signals_.FreeSignal(signal_info);
     } else if (sa && from_dispatcher) {
-      const bool entered = EnterGuestSignalHandler(this, sa, signal_info);
+      EnterGuestSignalHandler(this, sa, signal_info);
       pending_signals_.FreeSignal(signal_info);
-      if (entered) {
-        return true;
-      }
     } else if (sa) {
+      // The dispatcher within this handler looks at the rest of the queue first.
+      GetPendingSignalsStatusAtomic(*state_).store(kPendingSignalsPresent,
+                                                   std::memory_order_relaxed);
       const auto& interrupted = *pending_signals_.GetUcontext(signal_info);
       ProcessGuestSignal(this, sa, signal_info, interrupted ? &interrupted->uc_sigmask : nullptr);
       pending_signals_.FreeSignal(signal_info);
@@ -1136,7 +1345,12 @@ bool GuestThread::ProcessPendingSignalsImpl([[maybe_unused]] bool from_dispatche
     // endregion
   }
   // region digitalis
-  return false;
+#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
+  // No handler is going to return to it.
+  if (HostSigset mask; TakeInterruptedMask(&mask)) {
+    RTSigprocmaskSyscallOrDie(SIG_SETMASK, &mask, nullptr);
+  }
+#endif
   // endregion
 }
 
@@ -1180,6 +1394,23 @@ bool SetGuestSignalHandler(int signal,
 }
 
 // region digitalis
+#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
+bool DeliverNoExecFault(GuestThread* thread, const Guest_siginfo_t& info) {
+  bool is_forced;
+  const Guest_sigaction action = TakeFaultHandler(thread, info.si_signo, &is_forced);
+  if (is_forced) {
+    ForceFatalFault(info);
+    return true;
+  }
+  if (action.guest_sa_sigaction == Guest_SIG_DFL) {
+    return false;
+  }
+  // If it cannot run, the thread has got the signal once more, with the default action.
+  EnterGuestSignalHandler(thread, &action, &info);
+  return true;
+}
+#endif
+
 #if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64) && defined(__x86_64__)
 bool GuestFaultsAreRecoverable() {
   // Without it, callers use the kernel. GetCurrentGuestThread could take more system calls than

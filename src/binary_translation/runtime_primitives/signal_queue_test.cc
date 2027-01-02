@@ -21,6 +21,9 @@
 #include <array>
 #include <cstring>
 #include <thread>
+// region digitalis
+#include <utility>
+// endregion
 
 #include "berberis/runtime_primitives/signal_queue.h"
 
@@ -148,6 +151,28 @@ TEST(SignalQueue, Priority) {
   EXPECT_EQ(3, p->si_value.sival_int);
   q.FreeSignal(p);
 }
+
+// region digitalis
+TEST(SignalQueue, FaultsFirst) {
+  SignalQueue q;
+  using Signal = std::pair<int, int>;
+  for (auto [signo, code] :
+       {Signal(SIGSEGV, SI_TKILL), Signal(SIGINT, SI_USER), Signal(SIGSEGV, SEGV_MAPERR)}) {
+    siginfo_t* p = q.AllocSignal();
+    p->si_signo = signo;
+    p->si_code = code;
+    q.EnqueueSignal(p);
+  }
+  for (auto [signo, code] :
+       {Signal(SIGSEGV, SEGV_MAPERR), Signal(SIGINT, SI_USER), Signal(SIGSEGV, SI_TKILL)}) {
+    siginfo_t* p = q.DequeueSignalUnsafe();
+    ASSERT_TRUE(p);
+    EXPECT_EQ(signo, p->si_signo);
+    EXPECT_EQ(code, p->si_code);
+    q.FreeSignal(p);
+  }
+}
+// endregion
 
 const int kStressThreads = 40;
 const int kStressIters = 40;

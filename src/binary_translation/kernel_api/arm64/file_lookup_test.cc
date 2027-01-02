@@ -132,6 +132,21 @@ class Arm64FileLookupTest : public ::testing::Test {
                                                                         GuestThread::Destroy};
 };
 
+// Whether libc++.so is a linker script must not be asked of a FIFO: that waits for a writer.
+TEST_F(Arm64FileLookupTest, FifoNamedLikeLibcxx) {
+  const std::string fifo = root_ + "/libc++.so";
+  ASSERT_EQ(mkfifo(fifo.c_str(), 0600), 0);
+  auto run = [&] {
+    signal(SIGALRM, SIG_DFL);  // InitBerberis ignores it.
+    alarm(30);
+    const long fd = Invoke(kGuestOpenat, AT_FDCWD, fifo.c_str(), O_RDONLY | O_NONBLOCK, 0);
+    struct stat opened = {};
+    _exit(fd >= 0 && fstat(fd, &opened) == 0 && S_ISFIFO(opened.st_mode) ? 0 : 1);
+  };
+  EXPECT_EXIT(run(), ::testing::ExitedWithCode(0), "");
+  EXPECT_EQ(unlink(fifo.c_str()), 0);
+}
+
 TEST_F(Arm64FileLookupTest, GuestBuffersAtPageBoundary) {
   // As in Arm64BadPointerTest, for the stat buffers.
   InitBerberis();

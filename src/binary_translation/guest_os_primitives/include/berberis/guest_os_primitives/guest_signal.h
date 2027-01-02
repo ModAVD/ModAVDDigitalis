@@ -102,6 +102,12 @@ void LeaveGuestSignalHandler(ThreadState* state);
 // return addresses differ, but the call is the same.
 void RunGuestSigreturn(GuestThread* thread);
 
+// The guest has jumped to where it has no code. Has the dispatcher go on with the guest's handler
+// of the SIGSEGV or SIGBUS in info. As in the kernel, the process ends if the guest blocks or
+// ignores it. Returns false if there is no handler: then the host has to send the signal. Only call
+// it from the dispatcher, with the guest state in sync.
+bool DeliverNoExecFault(GuestThread* thread, const Guest_siginfo_t& info);
+
 // Register HandleHostSignal for fault signals (SIGSEGV, SIGBUS) so that
 // FaultyLoad/FaultyStore recovery works before guest code sets up handlers.
 void ClaimHostFaultSignals();

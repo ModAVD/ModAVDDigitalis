@@ -48,6 +48,8 @@
 
 #include "berberis/guest_os_primitives/gen_syscall_numbers.h"
 #include "berberis/guest_os_primitives/guest_signal.h"
+#include "berberis/guest_os_primitives/guest_thread.h"
+#include "berberis/guest_os_primitives/interruptible_syscall.h"
 #include "berberis/guest_os_primitives/scoped_pending_signals.h"
 #include "berberis/guest_os_primitives/store_to_guest.h"
 #include "berberis/runtime_library/runtime_library.h"
@@ -159,7 +161,10 @@ const char* IoctlFamilyName(uint8_t type) {
 
 }  // namespace
 
-long RunGuestSyscall___NR_ioctl(long arg_1, long arg_2, long arg_3) {
+long RunGuestSyscall___NR_ioctl(InterruptibleSyscall& syscall,
+                                long arg_1,
+                                long arg_2,
+                                long arg_3) {
   const unsigned long cmd = static_cast<unsigned long>(arg_2);
   const unsigned int dir = (cmd >> 30) & 0x3u;        // _IOC_DIR
   const unsigned int size = (cmd >> 16) & 0x3FFFu;    // _IOC_SIZE (14 bits)
@@ -185,7 +190,11 @@ long RunGuestSyscall___NR_newfstatat(long arg_1, long arg_2, long arg_3, long ar
   return result;
 }
 
-long RunGuestSyscall___NR_openat2(long arg_1, long arg_2, long arg_3, long arg_4) {
+long RunGuestSyscall___NR_openat2(InterruptibleSyscall& syscall,
+                                  long arg_1,
+                                  long arg_2,
+                                  long arg_3,
+                                  long arg_4) {
   constexpr long kNrOpenat2 = 437;       // The same on x86_64.
   constexpr size_t kMinHowSize = 24;     // OPEN_HOW_SIZE_VER0
   constexpr size_t kMaxHowSize = 4096;   // The kernel refuses more than a page.
@@ -214,8 +223,50 @@ long RunGuestSyscall___NR_openat2(long arg_1, long arg_2, long arg_3, long arg_4
   flags = (flags & ~uint64_t{0xffff'ffff}) |
           static_cast<uint32_t>(ToHostOpenFlags(static_cast<int>(flags)));
   memcpy(how, &flags, sizeof(flags));
-  return syscall(kNrOpenat2, arg_1, arg_2, how, arg_4);
+  return syscall(kNrOpenat2, arg_1, arg_2, std::bit_cast<long>(&how[0]), arg_4);
 }
+
+// The system calls of the guest. A member named syscall, and functions for what may block in spite
+// of having an emulation, take precedence within the generated table. So everything that may wait
+// there is an InterruptibleSyscall. What else runs is quick, or waits for something other than a
+// signal.
+struct GuestSyscallTable {
+  InterruptibleSyscall syscall;
+
+  long RunGuestSyscall___NR_epoll_pwait(long arg_1,
+                                        long arg_2,
+                                        long arg_3,
+                                        long arg_4,
+                                        long arg_5,
+                                        long arg_6) {
+    return berberis::RunGuestSyscall___NR_epoll_pwait(
+        syscall, arg_1, arg_2, arg_3, arg_4, arg_5, arg_6);
+  }
+
+  long RunGuestSyscall___NR_fcntl(long arg_1, long arg_2, long arg_3) {
+    // struct flock is the same, see GuestFcntlArch.
+    const int cmd = static_cast<int>(arg_2);
+    if (cmd == F_SETLKW || cmd == F_OFD_SETLKW) {
+      return syscall(__NR_fcntl, arg_1, arg_2, arg_3);
+    }
+    return GuestFcntl(arg_1, arg_2, arg_3);
+  }
+
+  long RunGuestSyscall___NR_ioctl(long arg_1, long arg_2, long arg_3) {
+    return berberis::RunGuestSyscall___NR_ioctl(syscall, arg_1, arg_2, arg_3);
+  }
+
+  long RunGuestSyscall___NR_openat(long arg_1, long arg_2, long arg_3, long arg_4) {
+    return OpenatForGuest(syscall,
+                          static_cast<int>(arg_1),            // dirfd
+                          std::bit_cast<const char*>(arg_2),  // path
+                          static_cast<int>(arg_3),            // flags
+                          static_cast<mode_t>(arg_4));        // mode
+  }
+
+  long RunGuestSyscall___NR_openat2(long arg_1, long arg_2, long arg_3, long arg_4) {
+    return berberis::RunGuestSyscall___NR_openat2(syscall, arg_1, arg_2, arg_3, arg_4);
+  }
 
 // RunGuestSyscallImpl.
 // ARM64 uses the same generic Linux syscall table as RISC-V.
@@ -225,6 +276,22 @@ long RunGuestSyscall___NR_openat2(long arg_1, long arg_2, long arg_3, long arg_4
 #else
 #error "Unsupported host arch"
 #endif
+};
+
+// These need the thread as it is, or never come back. Signals that arrive meanwhile run their
+// handler within them.
+bool NeedsSignalsDelivered(long guest_nr) {
+  switch (guest_nr) {
+    case GUEST_NR_clone:
+    case GUEST_NR_clone3:
+    case GUEST_NR_execve:
+    case GUEST_NR_execveat:
+    case GUEST_NR_exit:
+      return true;
+    default:
+      return false;
+  }
+}
 
 // futex BSS workaround
 // Bionic's pthread_mutex uses 16-bit atomics for the state field (offset 0-1),
@@ -242,7 +309,7 @@ long RunGuestSyscall___NR_openat2(long arg_1, long arg_2, long arg_3, long arg_4
 //
 // Only after EAGAIN: the kernel has read the word then, so it can be read here.
 // For a bad address the kernel has returned EFAULT already.
-long RetryFutexWait(const ThreadState* state) {
+long RetryFutexWait(GuestSyscallTable& table, const ThreadState* state) {
   const int op = static_cast<int>(state->cpu.x[1]) & FUTEX_CMD_MASK;
   if (op != FUTEX_WAIT && op != FUTEX_WAIT_BITSET) {
     return -1;
@@ -252,22 +319,22 @@ long RetryFutexWait(const ThreadState* state) {
   if ((actual & 0xFFFF) != (expected & 0xFFFF) || (expected >> 16) != 0 || (actual >> 16) == 0) {
     return -1;
   }
-  return RunGuestSyscallImpl(kGuestNrFutex,
-                             state->cpu.x[0],
-                             state->cpu.x[1],
-                             static_cast<long>(static_cast<int32_t>(actual)),
-                             state->cpu.x[3],
-                             state->cpu.x[4],
-                             state->cpu.x[5]);
+  return table.RunGuestSyscallImpl(kGuestNrFutex,
+                                   state->cpu.x[0],
+                                   state->cpu.x[1],
+                                   static_cast<long>(static_cast<int32_t>(actual)),
+                                   state->cpu.x[3],
+                                   state->cpu.x[4],
+                                   state->cpu.x[5]);
 }
 
 }  // namespace
 
 void RunGuestSyscall(ThreadState* state) {
-  // Signal sends cannot block waiting for a handler. Keep delivery pending
-  // through the SVC so both the interpreter and generated code publish the
-  // result in x0 and advance the PC before the handler sees the guest frame.
-  // Blocking calls still need immediate delivery, e.g. with SA_RESTART.
+  // Keep delivery pending through the SVC so both the interpreter and generated code publish the
+  // result in x0 and advance the PC before the handler sees the guest frame. The handler then runs
+  // in the dispatcher and not on top of this function, which it may never return to. What may block
+  // is an InterruptibleSyscall, so that the thread gets there at once.
   std::optional<ScopedPendingSignalsDisabler> disabler;
   const auto nr = state->cpu.x[8];
   if (nr == GUEST_NR_rt_sigreturn) {
@@ -275,8 +342,13 @@ void RunGuestSyscall(ThreadState* state) {
     state->thread->RequestSigreturn();
     return;
   }
-  const bool is_kill = nr == GUEST_NR_kill || nr == GUEST_NR_tkill || nr == GUEST_NR_tgkill;
-  if (!is_kill) {
+  if (ArePendingSignalsPresent(*state)) {
+    // It has arrived before the system call. The handler runs before it, too: the guest may be
+    // about to block the signal, or to change its action.
+    state->thread->RequestSyscallRestart();
+    return;
+  }
+  if (NeedsSignalsDelivered(nr)) {
     disabler.emplace(state->thread);
   }
   ScopedErrno scoped_errno;
@@ -408,15 +480,20 @@ void RunGuestSyscall(ThreadState* state) {
   if (guest_nr == kGuestNrPipe2) {
     arg2 = ToHostOpenFlags(static_cast<int>(arg2));
   }
-  long result = RunGuestSyscallImpl(guest_nr,
-                                    state->cpu.x[0],
-                                    arg2,
-                                    state->cpu.x[2],
-                                    state->cpu.x[3],
-                                    state->cpu.x[4],
-                                    state->cpu.x[5]);
+  GuestSyscallTable table{InterruptibleSyscall(state)};
+  long result = table.RunGuestSyscallImpl(guest_nr,
+                                          state->cpu.x[0],
+                                          arg2,
+                                          state->cpu.x[2],
+                                          state->cpu.x[3],
+                                          state->cpu.x[4],
+                                          state->cpu.x[5]);
   if (result == -1 && errno == EAGAIN && guest_nr == kGuestNrFutex) {
-    result = RetryFutexWait(state);
+    result = RetryFutexWait(table, state);
+  }
+  if (table.syscall.needs_restart()) {
+    state->thread->RequestSyscallRestart();
+    return;
   }
   if (result == -1) {
     state->cpu.x[0] = -errno;
